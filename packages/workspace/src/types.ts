@@ -25,6 +25,11 @@ export interface CreateWorkspaceOptions {
 export interface DestroyWorkspaceOptions {
   /** Also delete the `agent/<taskId>` branch. Default false: the branch holds the agent's work. */
   deleteBranch?: boolean;
+  /**
+   * Remove the worktree even if it holds uncommitted or untracked changes. Default false: destroy refuses,
+   * so an agent's unsaved work is never dropped silently.
+   */
+  discardChanges?: boolean;
 }
 
 export interface ExecResult {
@@ -36,5 +41,9 @@ export interface ExecResult {
 export interface WorkspaceDriver {
   create(opts: CreateWorkspaceOptions): Promise<Workspace>;
   destroy(ws: Workspace, opts?: DestroyWorkspaceOptions): Promise<void>;
-  exec(ws: Workspace, argv: string[]): Promise<ExecResult>;
+  /**
+   * Run a command in the workspace with a minimal environment (see safeEnv). The worker's own secrets are
+   * never inherited; pass anything the command needs in `env`.
+   */
+  exec(ws: Workspace, argv: string[], env?: Record<string, string>): Promise<ExecResult>;
 }

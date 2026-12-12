@@ -64,7 +64,7 @@ describe("worktree driver", () => {
     const driver = createWorktreeDriver({ root: join(tmp, "ws") });
     const ws = await driver.create({ taskId: "t3", repoPath: repo, baseRef: "main" });
     await writeFile(join(ws.path, "dirty.txt"), "uncommitted\n");
-    await driver.destroy(ws);
+    await driver.destroy(ws, { discardChanges: true });
     expect(existsSync(ws.path)).toBe(false);
     expect(await git(repo, "branch", "--list", "agent/t3")).toContain("agent/t3");
 
@@ -73,5 +73,37 @@ describe("worktree driver", () => {
     expect(await git(repo, "branch", "--list", "agent/t4")).toBe("");
     // Idempotent.
     await driver.destroy(ws2, { deleteBranch: true });
+  });
+  test("destroy refuses to drop uncommitted work unless discardChanges is set", async () => {
+    const driver = createWorktreeDriver({ root: join(tmp, "ws") });
+    const ws = await driver.create({ taskId: "t5", repoPath: repo, baseRef: "main" });
+    await writeFile(join(ws.path, "scratch.txt"), "unsaved\n");
+    await expect(driver.destroy(ws)).rejects.toThrow(/uncommitted changes/);
+    expect(existsSync(join(ws.path, "scratch.txt"))).toBe(true);
+    await driver.destroy(ws, { discardChanges: true, deleteBranch: true });
+    expect(existsSync(ws.path)).toBe(false);
+  });
+
+  test("exec does not leak the worker's environment", async () => {
+    const driver = createWorktreeDriver({ root: join(tmp, "ws") });
+    const ws = await driver.create({ taskId: "t6", repoPath: repo, baseRef: "main" });
+    process.env.NIRVANA_TEST_SECRET = "do-not-leak";
+    try {
+      const r = await driver.exec(ws, ["env"], { EXTRA_VAR: "ok" });
+      expect(r.code).toBe(0);
+      expect(r.stdout).not.toContain("NIRVANA_TEST_SECRET");
+      expect(r.stdout).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+      expect(r.stdout).toContain("EXTRA_VAR=ok");
+      expect(r.stdout).toContain("PATH=");
+    } finally {
+      delete process.env.NIRVANA_TEST_SECRET;
+      await driver.destroy(ws, { deleteBranch: true });
+    }
+  });
+
+  test("a base ref that looks like an option is rejected, not interpreted", async () => {
+    const driver = createWorktreeDriver({ root: join(tmp, "ws") });
+    await expect(driver.create({ taskId: "t7", repoPath: repo, baseRef: "--output=/tmp/x" })).rejects.toThrow();
+    expect(existsSync(join(tmp, "ws", "t7"))).toBe(false);
   });
 });

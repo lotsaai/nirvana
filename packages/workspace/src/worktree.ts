@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { run, runChecked } from "./exec.ts";
+import { run, runChecked, safeEnv } from "./exec.ts";
 import type { CreateWorkspaceOptions, DestroyWorkspaceOptions, Workspace, WorkspaceDriver } from "./types.ts";
 
 export interface WorktreeDriverOptions {
@@ -34,7 +34,7 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
       const branch = `agent/${taskId}`;
       if (existsSync(path)) throw new Error(`workspace path already exists: ${path}`);
 
-      const baseSha = (await runChecked(["git", "rev-parse", "--verify", `${baseRef}^{commit}`], repo)).trim();
+      const baseSha = (await runChecked(["git", "rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`], repo)).trim();
       await mkdir(root, { recursive: true });
       // -b fails if the branch already exists, which is what we want: never silently reuse old work.
       await runChecked(["git", "worktree", "add", "-b", branch, path, baseSha], repo);
@@ -43,6 +43,14 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
 
     async destroy(ws: Workspace, dopts: DestroyWorkspaceOptions = {}): Promise<void> {
       if (existsSync(ws.path)) {
+        if (!dopts.discardChanges) {
+          const status = await runChecked(["git", "status", "--porcelain", "--untracked-files=all"], ws.path);
+          if (status.trim() !== "") {
+            throw new Error(
+              `workspace ${ws.taskId} has uncommitted changes; commit them or pass discardChanges: true\n${status.trim()}`,
+            );
+          }
+        }
         await runChecked(["git", "worktree", "remove", "--force", ws.path], ws.repoPath);
       }
       await run(["git", "worktree", "prune"], ws.repoPath);
@@ -54,8 +62,8 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
       }
     },
 
-    exec(ws: Workspace, argv: string[]) {
-      return run(argv, ws.path);
+    exec(ws: Workspace, argv: string[], env?: Record<string, string>) {
+      return run(argv, ws.path, safeEnv(env));
     },
   };
 }

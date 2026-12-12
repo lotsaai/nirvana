@@ -1,5 +1,18 @@
 import type { ExecResult } from "./types.ts";
 
+/** Variables a workspace command may inherit from the worker. Everything else, secrets included, is dropped. */
+const INHERITED_ENV = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ"];
+
+/** Build a workspace command's environment: an allowlist of the worker's variables plus explicit extras. */
+export function safeEnv(extra: Record<string, string> = {}): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of INHERITED_ENV) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return { ...env, ...extra };
+}
+
 /** Run a command with an argv array (never through a shell). */
 export async function run(argv: string[], cwd: string, env?: Record<string, string | undefined>): Promise<ExecResult> {
   const proc = Bun.spawn(argv, {
