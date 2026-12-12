@@ -1,0 +1,40 @@
+/**
+ * A workspace is an isolated directory an agent session works in. It is plain,
+ * JSON-serializable data so it can be persisted and handed to a later process
+ * (e.g. to resume a session in the same place after a crash).
+ */
+export interface Workspace {
+  driver: "worktree";
+  taskId: string;
+  /** Absolute path the agent works in. */
+  path: string;
+  /** Branch checked out in the workspace. */
+  branch: string;
+  /** Repository the workspace was created from. */
+  repoPath: string;
+  /** Ref the branch was created from, resolved to a commit sha. */
+  baseSha: string;
+}
+
+export interface CreateWorkspaceOptions {
+  taskId: string;
+  repoPath: string;
+  baseRef: string;
+}
+
+export interface DestroyWorkspaceOptions {
+  /** Also delete the `agent/<taskId>` branch. Default false: the branch holds the agent's work. */
+  deleteBranch?: boolean;
+}
+
+export interface ExecResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface WorkspaceDriver {
+  create(opts: CreateWorkspaceOptions): Promise<Workspace>;
+  destroy(ws: Workspace, opts?: DestroyWorkspaceOptions): Promise<void>;
+  exec(ws: Workspace, argv: string[]): Promise<ExecResult>;
+}
