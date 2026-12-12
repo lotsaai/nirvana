@@ -2,9 +2,11 @@
   "name": "nirvana",
   "private": true,
   "type": "module",
-  "workspaces": ["packages/*"],
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -p tsconfig.json",
     "test": "bun test"
   },
   "devDependencies": {
