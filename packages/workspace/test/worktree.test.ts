@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWorktreeDriver, run, runChecked, safeEnv } from "../src/index.ts";
 import { collect, GRACE_MS, type CollectControl } from "../src/exec.ts";
+import { isolateHome } from "./helpers.ts";
 
 let tmp: string;
+let home: Awaited<ReturnType<typeof isolateHome>>;
 let repo: string;
 let counter = 0;
 
@@ -22,6 +24,7 @@ function fresh() {
 const create = (f: ReturnType<typeof fresh>) => f.driver.create({ taskId: f.id, repoPath: repo, baseRef: "main" });
 
 beforeAll(async () => {
+  home = await isolateHome(); // the user's git config must not affect these tests
   tmp = await mkdtemp(join(tmpdir(), "nirvana-ws-"));
   repo = join(tmp, "repo");
   await runChecked(["git", "init", "-q", "-b", "main", repo], tmp);
@@ -33,6 +36,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await rm(tmp, { recursive: true, force: true });
+  await home.restore();
 });
 
 describe("create", () => {

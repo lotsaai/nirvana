@@ -1,0 +1,138 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createWorktreeDriver, type Workspace, type WorkspaceDriver } from "../src/index.ts";
+import { git, gitRun, isolateHome, makeRepos } from "./helpers.ts";
+
+/**
+ * Destroy safety contract: every driver must refuse to drop work. Each driver is exercised against the same
+ * bare mirror, so the cases are driver-independent (raw git in the workspace is something agents do under both).
+ */
+const drivers: Array<{ name: string; make: (root: string) => WorkspaceDriver }> = [
+  { name: "worktree", make: (root) => createWorktreeDriver({ root }) },
+];
+export const registerDriver = (d: (typeof drivers)[number]) => drivers.push(d);
+
+let home: Awaited<ReturnType<typeof isolateHome>>;
+let mirror: string;
+let counter = 0;
+
+beforeAll(async () => {
+  home = await isolateHome();
+  ({ mirror } = await makeRepos(home.dir));
+});
+afterAll(async () => home.restore());
+
+for (const d of drivers) {
+  describe(`${d.name}: destroy safety`, () => {
+    async function fresh(): Promise<{ driver: WorkspaceDriver; ws: Workspace; id: string }> {
+      const id = `s${++counter}`;
+      const driver = d.make(join(home.dir, "ws", d.name, id));
+      const ws = await driver.create({ taskId: id, repoPath: mirror, baseRef: "main" });
+      return { driver, ws, id };
+    }
+
+    test("triage 1: refuses while a rebase is in progress, even with a clean tree (autostash would be lost)", async () => {
+      const { driver, ws } = await fresh();
+      await writeFile(join(ws.path, "a.txt"), "a\n");
+      await git(ws.path, "add", ".");
+      await git(ws.path, "commit", "-q", "-m", "a");
+      await writeFile(join(ws.path, "README.md"), "dirty tracked edit\n"); // becomes the autostash
+      const r = await gitRun(ws.path, "-c", "sequence.editor=sed -i s/^pick/edit/", "rebase", "-i", "--autostash", "HEAD~1");
+      expect(r.code).toBe(0);
+      expect(await git(ws.path, "status", "--porcelain")).toBe(""); // stopped at `edit`, tree clean, edit stashed
+      const gitDir = await git(ws.path, "rev-parse", "--absolute-git-dir");
+      expect(existsSync(join(gitDir, "rebase-merge", "autostash"))).toBe(true);
+      await expect(driver.destroy(ws)).rejects.toThrow(/rebase in progress/);
+      expect(existsSync(join(gitDir, "rebase-merge", "autostash"))).toBe(true);
+      expect(existsSync(ws.path)).toBe(true);
+      await git(ws.path, "rebase", "--abort"); // restores the autostash: the edit is back in the tree
+      expect(await git(ws.path, "status", "--porcelain")).toBe("M README.md"); // (helper trims the leading space)
+      await git(ws.path, "checkout", "--", "README.md");
+      await driver.destroy(ws);
+      expect(existsSync(ws.path)).toBe(false);
+    });
+
+    test("triage 1: refuses during a merge or cherry-pick whose tree matches HEAD", async () => {
+      const { driver, ws } = await fresh();
+      // A side commit that is not an ancestor of HEAD.
+      await git(ws.path, "checkout", "-q", "-b", "side");
+      await writeFile(join(ws.path, "side.txt"), "s\n");
+      await git(ws.path, "add", ".");
+      await git(ws.path, "commit", "-q", "-m", "side");
+      await git(ws.path, "checkout", "-q", ws.branch);
+      await writeFile(join(ws.path, "main.txt"), "m\n");
+      await git(ws.path, "add", ".");
+      await git(ws.path, "commit", "-q", "-m", "mainline");
+
+      // merge -s ours --no-commit: MERGE_HEAD set, tree identical to HEAD.
+      await git(ws.path, "merge", "-q", "-s", "ours", "--no-commit", "--no-ff", "side");
+      expect(await git(ws.path, "status", "--porcelain")).toBe("");
+      await expect(driver.destroy(ws)).rejects.toThrow(/merge in progress/);
+      await git(ws.path, "merge", "--abort");
+
+      // cherry-pick that conflicts, resolved by taking HEAD's tree: CHERRY_PICK_HEAD stays, status is clean.
+      await writeFile(join(ws.path, "side.txt"), "different\n");
+      await git(ws.path, "add", ".");
+      await git(ws.path, "commit", "-q", "-m", "conflicting side.txt");
+      const pick = await gitRun(ws.path, "cherry-pick", "side");
+      expect(pick.code).not.toBe(0);
+      await git(ws.path, "checkout", "HEAD", "--", ".");
+      await git(ws.path, "clean", "-fdq");
+      expect(await git(ws.path, "status", "--porcelain")).toBe("");
+      await expect(driver.destroy(ws)).rejects.toThrow(/cherry-pick in progress/);
+      expect(existsSync(ws.path)).toBe(true);
+      await git(ws.path, "cherry-pick", "--abort");
+      await driver.destroy(ws);
+      expect(existsSync(ws.path)).toBe(false);
+    });
+
+    test("triage 2: refuses when a commit is only reachable from the HEAD reflog", async () => {
+      const { driver, ws } = await fresh();
+      await git(ws.path, "checkout", "-q", "--detach");
+      await writeFile(join(ws.path, "lost.txt"), "work\n");
+      await git(ws.path, "add", ".");
+      await git(ws.path, "commit", "-q", "-m", "detached work");
+      const lost = await git(ws.path, "rev-parse", "HEAD");
+      await git(ws.path, "checkout", "-q", ws.branch); // moves away: HEAD is clean and on the branch
+      expect(await git(ws.path, "status", "--porcelain")).toBe("");
+      await expect(driver.destroy(ws)).rejects.toThrow(/HEAD reflog[\s\S]*not reachable from any branch/);
+      expect(existsSync(ws.path)).toBe(true);
+      // Putting the commit on a branch makes destroy safe.
+      await git(ws.path, "branch", "rescue", lost);
+      await driver.destroy(ws);
+      expect(existsSync(ws.path)).toBe(false);
+      expect(await git(mirror, "rev-parse", "refs/heads/rescue")).toBe(lost);
+      await git(mirror, "branch", "-D", "rescue");
+    });
+
+    test("triage 3: deleteBranch refuses when the branch tip is not reachable from another ref", async () => {
+      const { driver, ws } = await fresh();
+      await writeFile(join(ws.path, "done.txt"), "ok\n");
+      await git(ws.path, "add", ".");
+      await git(ws.path, "commit", "-q", "-m", "work");
+      const tip = await git(ws.path, "rev-parse", "HEAD");
+      await expect(driver.destroy(ws, { deleteBranch: true })).rejects.toThrow(/refusing to delete agent\/[\s\S]*not reachable from any other/);
+      expect(existsSync(ws.path)).toBe(true); // refused before removing anything
+      expect(await git(mirror, "rev-parse", ws.branch)).toBe(tip);
+      // Once another ref holds the tip, the branch may go.
+      await git(mirror, "update-ref", "refs/heads/keeper", tip);
+      await driver.destroy(ws, { deleteBranch: true });
+      expect(existsSync(ws.path)).toBe(false);
+      expect((await gitRun(mirror, "rev-parse", "--verify", "--quiet", `refs/heads/${ws.branch}`)).code).toBe(1);
+      expect(await git(mirror, "rev-parse", "refs/heads/keeper")).toBe(tip);
+      await git(mirror, "update-ref", "-d", "refs/heads/keeper");
+    });
+
+    test("triage 3: with discardChanges the caller opted in, so deleteBranch goes ahead", async () => {
+      const { driver, ws } = await fresh();
+      await writeFile(join(ws.path, "done.txt"), "ok\n");
+      await git(ws.path, "add", ".");
+      await git(ws.path, "commit", "-q", "-m", "work");
+      await driver.destroy(ws, { deleteBranch: true, discardChanges: true });
+      expect(existsSync(ws.path)).toBe(false);
+      expect((await gitRun(mirror, "rev-parse", "--verify", "--quiet", `refs/heads/${ws.branch}`)).code).toBe(1);
+    });
+  });
+}
