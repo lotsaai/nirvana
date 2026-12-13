@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createWorktreeDriver, type Workspace, type WorkspaceDriver } from "../src/index.ts";
+import { createJjDriver, createWorktreeDriver, jjUnsupportedReason, probeTools, type Workspace, type WorkspaceDriver } from "../src/index.ts";
 import { git, gitRun, isolateHome, makeRepos } from "./helpers.ts";
 
 /**
@@ -12,7 +12,11 @@ import { git, gitRun, isolateHome, makeRepos } from "./helpers.ts";
 const drivers: Array<{ name: string; make: (root: string) => WorkspaceDriver }> = [
   { name: "worktree", make: (root) => createWorktreeDriver({ root }) },
 ];
-export const registerDriver = (d: (typeof drivers)[number]) => drivers.push(d);
+if (!jjUnsupportedReason(await probeTools())) {
+  drivers.push({ name: "jj", make: (root) => createJjDriver({ root }) });
+} else {
+  console.warn("jj driver contract tests skipped: jj/git missing or too old");
+}
 
 let home: Awaited<ReturnType<typeof isolateHome>>;
 let mirror: string;
@@ -55,9 +59,10 @@ for (const d of drivers) {
     });
 
     test("triage 1: refuses during a merge or cherry-pick whose tree matches HEAD", async () => {
-      const { driver, ws } = await fresh();
+      const { driver, ws, id } = await fresh();
+      const side = `side-${id}`;
       // A side commit that is not an ancestor of HEAD.
-      await git(ws.path, "checkout", "-q", "-b", "side");
+      await git(ws.path, "checkout", "-q", "-b", side);
       await writeFile(join(ws.path, "side.txt"), "s\n");
       await git(ws.path, "add", ".");
       await git(ws.path, "commit", "-q", "-m", "side");
@@ -67,7 +72,7 @@ for (const d of drivers) {
       await git(ws.path, "commit", "-q", "-m", "mainline");
 
       // merge -s ours --no-commit: MERGE_HEAD set, tree identical to HEAD.
-      await git(ws.path, "merge", "-q", "-s", "ours", "--no-commit", "--no-ff", "side");
+      await git(ws.path, "merge", "-q", "-s", "ours", "--no-commit", "--no-ff", side);
       expect(await git(ws.path, "status", "--porcelain")).toBe("");
       await expect(driver.destroy(ws)).rejects.toThrow(/merge in progress/);
       await git(ws.path, "merge", "--abort");
@@ -76,7 +81,7 @@ for (const d of drivers) {
       await writeFile(join(ws.path, "side.txt"), "different\n");
       await git(ws.path, "add", ".");
       await git(ws.path, "commit", "-q", "-m", "conflicting side.txt");
-      const pick = await gitRun(ws.path, "cherry-pick", "side");
+      const pick = await gitRun(ws.path, "cherry-pick", side);
       expect(pick.code).not.toBe(0);
       await git(ws.path, "checkout", "HEAD", "--", ".");
       await git(ws.path, "clean", "-fdq");
