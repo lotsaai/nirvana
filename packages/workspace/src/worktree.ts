@@ -25,7 +25,7 @@ const gitEnv = () => safeEnv({ GIT_TERMINAL_PROMPT: "0" });
 const git = (argv: string[], cwd: string) => run(["git", ...argv], cwd, gitEnv());
 const gitChecked = (argv: string[], cwd: string, opts?: RunOptions) => runChecked(["git", ...argv], cwd, gitEnv(), opts);
 /** Destroy's safety listings must see every file; a huge cap (runChecked still throws if even this truncates). */
-const LISTING: RunOptions = { maxOutputBytes: 256 * 1024 * 1024 };
+const LISTING: RunOptions = { maxOutputBytes: 256 * 1024 * 1024, requireCompleteOutput: true };
 
 /**
  * v0 workspace driver: one git worktree per task on branch `agent/<taskId>`.

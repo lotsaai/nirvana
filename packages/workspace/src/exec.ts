@@ -22,6 +22,8 @@ export interface RunOptions {
   timeoutMs?: number;
   /** Keep at most this many bytes of each of stdout and stderr; the rest is dropped. Default 1 MiB. */
   maxOutputBytes?: number;
+  /** runChecked only: throw if stdout was truncated. For callers that parse stdout to make safety decisions. */
+  requireCompleteOutput?: boolean;
 }
 
 export interface CollectControl {
@@ -121,6 +123,7 @@ export async function run(
       stderr: err.text,
       timedOut,
       truncated: out.truncated || err.truncated,
+      stdoutTruncated: out.truncated,
       ...(timedOut ? { stderr: `${err.text}\n[timed out after ${timeoutMs}ms; killed]\n` } : {}),
     };
   } catch (e) {
@@ -134,8 +137,9 @@ export async function run(
 }
 
 /**
- * Like run(), but throws with the command's stderr when it exits non-zero or times out. It also throws when
- * stdout or stderr was truncated: callers use the output to make safety decisions, so partial output fails closed.
+ * Like run(), but throws with the command's stderr when it exits non-zero or times out. With
+ * `requireCompleteOutput` it also throws when stdout was truncated, so callers that parse stdout for safety
+ * decisions fail closed on partial output. Truncated stderr never throws: nobody parses it.
  */
 export async function runChecked(
   argv: string[],
@@ -147,7 +151,7 @@ export async function runChecked(
   if (r.code !== 0 || r.timedOut) {
     throw new Error(`${argv.join(" ")} failed (exit ${r.code}${r.timedOut ? ", timed out" : ""}): ${r.stderr.trim() || r.stdout.trim()}`);
   }
-  if (r.truncated) {
+  if (opts.requireCompleteOutput && r.stdoutTruncated) {
     throw new Error(`${argv.join(" ")}: output was truncated at ${opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES} bytes; refusing to use partial output`);
   }
   return r.stdout;

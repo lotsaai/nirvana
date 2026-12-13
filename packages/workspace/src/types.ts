@@ -40,6 +40,8 @@ export interface ExecResult {
   timedOut: boolean;
   /** stdout or stderr exceeded maxOutputBytes and was cut (a marker is appended to the cut stream). */
   truncated: boolean;
+  /** stdout alone exceeded maxOutputBytes and was cut. */
+  stdoutTruncated: boolean;
 }
 
 export interface ExecOptions {

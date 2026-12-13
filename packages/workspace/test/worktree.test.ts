@@ -351,9 +351,17 @@ describe("exec", () => {
 describe("truncated git output fails closed", () => {
   test("runChecked throws when output was truncated", async () => {
     await expect(
-      runChecked(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a"], tmp, safeEnv(), { maxOutputBytes: 100 }),
+      runChecked(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a"], tmp, safeEnv(), { maxOutputBytes: 100, requireCompleteOutput: true }),
     ).rejects.toThrow(/truncated/);
+    // Without the flag, or when only stderr is huge, a successful command does not throw.
+    await runChecked(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a"], tmp, safeEnv(), { maxOutputBytes: 100 });
+    await runChecked(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a >&2"], tmp, safeEnv(), { maxOutputBytes: 100, requireCompleteOutput: true });
     expect(await runChecked(["echo", "ok"], tmp, safeEnv(), { maxOutputBytes: 100 })).toBe("ok\n");
+  });
+
+  test("a successful command with huge stderr does not throw by default", async () => {
+    const out = await runChecked(["sh", "-c", "echo ok; head -c 3000000 /dev/zero | tr '\\0' e >&2"], tmp);
+    expect(out).toBe("ok\n");
   });
 
   test("destroy refuses an assume-unchanged edit past the default 1 MiB cap of ls-files output", async () => {
