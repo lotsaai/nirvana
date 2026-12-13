@@ -2,10 +2,13 @@
   "name": "nirvana",
   "private": true,
   "type": "module",
-  "workspaces": ["packages/*"],
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
-    "typecheck": "tsc -b",
-    "test": "bun test"
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "bun test",
+    "test:integration": "NIRVANA_INTEGRATION=1 bun test packages/agents/test/integration"
   },
   "devDependencies": {
     "@types/bun": "latest",
