@@ -18,6 +18,8 @@ import type { SessionSpec } from "../../src/types.ts";
 import { INTEGRATION, TEST_TIMEOUT_MS, makeSandbox, reapAndVerify, requirePiCredentials, runChild, type Sandbox } from "./helpers.ts";
 
 const MODEL = process.env.NIRVANA_IT_PI_MODEL ?? "gpt-6.2-sol";
+/** Provider-qualified, as SessionSpec.model expects. */
+const MODEL_REF = `openai-codex/${MODEL}`;
 const CHILD = join(import.meta.dir, "child-pi.ts");
 
 describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
@@ -64,6 +66,7 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
     const ws = await sb.mk("it-a");
     const spec: SessionSpec = {
       taskId: "it-a",
+      model: MODEL_REF,
       prompt: "Create hello.ts in the current directory that prints the word hi (console.log). Run it with `bun hello.ts` to confirm. Keep it brief.",
     };
     const a = await runChild(sb, CHILD, { mode: "start", spec, ws, sessionDir }, env);
@@ -83,6 +86,7 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
     const ws = await sb.mk("it-b");
     const spec: SessionSpec = {
       taskId: "it-b",
+      model: MODEL_REF,
       prompt: "First run `sleep 8 && echo warmed` with the bash tool. After it finishes, create a file named done.txt containing exactly the text ok. Then reply with the word finished.",
     };
     const b1 = await runChild(sb, CHILD, { mode: "start", spec, ws, sessionDir }, env, { killAfterToolCallMs: 1500 });
@@ -117,6 +121,7 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
     const ws = await sb.mk("it-c");
     const spec: SessionSpec = {
       taskId: "it-c",
+      model: MODEL_REF,
       prompt: "Before doing anything else you MUST call the ask_owner tool to ask which greeting word to use, offering options hi and hello. After the owner answers, write exactly that word into greeting.txt, then reply done.",
     };
     const c1 = await runChild(sb, CHILD, { mode: "start", spec, ws, sessionDir }, env);
