@@ -34,7 +34,7 @@ import type {
  * policy) and context files/skills from `agentDir` (default ~/.pi/agent) and <workspace>/.pi, and extensions
  * (`loadExtensions`, default true). Extensions are code that runs IN THIS PROCESS with this process's full
  * environment. Isolation is therefore the hosting process's job: run each session in its own process with a
- * scrubbed environment (the daemon does; scripts/spike-pi.ts shows it). Only the bash tool's commands get the
+ * scrubbed environment (the daemon does; test/integration/child-pi.ts shows it). Only the bash tool's commands get the
  * allowlisted `safeEnv` environment from this adapter.
  */
 

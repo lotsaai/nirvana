@@ -32,7 +32,7 @@ import type {
  *   tool call, the hook fires again with the same tool_use id, and this time returns `allow` with
  *   `updatedInput.answers` filled in, so the tool returns the owner's answer to the model.
  * - Auth: CLAUDE_CODE_OAUTH_TOKEN is passed to the CLI process only (Claude Code itself does not pass it on to
- *   the Bash commands it runs; see the spike notes). Without it, the machine's own Claude login is used.
+ *   the Bash commands it runs; see the design doc and the Claude integration test). Without it, the machine's own Claude login is used.
  */
 
 export const QUESTION_TOOLS = ["AskUserQuestion"] as const;
