@@ -467,3 +467,81 @@ describe.skipIf(!!unsupported)("jj driver: exec", () => {
     await expect(f.driver.checkpoint(alien)).rejects.toThrow(/cannot checkpoint a worktree workspace/);
   });
 });
+
+describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
+  test("fix 1: a checkpoint retry re-verifies the git ref; it fails while the ref is blocked and repairs it once unblocked", async () => {
+    const f = fresh();
+    const ws = await f.create();
+    await writeFile(join(ws.path, "k.txt"), "k\n");
+    await jj(ws.path, "commit", "-m", "k");
+    const tip = await git(ws.path, "rev-parse", "HEAD");
+    const lock = `${join(mirror, "refs", "heads", ws.branch)}.lock`;
+    await writeFile(lock, "");
+    try {
+      await expect(f.driver.checkpoint(ws)).rejects.toThrow(/exported ref/);
+      await expect(f.driver.checkpoint(ws)).rejects.toThrow(/exported ref/);
+    } finally {
+      await rm(lock, { force: true });
+    }
+    // Unblocked, the retry repairs the branch, and destroy is then allowed.
+    await f.driver.destroy(ws);
+    expect(await ref(mirror, `refs/heads/${ws.branch}`)).toBe(tip);
+  });
+
+  test("fix 2: a create that loses a race for the same task id never touches the winner's workspace", async () => {
+    for (let round = 0; round < 3; round++) {
+      const f = fresh();
+      await f.create(`${f.id}hub`); // hub exists, so both racers get straight to workspace add
+      const results = await Promise.allSettled([f.create(), f.create()]);
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const winner = (results.find((r) => r.status === "fulfilled") as PromiseFulfilledResult<JjWorkspace>).value;
+      expect(existsSync(join(winner.path, ".jj"))).toBe(true);
+      expect((await jj(winner.hubPath, "workspace", "list", "-T", 'name ++ "\\n"')).split("\n")).toContain(winner.workspaceName);
+      expect(await git(winner.path, "symbolic-ref", "HEAD")).toBe(`refs/heads/${winner.branch}`);
+      expect(await refExists(mirror, `refs/heads/${winner.branch}`)).toBe(true);
+      await f.driver.destroy(winner, { deleteBranch: true });
+    }
+  });
+
+  test("fix 3: checkpoint does not publish an intermediate commit while a rebase is in progress", async () => {
+    const f = fresh();
+    const ws = await f.create();
+    await git(ws.path, "checkout", "-q", "--detach");
+    await commitFile(ws, "a.txt", "A");
+    await commitFile(ws, "b.txt", "B");
+    const r = await gitRun(ws.path, "-c", "sequence.editor=sed -i s/^pick/edit/", "rebase", "-i", "HEAD~2");
+    expect(r.code).toBe(0); // stopped at A, rebase in progress
+    await f.driver.checkpoint(ws);
+    expect(await ref(mirror, `refs/heads/${ws.branch}`)).toBe(ws.baseSha);
+    await git(ws.path, "rebase", "--abort");
+    expect(await ref(mirror, `refs/heads/${ws.branch}`)).toBe(ws.baseSha);
+  });
+
+  test("fix 4: deleteBranch works after plain git moved the branch behind the hub's back", async () => {
+    const f = fresh();
+    const ws = await f.create();
+    await f.driver.destroy(ws); // branch stays; the hub last saw it at the base
+    const moved = await git(mirror, "commit-tree", "-p", ws.baseSha, "-m", "moved", `${ws.baseSha}^{tree}`);
+    await git(mirror, "update-ref", `refs/heads/${ws.branch}`, moved);
+    await git(mirror, "update-ref", `refs/heads/keeper-${f.id}`, moved); // another ref holds it, so deleting is safe
+    await f.driver.destroy(ws, { deleteBranch: true });
+    expect(await refExists(mirror, `refs/heads/${ws.branch}`)).toBe(false);
+    expect(await ref(mirror, `refs/heads/keeper-${f.id}`)).toBe(moved);
+  });
+
+  test("fix 5: a hub lock held by a live initializer is not reclaimed as stale", async () => {
+    const f = fresh({ lockStaleMs: 300 });
+    const script = join(import.meta.dir, "fixtures", "create-one.ts");
+    // Child holds the lock for 1.5s (5x the stale threshold) while initializing.
+    const child = run([process.execPath, script, f.root, mirror, `${f.id}-c`, "300", "1500"], home.dir, safeEnv(), { timeoutMs: 60_000 });
+    const lockDir = () => readdir(join(f.root, ".hub")).then((e) => e.some((n) => n.endsWith(".lock")), () => false);
+    while (!(await lockDir())) await Bun.sleep(10);
+    let inits = 0;
+    const mine = createJjDriver({ root: f.root, lockStaleMs: 300, beforeHubInit: () => void inits++ });
+    const ws = (await mine.create({ taskId: `${f.id}-m`, repoPath: mirror, baseRef: "main" })) as JjWorkspace;
+    const c = await child;
+    expect(c.code).toBe(0);
+    expect(inits).toBe(0); // the child's init was respected; we never initialized a second hub
+    expect(ws.hubPath).toBe(JSON.parse(c.stdout).hubPath);
+  });
+});

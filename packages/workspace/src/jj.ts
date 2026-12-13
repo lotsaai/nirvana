@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, rename, rm, stat } from "node:fs/promises";
+import { appendFile, mkdir, rename, rm, stat, utimes } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { run, runChecked, safeEnv, type RunOptions } from "./exec.ts";
 import {
@@ -24,6 +24,8 @@ export interface JjDriverOptions {
   beforeRemove?: (ws: Workspace) => Promise<void>;
   /** Test seam: runs inside the hub-init critical section, only when this call is the one that initializes the hub. */
   beforeHubInit?: (hubPath: string) => Promise<void> | void;
+  /** Test seam: a hub lock untouched for this long is reclaimed as abandoned. Default 2 minutes. */
+  lockStaleMs?: number;
 }
 
 const JJ_USER = "nirvana";
@@ -34,7 +36,7 @@ const hubMutex = new Map<string, Promise<void>>();
 const LOCK_STALE_MS = 2 * 60 * 1000;
 const LOCK_WAIT_MS = 3 * 60 * 1000;
 
-async function withHubLock<T>(hub: string, fn: () => Promise<T>): Promise<T> {
+async function withHubLock<T>(hub: string, staleMs: number, fn: () => Promise<T>): Promise<T> {
   const prev = hubMutex.get(hub) ?? Promise.resolve();
   let release!: () => void;
   const mine = new Promise<void>((r) => (release = r));
@@ -52,14 +54,17 @@ async function withHubLock<T>(hub: string, fn: () => Promise<T>): Promise<T> {
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
         const age = await stat(lockDir).then((s) => Date.now() - s.mtimeMs, () => 0);
-        if (age > LOCK_STALE_MS) await rm(lockDir, { recursive: true, force: true }); // holder died
+        if (age > staleMs) await rm(lockDir, { recursive: true, force: true }); // holder died
         else if (Date.now() > deadline) throw new Error(`timed out waiting for hub lock ${lockDir}`);
         else await Bun.sleep(25);
       }
     }
+    // Keep the lock fresh while we hold it, so a slow init is never mistaken for a dead holder.
+    const refresh = setInterval(() => void utimes(lockDir, new Date(), new Date()).catch(() => {}), Math.max(10, staleMs / 4));
     try {
       return await fn();
     } finally {
+      clearInterval(refresh);
       await rm(lockDir, { recursive: true, force: true });
     }
   } finally {
@@ -101,7 +106,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
   async function ensureHub(repo: string): Promise<string> {
     const hub = hubPathFor(repo);
     if (existsSync(hub)) return hub;
-    await withHubLock(hub, async () => {
+    await withHubLock(hub, opts.lockStaleMs ?? LOCK_STALE_MS, async () => {
       if (existsSync(hub)) return; // another creator published it while we waited
       await opts.beforeHubInit?.(hub);
       // Initialize beside the final path and rename: the hub path never exists half-built.
@@ -138,7 +143,9 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
     await jjChecked(["st"], ws.path); // snapshot the working copy and import raw git commits/HEAD
 
     // Finalized tip: the newest non-empty commit at or below @-. A non-empty @ is unfinished work, never published.
-    const tips = await jjLines(`heads(::@- ~ ::${commitRevset(ws.baseSha)} ~ empty())`, ws.path);
+    // Mid-operation (e.g. an unfinished rebase) HEAD is an intermediate commit; publishing it would outlive an abort.
+    const operation = await gitOperationInProgress(ws.path);
+    const tips = operation ? [] : await jjLines(`heads(::@- ~ ::${commitRevset(ws.baseSha)} ~ empty())`, ws.path);
     if (tips.length === 1) {
       const tip = tips[0]!;
       const marks = await jjLines(bookmarkRevset(ws.branch), ws.path);
@@ -152,11 +159,16 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
       }
     }
 
+    // Whenever the bookmark exists, the git ref must hold it: a retry after a blocked export has nothing left to move
+    // but still has to prove the branch is where the work is.
+    const held = await jjLines(bookmarkRevset(ws.branch), ws.path);
+    if (held.length === 1) await exportAndVerify(ws.path, ws.repoPath, ws.branch, held[0]);
+
     // Re-attach git HEAD to the branch only when that cannot change anything: HEAD is detached, the branch already
     // points at HEAD's commit, and no git operation is mid-flight.
     const head = (await gitChecked(["rev-parse", "HEAD"], ws.path)).trim();
     const detached = (await git(["symbolic-ref", "-q", "HEAD"], ws.path)).code !== 0;
-    if (detached && (await refSha(ws.repoPath, `refs/heads/${ws.branch}`)) === head && !(await gitOperationInProgress(ws.path))) {
+    if (detached && (await refSha(ws.repoPath, `refs/heads/${ws.branch}`)) === head && !operation) {
       await gitChecked(["switch", ws.branch], ws.path);
     }
   }
@@ -193,10 +205,15 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
 
       // Roll back only what this attempt created: the path did not exist and the workspace name was free (both
       // checked above); the bookmark is deleted only if our own `bookmark create` succeeded.
+      await mkdir(root, { recursive: true });
+      // Non-recursive mkdir is the claim on the path: EEXIST means another create owns it, and we fail without
+      // touching anything of theirs (no rollback runs for a claim we never made).
+      await mkdir(path);
       let createdBookmark = false;
+      let workspaceAdded = false;
       try {
-        await mkdir(root, { recursive: true });
         await jjChecked(["workspace", "add", "--colocate", "--name", workspaceName, "-r", commitRevset(baseSha), path], hub);
+        workspaceAdded = true;
         await jjChecked(["bookmark", "create", branch, "-r", commitRevset(baseSha)], path);
         createdBookmark = true;
         await exportAndVerify(path, repo, branch, baseSha);
@@ -213,9 +230,8 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
             problems.push(`${what}: ${(err as Error).message}`);
           }
         };
-        await attempt("forget workspace", async () => {
-          if ((await workspaceNames(hub)).includes(workspaceName)) await jjChecked(["workspace", "forget", workspaceName], hub);
-        });
+        // Forget only a workspace this attempt added: the name may belong to a racing create that won.
+        if (workspaceAdded) await attempt("forget workspace", () => jjChecked(["workspace", "forget", workspaceName], hub));
         if (createdBookmark) {
           await attempt("delete bookmark", async () => {
             await jjChecked(["bookmark", "delete", branch], hub);
@@ -238,6 +254,9 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
     async destroy(ws: Workspace, dopts: DestroyWorkspaceOptions = {}): Promise<void> {
       if (ws.driver !== "jj") throw new Error(`jj driver cannot destroy a ${ws.driver} workspace`);
       const present = existsSync(ws.path);
+      // The hub only knows refs it has imported; plain git may have moved the branch since. Without this, the
+      // bookmark delete below could never export (jj refuses to overwrite a ref it has not seen).
+      if (existsSync(ws.hubPath)) await jjChecked(["git", "import"], ws.hubPath);
 
       if (present && !dopts.discardChanges) {
         // Git-level view first (it also sees large, ignored and flagged files jj skips or cannot see).
