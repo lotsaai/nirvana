@@ -573,4 +573,21 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     await expect(f.driver.destroy(ws)).rejects.toThrow(new RegExp(`${ws.branch}.*conflict`));
     expect(existsSync(ws.path)).toBe(true);
   });
+
+  test("fix 2: a bookmark conflicted between a deletion and a commit is detected (checkpoint throws, destroy refuses)", async () => {
+    const f = fresh();
+    const ws = await f.create();
+    const lock = `${join(mirror, "refs", "heads", ws.branch)}.lock`;
+    await writeFile(lock, ""); // the deletion cannot be exported
+    try {
+      await jj(ws.path, "bookmark", "delete", ws.branch);
+    } finally {
+      await rm(lock, { force: true });
+    }
+    const other = await git(mirror, "commit-tree", "-p", ws.baseSha, "-m", "elsewhere", `${ws.baseSha}^{tree}`);
+    await git(mirror, "update-ref", `refs/heads/${ws.branch}`, other); // plain git advances the branch jj deleted
+    await expect(f.driver.checkpoint(ws)).rejects.toThrow(new RegExp(`bookmark ${ws.branch} is conflicted`));
+    await expect(f.driver.destroy(ws)).rejects.toThrow(new RegExp(`bookmark ${ws.branch} is conflicted`));
+    expect(existsSync(ws.path)).toBe(true);
+  });
 });

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createJjDriver, createWorktreeDriver, jjUnsupportedReason, probeTools, type Workspace, type WorkspaceDriver } from "../src/index.ts";
 import { git, gitRun, isolateHome, makeRepos } from "./helpers.ts";
@@ -131,7 +131,7 @@ for (const d of drivers) {
       await git(mirror, "update-ref", "-d", "refs/heads/keeper");
     });
 
-    test("fix B: two concurrent deleteBranch destroys that are each other's only keeper cannot both delete", async () => {
+    for (const spelling of ["same path", "symlinked path"] as const) test(`fix B: two concurrent deleteBranch destroys that are each other's only keeper cannot both delete (${spelling})`, async () => {
       // Gate: the first destroy to pass its keeper check waits until a second one passes too (the race), or 300ms.
       let arrivals = 0;
       let release!: () => void;
@@ -147,7 +147,12 @@ for (const d of drivers) {
       const root = join(home.dir, "ws", d.name, `race${idA}`);
       const driver = d.make(root, seam);
       const wsA = await driver.create({ taskId: idA, repoPath: mirror, baseRef: "main" });
-      const wsB = await driver.create({ taskId: idB, repoPath: mirror, baseRef: "main" });
+      let repoB = mirror;
+      if (spelling === "symlinked path") {
+        repoB = join(home.dir, `mirror-link-${idB}.git`);
+        await symlink(mirror, repoB); // the same repository, spelled differently: it must still share one lock
+      }
+      const wsB = await driver.create({ taskId: idB, repoPath: repoB, baseRef: "main" });
       await writeFile(join(wsA.path, "w.txt"), "work\n");
       await git(wsA.path, "add", ".");
       await git(wsA.path, "commit", "-q", "-m", "work");

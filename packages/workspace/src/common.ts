@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import { run, runChecked, safeEnv, type RunOptions } from "./exec.ts";
 
 // Task ids become directory names and branch names, so keep them boring.
@@ -135,6 +135,19 @@ export async function assertBranchSafeToDelete(repo: string, branch: string): Pr
   }
 }
 
+/** The repository's canonical git common dir, so symlinked spellings of one mirror share a lock. */
+async function canonicalRepoKey(repo: string): Promise<string> {
+  const dir = resolve(repo);
+  const r = await git(["rev-parse", "--git-common-dir"], dir);
+  const common = r.code === 0 ? r.stdout.trim() : "";
+  const abs = common === "" ? dir : isAbsolute(common) ? common : resolve(dir, common);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs; // not a repository: the git commands that follow fail with the real error
+  }
+}
+
 const repoLocks = new Map<string, Promise<void>>();
 
 /**
@@ -143,7 +156,7 @@ const repoLocks = new Map<string, Promise<void>>();
  * In-process only (the daemon is the single writer per machine); callers serialize across processes themselves.
  */
 export async function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
-  const key = resolve(repo);
+  const key = await canonicalRepoKey(repo);
   const prev = repoLocks.get(key) ?? Promise.resolve();
   let release!: () => void;
   const mine = new Promise<void>((r) => (release = r));

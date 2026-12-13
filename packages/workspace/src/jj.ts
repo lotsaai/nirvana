@@ -144,11 +144,15 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
     if (ws.driver !== "jj") throw new Error(`jj driver cannot checkpoint a ${ws.driver} workspace`);
     if (!existsSync(ws.path)) return;
     await jjChecked(["st"], ws.path); // snapshot the working copy and import raw git commits/HEAD
-    // A bookmark with several targets (git moved the branch while an export was blocked) has no single tip to trust.
-    const targets = await jjLines(bookmarkRevset(ws.branch), ws.path);
-    if (targets.length > 1) {
+    // A conflicted bookmark (git moved the branch while an export was blocked) has no single tip to trust. Use jj's own
+    // flag: a deletion-versus-commit conflict shows a single target, so counting targets misses it.
+    const conflicted = lines(
+      await jjChecked(["bookmark", "list", "-T", 'if(remote, "", if(conflict, "C\\n", ""))', `exact:${JSON.stringify(ws.branch)}`], ws.path, LISTING),
+    );
+    if (conflicted.length > 0) {
+      const targets = await jjLines(bookmarkRevset(ws.branch), ws.path);
       throw new Error(
-        `bookmark ${ws.branch} is conflicted (${targets.length} targets: ${targets.map((t) => t.slice(0, 12)).join(", ")}); ` +
+        `bookmark ${ws.branch} is conflicted (${targets.length} target(s)${targets.length ? `: ${targets.map((t) => t.slice(0, 12)).join(", ")}` : ""}); ` +
           `resolve it with \`jj bookmark set ${ws.branch} -r <commit>\` before checkpoint or destroy`,
       );
     }
