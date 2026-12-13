@@ -66,6 +66,8 @@ export interface ClaudeMapperState {
   usage: { inputTokens: number; outputTokens: number; costUsd?: number };
   /** Cumulative `total_cost_usd` of the previous result in this run (fallback when the per-result field is absent). */
   prevTotalCost?: number;
+  /** The run resumes a saved session: its first cumulative total includes earlier runs' cost, so there is no baseline. */
+  resumed?: boolean;
 }
 
 /**
@@ -82,13 +84,17 @@ function resultCost(m: any, state: ClaudeMapperState): number | undefined {
     const costs = Object.values(since).map((v: any) => v?.costUSD);
     if (costs.length > 0 && costs.every((c) => typeof c === "number")) delta = (costs as number[]).reduce((a, b) => a + b, 0);
   }
-  if (delta === undefined && total !== undefined) delta = state.prevTotalCost !== undefined ? Math.max(0, total - state.prevTotalCost) : total;
+  if (delta === undefined && total !== undefined) {
+    if (state.prevTotalCost !== undefined) delta = Math.max(0, total - state.prevTotalCost);
+    else if (!state.resumed) delta = total;
+    // else: first result of a resumed run, no per-result data and no baseline: omit rather than guess.
+  }
   if (total !== undefined) state.prevTotalCost = total;
   return delta;
 }
 
-export function newMapperState(cwd: string): ClaudeMapperState {
-  return { cwd, usage: { inputTokens: 0, outputTokens: 0 } };
+export function newMapperState(cwd: string, resumed = false): ClaudeMapperState {
+  return { cwd, ...(resumed ? { resumed } : {}), usage: { inputTokens: 0, outputTokens: 0 } };
 }
 
 function toolResultText(content: unknown): string {
@@ -241,7 +247,7 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
   const readToken = opts.oauthToken ?? (() => process.env.CLAUDE_CODE_OAUTH_TOKEN);
 
   function launch(spec: SessionSpec, ws: Workspace, resume?: { handle: ResumeHandle; input?: ResumeInput | undefined }): AgentRun {
-    const state = newMapperState(ws.path);
+    const state = newMapperState(ws.path, resume !== undefined);
     const events = new Channel<AgentEventEnvelope>();
     const input = new Channel<SDKUserMessage>();
     const abortController = new AbortController();

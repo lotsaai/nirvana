@@ -426,6 +426,75 @@ describe("PiAdapter (faux model)", () => {
     expect(off.output).not.toContain("EXT-LOADED");
   });
 
+  const writeExt = (root: string, body: string) => {
+    mkdirSync(join(root, "agent", "extensions"), { recursive: true });
+    writeFileSync(join(root, "agent", "extensions", "life.ts"), body);
+  };
+  const lifecycleExt = (startBody: string) => `export default function (pi: any) {
+  let ready = false;
+  pi.on("session_start", async () => { ${startBody} ready = true; });
+  pi.registerTool({ name: "needs_start", label: "n", description: "n", parameters: { type: "object", properties: {} },
+    async execute() { if (!ready) throw new Error("NOT-STARTED"); return { content: [{ type: "text", text: "STARTED" }], details: {} }; } });
+}\n`;
+
+  test("extension lifecycle: session_start runs before the prompt on start and on resume", async () => {
+    const t = await setup();
+    writeExt(t.root, lifecycleExt(""));
+    const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt, model: t.rt.getPhysicalModel("faux", "m1") as any });
+    t.core.setResponses([fauxAssistantMessage([fauxToolCall("needs_start", {})]), fauxAssistantMessage("ok")]);
+    const run = adapter.start(spec(), t.ws);
+    const out = ofType(await collect(run), "tool_result")[0]!;
+    expect(out.output).toBe("STARTED");
+    const first = await run.result();
+    expect(first.status).toBe("completed");
+
+    t.core.setResponses([fauxAssistantMessage([fauxToolCall("needs_start", {})]), fauxAssistantMessage("ok2")]);
+    const run2 = adapter.resume(first.handle, spec(), t.ws, { prompt: "again" });
+    expect(ofType(await collect(run2), "tool_result")[0]!.output).toBe("STARTED");
+  });
+
+  test("extension lifecycle: a throwing session_start handler fails the run with its message", async () => {
+    const t = await setup();
+    writeExt(t.root, lifecycleExt(`throw new Error("EXT-BOOM");`));
+    const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt, model: t.rt.getPhysicalModel("faux", "m1") as any });
+    t.core.setResponses([fauxAssistantMessage("should not run")]);
+    const run = adapter.start(spec(), t.ws);
+    const evs = await collect(run);
+    const r = await run.result();
+    expect(r.status).toBe("failed");
+    expect(r.summary).toContain("EXT-BOOM");
+    expect(ofType(evs, "assistant_text")).toEqual([]);
+  });
+
+  test("extension that fails to load fails the run", async () => {
+    const t = await setup();
+    writeExt(t.root, `export default function (pi: any) { throw new Error("LOAD-BOOM"); }\n`);
+    const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt, model: t.rt.getPhysicalModel("faux", "m1") as any });
+    const run = adapter.start(spec(), t.ws);
+    await collect(run);
+    const r = await run.result();
+    expect(r.status).toBe("failed");
+    expect(r.summary).toContain("LOAD-BOOM");
+  });
+
+  test("question is published only after ask_owner's result is persisted", async () => {
+    const t = await setup();
+    t.core.setResponses([
+      fauxAssistantMessage([fauxToolCall("ask_owner", { text: "Which db?" }, { id: "q-9" })]),
+    ]);
+    const run = t.adapter.start(spec(), t.ws);
+    let fileAtQuestion = "";
+    let sessionFile = "";
+    const evs = await collect(run, (e) => {
+      if (e.event.type === "session_started") sessionFile = String(e.event.handle.sessionFile);
+      if (e.event.type === "question") fileAtQuestion = readFileSync(sessionFile, "utf8");
+    });
+    expect((await run.result()).status).toBe("waiting");
+    expect(ofType(evs, "question").length).toBe(1);
+    const persisted = fileAtQuestion.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    expect(persisted.some((en) => en.message?.role === "toolResult" && en.message.toolName === "ask_owner" && en.message.details?.questionId === "q-9")).toBe(true);
+  });
+
   test("machine setup: agentDir settings apply and retries are not disabled", async () => {
     const t = await setup();
     mkdirSync(join(t.root, "agent"), { recursive: true });

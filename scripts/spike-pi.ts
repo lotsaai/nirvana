@@ -8,6 +8,7 @@
  * whose environment is safeEnv() only, so the parent's secrets (CLAUDE_CODE_OAUTH_TOKEN etc.) are absent from it.
  */
 import { mkdtempSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { readdir, readFile, readlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWorktreeDriver, run, runChecked, safeEnv, type Workspace } from "../packages/workspace/src/index.ts";
@@ -60,6 +61,8 @@ interface ChildOutcome {
   result?: ResultEnvelope;
   /** True once SIGKILL has actually been sent. */
   killSent: boolean;
+  /** The child and its descendants at the moment of the kill. */
+  killedTree: Set<number>;
   exitCode: number | null;
   /** The signal that terminated the child, from the OS ("SIGKILL" if our kill is what ended it). */
   exitSignal: string | null;
@@ -71,7 +74,7 @@ async function runChild(args: ChildArgs, opts: { killAfterToolCallMs?: number } 
   const proc = Bun.spawn([process.execPath, import.meta.path, "child", Buffer.from(JSON.stringify(args)).toString("base64")], {
     env, stdout: "pipe", stderr: "inherit", stdin: "ignore",
   });
-  const out: ChildOutcome = { events: [], killSent: false, exitCode: null, exitSignal: null };
+  const out: ChildOutcome = { events: [], killSent: false, killedTree: new Set(), exitCode: null, exitSignal: null };
   let killScheduled = false;
   const decoder = new TextDecoder();
   let buf = "";
@@ -84,7 +87,12 @@ async function runChild(args: ChildArgs, opts: { killAfterToolCallMs?: number } 
       show(msg.envelope);
       if (opts.killAfterToolCallMs !== undefined && !killScheduled && msg.envelope.event.type === "tool_call") {
         killScheduled = true;
-        setTimeout(() => { console.log("  >>> SIGKILL child"); out.killSent = true; proc.kill("SIGKILL"); }, opts.killAfterToolCallMs);
+        setTimeout(async () => {
+          out.killedTree = await descendantsOf(proc.pid);
+          console.log("  >>> SIGKILL child");
+          out.killSent = true;
+          proc.kill("SIGKILL");
+        }, opts.killAfterToolCallMs);
       }
     } else if (msg.result) out.result = msg.result;
   };
@@ -98,6 +106,58 @@ async function runChild(args: ChildArgs, opts: { killAfterToolCallMs?: number } 
   out.exitCode = await proc.exited;
   out.exitSignal = proc.signalCode;
   return out;
+}
+
+/** Pids (other than ours) that are alive and either have their cwd inside `dir` or are in `known` (the killed child and its descendants). */
+async function liveProcs(dir: string, known: Set<number>) {
+  const found: { pid: number; cmd: string }[] = [];
+  for (const p of await readdir("/proc")) {
+    if (!/^\d+$/.test(p) || +p === process.pid) continue;
+    try {
+      let inside = known.has(+p);
+      if (!inside) {
+        const cwd = await readlink(`/proc/${p}/cwd`);
+        inside = cwd === dir || cwd.startsWith(dir + "/");
+      }
+      if (!inside) continue;
+      const stat = await readFile(`/proc/${p}/stat`, "utf8");
+      if (stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) === "Z") continue; // zombie: already dead
+      const cmd = (await readFile(`/proc/${p}/cmdline`, "utf8")).replace(/\0/g, " ").trim();
+      found.push({ pid: +p, cmd: cmd.slice(0, 100) });
+    } catch { /* gone or not ours */ }
+  }
+  return found;
+}
+
+/** `root` and all its descendants right now (call before killing root: afterwards orphans are reparented). */
+async function descendantsOf(root: number): Promise<Set<number>> {
+  const parent = new Map<number, number>();
+  for (const p of await readdir("/proc")) {
+    if (!/^\d+$/.test(p)) continue;
+    try {
+      const stat = await readFile(`/proc/${p}/stat`, "utf8");
+      parent.set(+p, +stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]!);
+    } catch { /* gone */ }
+  }
+  const out = new Set([root]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [pid, ppid] of parent) if (out.has(ppid) && !out.has(pid)) { out.add(pid); grew = true; }
+  }
+  return out;
+}
+
+/**
+ * Prove the killed run is really gone before resuming: kill everything left (cwd in the worktree, or descended
+ * from the killed child), re-scan, and return the survivors. `orphaned` says whether anything was left to kill.
+ */
+async function reapAndVerify(dir: string, known: Set<number>) {
+  await Bun.sleep(1500);
+  const left = await liveProcs(dir, known);
+  for (const o of left) { try { process.kill(o.pid, "SIGKILL"); } catch { /* gone */ } }
+  if (left.length) await Bun.sleep(500);
+  const survivors = await liveProcs(dir, known);
+  return { orphaned: left.length > 0, left, survivors };
 }
 
 const checks: Array<[string, boolean]> = [];
@@ -149,7 +209,11 @@ async function parent() {
     check("(b) handle captured and session file on disk", !!handle && existsSync(String(handle.sessionFile)));
     const doneB = join(wsB.path, "done.txt");
     check("(b) done.txt absent after the kill, before resume", !existsSync(doneB));
-    if (handle) {
+    const reaped = await reapAndVerify(wsB.path, b1.killedTree);
+    console.log(`  orphaned: ${reaped.orphaned ? "YES" : "NO"}${reaped.orphaned ? ` ${JSON.stringify(reaped.left)}` : ""}`);
+    check("(b) no process of the killed run survives (cwd in worktree or descended from the child)", reaped.survivors.length === 0);
+    check("(b) done.txt still absent after cleanup, before resume", !existsSync(doneB));
+    if (handle && reaped.survivors.length === 0) {
       console.log("  --- resuming from handle", JSON.stringify(handle));
       const b2 = await runChild({ mode: "resume", spec: specB, ws: wsB, sessionDir, handle });
       check("(b) resumed run completed", b2.result?.status === "completed");

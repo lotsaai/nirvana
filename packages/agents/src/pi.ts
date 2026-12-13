@@ -215,7 +215,10 @@ class PiRun {
   private abortedSignal!: () => void;
   private readonly abortedPromise = new Promise<"aborted">((r) => (this.abortedSignal = () => r("aborted")));
   private abortPromise: Promise<void> | undefined;
+  /** The question ask_owner recorded. Provisional until `questionPublished`: see publishQuestion(). */
   private question: { questionId: string; text: string; options?: string[] } | undefined;
+  private questionPublished = false;
+  private sm: SessionManager | undefined;
   private failure: string | undefined;
   private lastText = "";
   private modelError: string | undefined;
@@ -266,7 +269,7 @@ class PiRun {
         ...(this.usage.sawCost ? { costUsd: this.usage.costUsd } : {}),
       },
       handle,
-      ...(status === "waiting" && this.question ? { question: this.question } : {}),
+      ...(status === "waiting" && this.question && this.questionPublished ? { question: this.question } : {}),
     });
   }
 
@@ -344,7 +347,6 @@ class PiRun {
         const options =
           Array.isArray(params.options) && params.options.length > 0 ? params.options.map(String) : undefined;
         self.question = { questionId: toolCallId, text: String(params.text), ...(options ? { options } : {}) };
-        self.emit({ type: "question", ...self.question });
         return {
           content: [{ type: "text", text: ASK_OWNER_PLACEHOLDER }],
           details: { questionId: toolCallId },
@@ -370,6 +372,20 @@ class PiRun {
         return original(...args);
       };
     }
+  }
+
+  /**
+   * Publish the provisional question, but only once the SDK has persisted ask_owner's tool result (resume depends
+   * on it; listeners run before the SDK appends a message, so execute() and message_end are too early). If the
+   * result is not in the saved branch, nothing is published. Returns whether the question is published.
+   */
+  private publishQuestion(): boolean {
+    if (this.questionPublished) return true;
+    const q = this.question;
+    if (!q || !this.sm || pendingQuestionId(this.sm) !== q.questionId) return false;
+    this.questionPublished = true;
+    this.emit({ type: "question", ...q });
+    return true;
   }
 
   private onSessionEvent(event: AgentSessionEvent) {
@@ -417,7 +433,10 @@ class PiRun {
       case "turn_end": {
         // A question is pending but the agent loop only stops by itself when every tool of the batch asked to
         // terminate. If ask_owner shared its batch with other tools, stop here, after all results are stored.
-        if (this.question && !this.userAborted) void this.stopSession();
+        if (this.question && !this.userAborted) {
+          this.publishQuestion();
+          void this.stopSession();
+        }
         return;
       }
       default:
@@ -469,6 +488,12 @@ class PiRun {
       });
       await resourceLoader.reload();
 
+      this.sm = sm;
+      const loadErrors = resourceLoader.getExtensions().errors;
+      if (loadErrors.length > 0) {
+        throw new Error(`pi extension failed to load: ${loadErrors.map((e) => `${e.path}: ${e.error}`).join("; ")}`);
+      }
+
       ({ session } = await createAgentSession({
         cwd: this.ws.path,
         agentDir,
@@ -486,6 +511,20 @@ class PiRun {
       this.handle = { agent: "pi", sessionId: session.sessionId, sessionFile: session.sessionFile ?? "" };
       this.emit({ type: "session_started", handle: this.handle, model: `${model.provider}/${model.id}` });
       this.sessionReady();
+
+      // The startup lifecycle the Pi CLI's print/rpc modes run before prompting: emits session_start to extensions
+      // and runs their resource discovery. Without it extensions that initialise on session_start are half-started.
+      // Extension errors (a throwing session_start handler) fail the run rather than being swallowed.
+      const extensionErrors: string[] = [];
+      const binding = session.bindExtensions({
+        mode: "print",
+        onError: (err) => extensionErrors.push(`${err.extensionPath} (${err.event}): ${err.error}`),
+      });
+      binding.catch(() => {});
+      await Promise.race([binding, this.abortedPromise]);
+      if (!this.userAborted && extensionErrors.length > 0) {
+        throw new Error(`pi extension error on startup: ${extensionErrors.join("; ")}`);
+      }
 
       let prompt: string;
       if (!isResume) {
@@ -518,6 +557,7 @@ class PiRun {
         // An abort during a live run: let the SDK finish stopping it (tools killed) before the session is disposed.
         if (this.userAborted) await this.stopSession();
         else if (this.modelError !== undefined) this.fail(this.modelError);
+        else if (this.question && !this.publishQuestion()) this.fail("ask_owner's result was not persisted; no question was published");
       }
     } catch (e) {
       if (!this.userAborted) this.fail(errMsg(e));

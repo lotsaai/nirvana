@@ -190,6 +190,8 @@ describe("claude adapter", () => {
     const resumed = await fixture("answer-resume");
     const hookResults: any[] = [];
     let first: any = "unset";
+    let optionsResume: unknown;
+    const NO_PROMPT = Symbol("no-prompt");
     const queryFn = (args: QueryArgs) =>
       (async function* () {
         // The real CLI re-runs the deferred call and fires the hook with the same tool_use id.
@@ -198,7 +200,10 @@ describe("claude adapter", () => {
         hookResults.push(out);
         const given = out?.hookSpecificOutput?.updatedInput?.answers?.[tu.input.questions[0].question];
         const it = args.prompt[Symbol.asyncIterator]();
-        first = await Promise.race([it.next().then((r) => r.value), Promise.resolve("no-prompt")]);
+        // Race the raw next(): a queued prompt makes it resolve first (it comes first in the race); the sentinel only
+        // wins if the queue is empty. (Wrapping next() in .then() added a hop and made the sentinel always win.)
+        first = await Promise.race([it.next(), Promise.resolve(NO_PROMPT)]);
+        optionsResume = args.options.resume;
         for (const m of resumed as any[]) {
           // the tool result the model sees is built from the hook's answer, so a wrong/missing answer changes it
           yield m.type === "result" ? { ...m, result: `The owner chose ${given}` } : m;
@@ -208,7 +213,8 @@ describe("claude adapter", () => {
     const run = createClaudeAdapter({ queryFn, oauthToken: () => "tok-123" }).resume(handle, spec, ws, { answer: { questionId: tu.id, text: "Blue" } });
     const events = await collect(run);
     expectWellFormed(events);
-    expect(first).toBe("no-prompt"); // an answer resume sends no new prompt; the deferred call is the input
+    expect(first).toBe(NO_PROMPT); // an answer resume sends no new prompt; the deferred call is the input
+    expect(optionsResume).toBe(handle.sessionId);
     expect(hookResults).toEqual([
       {
         hookSpecificOutput: {
@@ -273,6 +279,22 @@ describe("claude adapter", () => {
     const costs = evs.filter((e) => e.type === "usage").map((e: any) => e.costUsd);
     expect(costs[0]).toBeCloseTo(0.1, 10);
     expect(costs[1]).toBeCloseTo(0.15, 10);
+  });
+
+  test("resumed run: a result without per-result cost data reports no costUsd; a fresh run keeps the total", async () => {
+    const noPerResult = (total: number) =>
+      [{ type: "system", subtype: "init", session_id: "s", model: "m" }, { type: "result", subtype: "success", is_error: false, session_id: "s", result: "r", total_cost_usd: total, usage: { input_tokens: 1, output_tokens: 1 } }] as any as SDKMessage[];
+    const usageOf = async (resumeRun: boolean) => {
+      const a = createClaudeAdapter({ oauthToken: () => undefined, queryFn: () => (async function* () { yield* noPerResult(5); })() });
+      const run = resumeRun ? a.resume({ agent: "claude", sessionId: "s", cwd: dir }, spec, ws, { prompt: "go" }) : a.start(spec, ws);
+      const evs = await collect(run);
+      return { ev: evs.map((e) => e.event).find((e) => e.type === "usage") as any, result: await run.result() };
+    };
+    const resumed = await usageOf(true);
+    expect("costUsd" in resumed.ev).toBe(false);
+    expect(resumed.result.usage.costUsd).toBeUndefined();
+    const fresh = await usageOf(false);
+    expect(fresh.ev.costUsd).toBe(5);
   });
 
   test("a hook for a different tool_use id still defers when answering", async () => {

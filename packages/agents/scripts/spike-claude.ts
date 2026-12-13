@@ -54,20 +54,56 @@ async function drive(tag: string, r: AgentRun) {
 }
 const check = (label: string, ok: boolean) => { console.log(`  ${ok ? "PASS" : "FAIL"}: ${label}`); if (!ok) process.exitCode = 1; };
 
-/** Pids (other than ours) whose cwd is inside `dir`, with their command lines. */
-async function procsIn(dir: string) {
+/** Pids (other than ours) that are alive and either have their cwd inside `dir` or are in `known` (the killed child and its descendants). */
+async function liveProcs(dir: string, known: Set<number>) {
   const found: { pid: number; cmd: string }[] = [];
   for (const p of await readdir("/proc")) {
     if (!/^\d+$/.test(p) || +p === process.pid) continue;
     try {
-      const cwd = await readlink(`/proc/${p}/cwd`);
-      if (cwd === dir || cwd.startsWith(dir + "/")) {
-        const cmd = (await readFile(`/proc/${p}/cmdline`, "utf8")).replace(/\0/g, " ").trim();
-        found.push({ pid: +p, cmd: short(cmd, 100) });
+      let inside = known.has(+p);
+      if (!inside) {
+        const cwd = await readlink(`/proc/${p}/cwd`);
+        inside = cwd === dir || cwd.startsWith(dir + "/");
       }
+      if (!inside) continue;
+      const stat = await readFile(`/proc/${p}/stat`, "utf8");
+      if (stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) === "Z") continue; // zombie: already dead
+      const cmd = (await readFile(`/proc/${p}/cmdline`, "utf8")).replace(/\0/g, " ").trim();
+      found.push({ pid: +p, cmd: cmd.slice(0, 100) });
     } catch { /* gone or not ours */ }
   }
   return found;
+}
+
+/** `root` and all its descendants right now (call before killing root: afterwards orphans are reparented). */
+async function descendantsOf(root: number): Promise<Set<number>> {
+  const parent = new Map<number, number>();
+  for (const p of await readdir("/proc")) {
+    if (!/^\d+$/.test(p)) continue;
+    try {
+      const stat = await readFile(`/proc/${p}/stat`, "utf8");
+      parent.set(+p, +stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]!);
+    } catch { /* gone */ }
+  }
+  const out = new Set([root]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [pid, ppid] of parent) if (out.has(ppid) && !out.has(pid)) { out.add(pid); grew = true; }
+  }
+  return out;
+}
+
+/**
+ * Prove the killed run is really gone before resuming: kill everything left (cwd in the worktree, or descended
+ * from the killed child), re-scan, and return the survivors. `orphaned` says whether anything was left to kill.
+ */
+async function reapAndVerify(dir: string, known: Set<number>) {
+  await Bun.sleep(1500);
+  const left = await liveProcs(dir, known);
+  for (const o of left) { try { process.kill(o.pid, "SIGKILL"); } catch { /* gone */ } }
+  if (left.length) await Bun.sleep(500);
+  const survivors = await liveProcs(dir, known);
+  return { orphaned: left.length > 0, left, survivors };
 }
 
 // ---- setup
@@ -101,6 +137,7 @@ try {
   const decoder = new TextDecoder();
   // Keep reading the child's output until its pipe closes, even after the kill: a settled event or a RESULT line
   // arriving late would show the run was not actually interrupted.
+  let killedTree = new Set<number>();
   let buf = "", sawCall = false, killed = false, childSettled = false, childResult = false;
   const doneFile = join(wsB.path, "done.txt");
   const reader = (async () => {
@@ -118,7 +155,8 @@ try {
           sawCall = true;
           void (async () => {
             await Bun.sleep(1500); // let the tool actually start
-            console.log(`  processes with cwd in worktree before kill: ${JSON.stringify(await procsIn(wsB.path))}`);
+            console.log(`  processes with cwd in worktree before kill: ${JSON.stringify(await liveProcs(wsB.path, new Set()))}`);
+            killedTree = await descendantsOf(proc.pid);
             console.log(`  >>> SIGKILL child ${proc.pid}`);
             killed = true;
             proc.kill("SIGKILL");
@@ -132,15 +170,11 @@ try {
   check("saw a tool_call before kill", sawCall);
   check("child was killed by SIGKILL (OS-reported) and never settled", killed && proc.signalCode === "SIGKILL" && !childSettled && !childResult);
   check("done.txt absent after the kill, before resume", !existsSync(doneFile));
-  await Bun.sleep(3000);
-  const orphans = await procsIn(wsB.path);
-  console.log(`  ORPHANS after kill (cwd in worktree): ${orphans.length ? JSON.stringify(orphans) : "none"}`);
-  const orphanClaude = orphans.some((p) => /claude/.test(p.cmd));
-  console.log(`  orphaned: ${orphanClaude ? "YES" : "NO"} (a claude process survived its parent)`);
-  // Documented daemon requirement (design: per-session process group, killed before resume): clean up before resuming.
-  for (const o of orphans) { try { process.kill(o.pid, "SIGKILL"); } catch {} }
-  if (orphans.length) { await Bun.sleep(500); console.log(`  after cleanup: ${JSON.stringify(await procsIn(wsB.path))}`); }
-  check("done.txt still absent after orphan cleanup, before resume", !existsSync(doneFile));
+  const reaped = await reapAndVerify(wsB.path, killedTree);
+  console.log(`  orphaned: ${reaped.orphaned ? "YES" : "NO"}${reaped.orphaned ? ` ${JSON.stringify(reaped.left)}` : ""}`);
+  check("no process of the killed run survives (cwd in worktree or descended from the child)", reaped.survivors.length === 0);
+  if (reaped.survivors.length) throw new Error(`survivors of the killed run, not resuming: ${JSON.stringify(reaped.survivors)}`);
+  check("done.txt still absent after cleanup, before resume", !existsSync(doneFile));
 
   const handle: ResumeHandle = JSON.parse(await readFile(handleFile, "utf8"));
   console.log(`  saved handle: ${JSON.stringify(handle)}`);
