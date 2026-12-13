@@ -24,7 +24,10 @@ export type ResumeHandle = { agent: AgentKind; sessionId: string; [k: string]: u
 
 export type AgentEvent =
   | { type: "session_started"; handle: ResumeHandle; model?: string }
-  /** One complete assistant message's text (no streaming deltas in v0). */
+  /**
+   * One completed text block of an assistant message (no streaming deltas in v0). An assistant message may
+   * produce several of these, interleaved with its tool_call events.
+   */
   | { type: "assistant_text"; text: string }
   | { type: "tool_call"; callId: string; name: string; input: unknown }
   | { type: "tool_result"; callId: string; isError: boolean; output: string }

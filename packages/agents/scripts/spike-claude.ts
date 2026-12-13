@@ -99,32 +99,48 @@ try {
   const task = "First run `sleep 25` with the Bash tool. After it finishes, create done.txt containing exactly: ok";
   const proc = Bun.spawn(["bun", import.meta.path, "child", "start", wsFile, handleFile, task], { stdout: "pipe", stderr: "inherit", env: process.env });
   const decoder = new TextDecoder();
-  let buf = "", sawCall = false;
-  outer: for await (const chunk of proc.stdout) {
-    buf += decoder.decode(chunk);
-    let nl: number;
-    while ((nl = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
-      if (!line.startsWith("EV ")) continue;
-      const e: AgentEventEnvelope = JSON.parse(line.slice(3));
-      show("b-child", e);
-      if (e.event.type === "tool_call") { sawCall = true; break outer; }
+  // Keep reading the child's output until its pipe closes, even after the kill: a settled event or a RESULT line
+  // arriving late would show the run was not actually interrupted.
+  let buf = "", sawCall = false, killed = false, childSettled = false, childResult = false;
+  const doneFile = join(wsB.path, "done.txt");
+  const reader = (async () => {
+    for await (const chunk of proc.stdout) {
+      buf += decoder.decode(chunk, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+        if (line.startsWith("RESULT ")) childResult = true;
+        if (!line.startsWith("EV ")) continue;
+        const e: AgentEventEnvelope = JSON.parse(line.slice(3));
+        show("b-child", e);
+        if (e.event.type === "settled") childSettled = true;
+        if (e.event.type === "tool_call" && !sawCall) {
+          sawCall = true;
+          void (async () => {
+            await Bun.sleep(1500); // let the tool actually start
+            console.log(`  processes with cwd in worktree before kill: ${JSON.stringify(await procsIn(wsB.path))}`);
+            console.log(`  >>> SIGKILL child ${proc.pid}`);
+            killed = true;
+            proc.kill("SIGKILL");
+          })();
+        }
+      }
     }
-  }
-  check("saw a tool_call before kill", sawCall);
-  await Bun.sleep(1500); // let the tool actually start
-  const before = await procsIn(wsB.path);
-  console.log(`  processes with cwd in worktree before kill: ${JSON.stringify(before)}`);
-  proc.kill("SIGKILL");
+  })();
+  await reader;
   await proc.exited;
-  console.log(`  child ${proc.pid} SIGKILLed`);
+  check("saw a tool_call before kill", sawCall);
+  check("child was killed by SIGKILL (OS-reported) and never settled", killed && proc.signalCode === "SIGKILL" && !childSettled && !childResult);
+  check("done.txt absent after the kill, before resume", !existsSync(doneFile));
   await Bun.sleep(3000);
   const orphans = await procsIn(wsB.path);
   console.log(`  ORPHANS after kill (cwd in worktree): ${orphans.length ? JSON.stringify(orphans) : "none"}`);
   const orphanClaude = orphans.some((p) => /claude/.test(p.cmd));
-  console.log(`  claude process orphaned: ${orphanClaude ? "YES" : "NO"}`);
+  console.log(`  orphaned: ${orphanClaude ? "YES" : "NO"} (a claude process survived its parent)`);
+  // Documented daemon requirement (design: per-session process group, killed before resume): clean up before resuming.
   for (const o of orphans) { try { process.kill(o.pid, "SIGKILL"); } catch {} }
   if (orphans.length) { await Bun.sleep(500); console.log(`  after cleanup: ${JSON.stringify(await procsIn(wsB.path))}`); }
+  check("done.txt still absent after orphan cleanup, before resume", !existsSync(doneFile));
 
   const handle: ResumeHandle = JSON.parse(await readFile(handleFile, "utf8"));
   console.log(`  saved handle: ${JSON.stringify(handle)}`);
@@ -140,7 +156,8 @@ try {
   if (resB) { addUsage(resB); console.log(`  [b-resume] RESULT status=${resB.status} summary=${short(resB.summary)} usage=${JSON.stringify(resB.usage)}`); }
   check("resume completed", resB?.status === "completed");
   check("same session id", resB?.handle.sessionId === handle.sessionId);
-  check("done.txt exists", existsSync(join(wsB.path, "done.txt")));
+  const doneText = existsSync(doneFile) ? await readFile(doneFile, "utf8") : undefined;
+  check("done.txt has exactly the expected content after resume (\"ok\", one trailing newline allowed)", doneText === "ok" || doneText === "ok\n");
 
   // (c)
   console.log("\n== (c) question round trip");

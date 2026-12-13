@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Options, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { safeEnv, type Workspace } from "@nirvana/workspace";
-import { createClaudeAdapter } from "../src/claude.ts";
+import { createClaudeAdapter, mapClaudeMessages } from "../src/claude.ts";
 import type { AgentEventEnvelope, AgentRun, ResumeHandle, SessionSpec } from "../src/types.ts";
 
 const fixture = (name: string): Promise<SDKMessage[]> => Bun.file(join(import.meta.dir, "fixtures", `claude-${name}.json`)).json();
@@ -184,18 +184,32 @@ describe("claude adapter", () => {
     expect(r.usage.costUsd).toBeGreaterThan(0);
   });
 
-  test("answer resume => completed; hook allows with updatedInput.answers for the matching id", async () => {
+  test("answer resume => the fake calls the hook itself and its result depends on the returned updatedInput", async () => {
     const deferred = await fixture("deferred-question");
     const tu = (deferred.find((m: any) => m.type === "result") as any).deferred_tool_use;
-    // replay the original assistant tool_use (so the fake fires the hook), then the resumed messages
-    const toolUseMsg = deferred.find((m: any) => m.type === "assistant")!;
-    const fake = fakeQuery([toolUseMsg, ...(await fixture("answer-resume"))]);
+    const resumed = await fixture("answer-resume");
+    const hookResults: any[] = [];
+    let first: any = "unset";
+    const queryFn = (args: QueryArgs) =>
+      (async function* () {
+        // The real CLI re-runs the deferred call and fires the hook with the same tool_use id.
+        const hook = args.options.hooks!.PreToolUse![0]!.hooks[0]!;
+        const out: any = await hook({ hook_event_name: "PreToolUse", tool_name: tu.name, tool_input: tu.input, tool_use_id: tu.id } as any, tu.id, { signal: args.options.abortController!.signal });
+        hookResults.push(out);
+        const given = out?.hookSpecificOutput?.updatedInput?.answers?.[tu.input.questions[0].question];
+        const it = args.prompt[Symbol.asyncIterator]();
+        first = await Promise.race([it.next().then((r) => r.value), Promise.resolve("no-prompt")]);
+        for (const m of resumed as any[]) {
+          // the tool result the model sees is built from the hook's answer, so a wrong/missing answer changes it
+          yield m.type === "result" ? { ...m, result: `The owner chose ${given}` } : m;
+        }
+      })();
     const handle: ResumeHandle = { agent: "claude", sessionId: "8b84d6f7-f25b-4adf-b87e-c9fccda92f48", cwd: dir };
-    const run = adapterFor(fake).resume(handle, spec, ws, { answer: { questionId: tu.id, text: "Blue" } });
+    const run = createClaudeAdapter({ queryFn, oauthToken: () => "tok-123" }).resume(handle, spec, ws, { answer: { questionId: tu.id, text: "Blue" } });
     const events = await collect(run);
     expectWellFormed(events);
-    expect(fake.calls[0]!.options.resume).toBe(handle.sessionId);
-    expect(fake.hookResults).toEqual([
+    expect(first).toBe("no-prompt"); // an answer resume sends no new prompt; the deferred call is the input
+    expect(hookResults).toEqual([
       {
         hookSpecificOutput: {
           hookEventName: "PreToolUse",
@@ -206,9 +220,59 @@ describe("claude adapter", () => {
     ]);
     const r = await run.result();
     expect(r.status).toBe("completed");
-    expect(r.summary).toContain("Blue");
+    expect(r.summary).toBe("The owner chose Blue");
     expect(r.question).toBeUndefined();
     expect(r.handle.sessionId).toBe(handle.sessionId);
+  });
+
+  test("a two-question AskUserQuestion is denied with a one-at-a-time reason, never deferred", async () => {
+    const deferred = await fixture("deferred-question");
+    const tu = (deferred.find((m: any) => m.type === "result") as any).deferred_tool_use;
+    const two = { questions: [...tu.input.questions, { ...tu.input.questions[0], question: "And which shape?" }] };
+    const hook = (answer?: { questionId: string; text: string }) => {
+      let h: any;
+      const adapter = createClaudeAdapter({
+        oauthToken: () => undefined,
+        queryFn: (args) => ((h = args.options.hooks!.PreToolUse![0]!.hooks[0]!), (async function* () {})()),
+      });
+      const run = answer
+        ? adapter.resume({ agent: "claude", sessionId: "s", cwd: dir }, spec, ws, { answer })
+        : adapter.start(spec, ws);
+      return run.result().then(() => h({ hook_event_name: "PreToolUse", tool_name: "AskUserQuestion", tool_input: two, tool_use_id: tu.id }, tu.id, { signal: new AbortController().signal }));
+    };
+    for (const out of [await hook(), await hook({ questionId: tu.id, text: "Blue" })]) {
+      const o = out.hookSpecificOutput;
+      expect(o.permissionDecision).toBe("deny");
+      expect(o.permissionDecisionReason).toMatch(/one question at a time/);
+    }
+  });
+
+  test("canUseTool is supplied (it makes AskUserQuestion available) and only ever allows", async () => {
+    const fake = fakeQuery(await fixture("tool-completion"));
+    await collect(adapterFor(fake).start(spec, ws));
+    const can = fake.calls[0]!.options.canUseTool!;
+    expect(await can("AskUserQuestion", { a: 1 }, {} as any)).toEqual({ behavior: "allow", updatedInput: { a: 1 } });
+  });
+
+  test("cost on resume is this run's spend, not the session's cumulative total", async () => {
+    const deferred = await fixture("deferred-question");
+    const resumed = await fixture("answer-resume");
+    const waitingCost = (deferred.find((m: any) => m.type === "result") as any).total_cost_usd;
+    const resumeResult: any = resumed.find((m: any) => m.type === "result");
+    // real recording: the resumed result's total includes the waiting run's cost
+    expect(resumeResult.total_cost_usd).toBeCloseTo(waitingCost + resumeResult.model_usage_since_last_result["claude-haiku-5-5"].costUSD, 10);
+    const evs = mapClaudeMessages(resumed, "/x");
+    const usage = evs.find((e) => e.type === "usage") as any;
+    expect(usage.costUsd).toBeCloseTo(0.00050189, 8);
+    expect(usage.costUsd).toBeLessThan(waitingCost);
+  });
+
+  test("cost over two results without per-result data is differenced from the cumulative total", () => {
+    const res = (total: number) => ({ type: "result", subtype: "success", is_error: false, session_id: "s", result: "r", total_cost_usd: total, usage: { input_tokens: 1, output_tokens: 1 } }) as any as SDKMessage;
+    const evs = mapClaudeMessages([res(0.1), res(0.25)], "/x");
+    const costs = evs.filter((e) => e.type === "usage").map((e: any) => e.costUsd);
+    expect(costs[0]).toBeCloseTo(0.1, 10);
+    expect(costs[1]).toBeCloseTo(0.15, 10);
   });
 
   test("a hook for a different tool_use id still defers when answering", async () => {
@@ -326,15 +390,63 @@ describe("claude adapter", () => {
     expect(fake.calls.length).toBe(0);
   });
 
-  test("steer after settle rejects; steer while running is accepted", async () => {
+  test("a steer() made synchronously after start() arrives after the task prompt", async () => {
+    const got: string[] = [];
+    const msgs = await fixture("tool-completion");
+    const run = createClaudeAdapter({
+      oauthToken: () => undefined,
+      queryFn: (args) =>
+        (async function* () {
+          const it = args.prompt[Symbol.asyncIterator]();
+          for (let i = 0; i < 2; i++) got.push(((await it.next()).value as any).message.content);
+          yield* msgs;
+        })(),
+    }).start(spec, ws);
+    const steered = run.steer("go left"); // same tick as start()
+    await steered;
+    await collect(run);
+    expect(got).toEqual(["do the thing", "go left"]);
+  });
+
+  test("abort() before the deferred launch ran never calls queryFn", async () => {
+    for (const mode of ["start", "answer-resume", "prompt-resume"] as const) {
+      const fake = fakeQuery(await fixture("tool-completion"));
+      const a = adapterFor(fake);
+      const h: ResumeHandle = { agent: "claude", sessionId: "s", cwd: dir };
+      const run = mode === "start" ? a.start(spec, ws) : a.resume(h, spec, ws, mode === "answer-resume" ? { answer: { questionId: "q", text: "x" } } : { prompt: "p" });
+      await run.abort(); // synchronously after launch, before the microtask that would call queryFn
+      await new Promise((r) => setImmediate(r)); // let any scheduled launch run
+      expect(fake.calls.length).toBe(0);
+      expect((await run.result()).status).toBe("aborted");
+      expectWellFormed(await collect(run));
+    }
+  });
+
+  test("steer after settle rejects; a steer while running reaches the input stream", async () => {
     const base = await fixture("tool-completion");
-    const fake = fakeQuery(base, { hangAfter: 2 });
-    const run = adapterFor(fake).start(spec, ws);
-    await Bun.sleep(20);
+    const got: string[] = [];
+    let gotSteer!: () => void;
+    const steerSeen = new Promise<void>((r) => (gotSteer = r));
+    const run = createClaudeAdapter({
+      oauthToken: () => undefined,
+      queryFn: (args) =>
+        (async function* () {
+          const it = args.prompt[Symbol.asyncIterator]();
+          got.push(((await it.next()).value as any).message.content);
+          yield base[0]!; // the run is now underway
+          got.push(((await it.next()).value as any).message.content);
+          gotSteer();
+          await new Promise<void>((resolve) => args.options.abortController!.signal.addEventListener("abort", () => resolve()));
+        })(),
+    }).start(spec, ws);
+    const consumer = collect(run);
+    await new Promise((r) => setImmediate(r)); // let the first message be consumed (no timing assumptions below)
     await run.steer("go left");
+    await steerSeen;
+    expect(got).toEqual(["do the thing", "go left"]);
     await run.abort();
     await expect(run.steer("too late")).rejects.toThrow(/settled/);
-    await collect(run);
+    await consumer;
 
     const done = adapterFor(fakeQuery(base)).start(spec, ws);
     await done.result();

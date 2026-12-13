@@ -55,7 +55,15 @@ function show(e: AgentEventEnvelope) {
   console.log(`  #${String(e.seq).padStart(2)} ${ev.type.padEnd(15)} ${detail}`);
 }
 
-interface ChildOutcome { events: AgentEventEnvelope[]; result?: ResultEnvelope; killed: boolean; exitCode: number | null }
+interface ChildOutcome {
+  events: AgentEventEnvelope[];
+  result?: ResultEnvelope;
+  /** True once SIGKILL has actually been sent. */
+  killSent: boolean;
+  exitCode: number | null;
+  /** The signal that terminated the child, from the OS ("SIGKILL" if our kill is what ended it). */
+  exitSignal: string | null;
+}
 
 async function runChild(args: ChildArgs, opts: { killAfterToolCallMs?: number } = {}): Promise<ChildOutcome> {
   const env = safeEnv(); // HOME is in the allowlist, so ~/.pi/agent/auth.json is found; nothing else leaks in
@@ -63,7 +71,8 @@ async function runChild(args: ChildArgs, opts: { killAfterToolCallMs?: number } 
   const proc = Bun.spawn([process.execPath, import.meta.path, "child", Buffer.from(JSON.stringify(args)).toString("base64")], {
     env, stdout: "pipe", stderr: "inherit", stdin: "ignore",
   });
-  const out: ChildOutcome = { events: [], killed: false, exitCode: null };
+  const out: ChildOutcome = { events: [], killSent: false, exitCode: null, exitSignal: null };
+  let killScheduled = false;
   const decoder = new TextDecoder();
   let buf = "";
   const handleLine = (line: string) => {
@@ -73,9 +82,9 @@ async function runChild(args: ChildArgs, opts: { killAfterToolCallMs?: number } 
     if (msg.envelope) {
       out.events.push(msg.envelope);
       show(msg.envelope);
-      if (opts.killAfterToolCallMs !== undefined && !out.killed && msg.envelope.event.type === "tool_call") {
-        out.killed = true;
-        setTimeout(() => { console.log("  >>> SIGKILL child"); proc.kill("SIGKILL"); }, opts.killAfterToolCallMs);
+      if (opts.killAfterToolCallMs !== undefined && !killScheduled && msg.envelope.event.type === "tool_call") {
+        killScheduled = true;
+        setTimeout(() => { console.log("  >>> SIGKILL child"); out.killSent = true; proc.kill("SIGKILL"); }, opts.killAfterToolCallMs);
       }
     } else if (msg.result) out.result = msg.result;
   };
@@ -85,7 +94,9 @@ async function runChild(args: ChildArgs, opts: { killAfterToolCallMs?: number } 
     while ((i = buf.indexOf("\n")) >= 0) { handleLine(buf.slice(0, i)); buf = buf.slice(i + 1); }
   }
   handleLine(buf);
+  // Reading above continues until the pipe closes, i.e. until the child is gone: output after the kill is not lost.
   out.exitCode = await proc.exited;
+  out.exitSignal = proc.signalCode;
   return out;
 }
 
@@ -132,17 +143,20 @@ async function parent() {
       prompt: "First run `sleep 8 && echo warmed` with the bash tool. After it finishes, create a file named done.txt containing exactly the text ok. Then reply with the word finished.",
     };
     const b1 = await runChild({ mode: "start", spec: specB, ws: wsB, sessionDir }, { killAfterToolCallMs: 1500 });
-    check("(b) child was SIGKILLed before settling", b1.killed && b1.result === undefined);
+    check("(b) child was killed by SIGKILL (OS-reported) and never settled", b1.killSent && b1.exitSignal === "SIGKILL" && b1.result === undefined && !b1.events.some((e) => e.event.type === "settled"));
     const started = b1.events.find((e) => e.event.type === "session_started")?.event;
     const handle = started && started.type === "session_started" ? started.handle : undefined;
     check("(b) handle captured and session file on disk", !!handle && existsSync(String(handle.sessionFile)));
-    check("(b) done.txt not yet created", !existsSync(join(wsB.path, "done.txt")));
+    const doneB = join(wsB.path, "done.txt");
+    check("(b) done.txt absent after the kill, before resume", !existsSync(doneB));
     if (handle) {
       console.log("  --- resuming from handle", JSON.stringify(handle));
       const b2 = await runChild({ mode: "resume", spec: specB, ws: wsB, sessionDir, handle });
       check("(b) resumed run completed", b2.result?.status === "completed");
       check("(b) same session id/file", b2.result?.handle.sessionId === handle.sessionId && b2.result?.handle.sessionFile === handle.sessionFile);
-      check("(b) done.txt created after resume", existsSync(join(wsB.path, "done.txt")) && readFileSync(join(wsB.path, "done.txt"), "utf8").trim() === "ok");
+      // exact content "ok", allowing a single trailing newline
+      const doneText = existsSync(doneB) ? readFileSync(doneB, "utf8") : undefined;
+      check("(b) done.txt has exactly the expected content after resume", doneText === "ok" || doneText === "ok\n");
     }
 
     // (c) ------------------------------------------------------------------------------------------

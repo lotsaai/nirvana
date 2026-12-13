@@ -64,6 +64,27 @@ export interface ClaudeMapperState {
   /** Last result message seen (a run may see more than one if a steer started another turn). */
   lastResult?: Extract<SDKMessage, { type: "result" }>;
   usage: { inputTokens: number; outputTokens: number; costUsd?: number };
+  /** Cumulative `total_cost_usd` of the previous result in this run (fallback when the per-result field is absent). */
+  prevTotalCost?: number;
+}
+
+/**
+ * Cost of one result, not the session's running total. Real data (see test fixtures): `total_cost_usd` is
+ * cumulative across `resume` (it includes the cost restored from the saved session), while token `usage` is
+ * per run. `model_usage_since_last_result` carries exactly this result's spend, so prefer it; otherwise
+ * difference consecutive cumulative totals within the run.
+ */
+function resultCost(m: any, state: ClaudeMapperState): number | undefined {
+  const total = typeof m.total_cost_usd === "number" ? m.total_cost_usd : undefined;
+  const since = m.model_usage_since_last_result;
+  let delta: number | undefined;
+  if (since && typeof since === "object") {
+    const costs = Object.values(since).map((v: any) => v?.costUSD);
+    if (costs.length > 0 && costs.every((c) => typeof c === "number")) delta = (costs as number[]).reduce((a, b) => a + b, 0);
+  }
+  if (delta === undefined && total !== undefined) delta = state.prevTotalCost !== undefined ? Math.max(0, total - state.prevTotalCost) : total;
+  if (total !== undefined) state.prevTotalCost = total;
+  return delta;
 }
 
 export function newMapperState(cwd: string): ClaudeMapperState {
@@ -126,7 +147,7 @@ export function mapClaudeMessage(msg: SDKMessage, state: ClaudeMapperState): Age
     const u = m.usage ?? {};
     const inputTokens = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
     const outputTokens = u.output_tokens ?? 0;
-    const costUsd = typeof m.total_cost_usd === "number" ? m.total_cost_usd : undefined;
+    const costUsd = resultCost(m, state);
     state.usage.inputTokens += inputTokens;
     state.usage.outputTokens += outputTokens;
     if (costUsd !== undefined) state.usage.costUsd = (state.usage.costUsd ?? 0) + costUsd;
@@ -263,27 +284,41 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
 
     const questionHook: HookCallback = async (hookInput, toolUseID) => {
       const toolInput = (hookInput as any).tool_input ?? {};
+      const qs: any[] = Array.isArray(toolInput.questions) ? toolInput.questions : [];
+      // The contract carries one answer per question, so a batch cannot be answered faithfully.
+      if (qs.length !== 1) {
+        return {
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "deny",
+            permissionDecisionReason:
+              "The owner can answer only one question at a time. Call AskUserQuestion again with exactly one question " +
+              "(as your only tool call), and ask the next one after you get the answer.",
+          },
+        };
+      }
       if (answer && toolUseID === answer.questionId) {
-        const qs: any[] = Array.isArray(toolInput.questions) ? toolInput.questions : [];
-        const answers: Record<string, string> = {};
-        for (const q of qs) answers[String(q?.question ?? "")] = answer.text;
+        const answers: Record<string, string> = { [String(qs[0]?.question ?? "")]: answer.text };
         return {
           hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...toolInput, answers } },
         };
       }
       return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "defer" } };
     };
-    // Supplying canUseTool is what makes AskUserQuestion available to the model at all. Under
-    // bypassPermissions it is not consulted for ordinary tools. If a question can't be deferred (Claude only
-    // honors defer when it is the turn's single tool call), tell the model to ask on its own.
-    const canUseTool: CanUseTool = async (toolName, toolInput) => {
-      if ((QUESTION_TOOLS as readonly string[]).includes(toolName)) {
-        return { behavior: "deny", message: "The owner answers asynchronously. Ask again with AskUserQuestion as the only tool call in your turn." };
-      }
-      return { behavior: "allow", updatedInput: toolInput };
-    };
+    // The SDK offers AskUserQuestion to the model only when something can answer permission prompts (a
+    // canUseTool callback or permissionPromptToolName; with permissionPrompts: "none" "Claude's questions ... are
+    // not offered to the model"). So a canUseTool must be supplied even though it is never consulted under
+    // bypassPermissions (the SDK warns CLAUDE_SDK_CAN_USE_TOOL_SHADOWED); the PreToolUse hook decides questions.
+    const canUseTool: CanUseTool = async (_toolName, toolInput) => ({ behavior: "allow", updatedInput: toolInput });
+
+    // The first user message goes on the input stream before the run is returned, so a steer() made right after
+    // start() can never overtake the task prompt. (An answer resume has none: the deferred tool call is the input.)
+    const first = !resume ? spec.prompt : resume.input && "prompt" in resume.input ? resume.input.prompt : answer ? undefined : DEFAULT_CONTINUE;
+    if (first !== undefined) input.push(userMessage(first));
 
     const run = async () => {
+      // abort() before the deferred launch ran has already settled the run; do no SDK work at all.
+      if (abortRequested || settled) return;
       if (resume) {
         const h = resume.handle;
         if (h.agent !== "claude" || !h.sessionId) return finish({ kind: "error", message: `not a resumable claude handle: ${JSON.stringify(h)}` });
@@ -291,9 +326,6 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
           return finish({ kind: "error", message: `handle cwd ${h.cwd} does not match workspace ${ws.path}` });
         }
       }
-      const first = !resume ? spec.prompt : resume.input && "prompt" in resume.input ? resume.input.prompt : answer ? undefined : DEFAULT_CONTINUE;
-      if (first !== undefined) input.push(userMessage(first));
-
       const token = readToken();
       // safeEnv: allowlisted worker vars + spec.env. The token is added for the CLI process itself.
       const env: Record<string, string> = { ...safeEnv(spec.env ?? {}), ...(token ? { CLAUDE_CODE_OAUTH_TOKEN: token } : {}) };

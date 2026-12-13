@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   createAgentSession,
   createBashToolDefinition,
@@ -26,6 +26,17 @@ import type {
   RunStatus,
   SessionSpec,
 } from "./types.ts";
+
+/**
+ * Pi adapter: drives the Pi coding agent through `createAgentSession`.
+ *
+ * Machine setup: like the Pi CLI, the session loads the machine's own Pi setup: settings (including retry
+ * policy) and context files/skills from `agentDir` (default ~/.pi/agent) and <workspace>/.pi, and extensions
+ * (`loadExtensions`, default true). Extensions are code that runs IN THIS PROCESS with this process's full
+ * environment. Isolation is therefore the hosting process's job: run each session in its own process with a
+ * scrubbed environment (the daemon does; scripts/spike-pi.ts shows it). Only the bash tool's commands get the
+ * allowlisted `safeEnv` environment from this adapter.
+ */
 
 type PiModel = NonNullable<NonNullable<Parameters<typeof createAgentSession>[0]>["model"]>;
 type ThinkingLevel = NonNullable<NonNullable<Parameters<typeof createAgentSession>[0]>["thinkingLevel"]>;
@@ -54,6 +65,8 @@ export interface PiAdapterOptions {
   defaultModel?: string;
   /** Default "low". */
   thinkingLevel?: ThinkingLevel;
+  /** Load the machine's Pi extensions (agentDir and <workspace>/.pi), like the Pi CLI. Default true. */
+  loadExtensions?: boolean;
 }
 
 /** Async queue backing AgentRun.events: unbounded buffer, single consumer, closes after "settled". */
@@ -108,20 +121,39 @@ export function parseModelRef(ref: string): { provider: string; id: string } | u
 }
 
 /**
- * The question a saved session is waiting on: the id of the last ask_owner tool call that no later user message
- * has answered. Derived from the session file so it survives the run object and the process.
+ * The question a saved session is waiting on: the `details.questionId` of the last successful ask_owner tool
+ * result on the active branch that no later user message has answered. Derived from the persisted result (the
+ * one the run published), so it survives the run object and the process, and agrees with the published id even
+ * when one assistant message called ask_owner several times.
  */
 function pendingQuestionId(sm: SessionManager): string | undefined {
   let pending: string | undefined;
-  for (const entry of sm.getEntries() as any[]) {
+  for (const entry of sm.getBranch() as any[]) {
     if (entry?.type !== "message") continue;
     const m = entry.message;
     if (m?.role === "user") pending = undefined;
-    else if (m?.role === "assistant" && Array.isArray(m.content)) {
-      for (const block of m.content) if (block?.type === "toolCall" && block.name === ASK_OWNER_TOOL) pending = block.id;
+    else if (m?.role === "toolResult" && m.toolName === ASK_OWNER_TOOL && !m.isError && typeof m.details?.questionId === "string") {
+      pending = m.details.questionId;
     }
   }
   return pending;
+}
+
+/** First line of a session file parsed as its header, or an error string. Reads at most 1 MiB. */
+function readSessionHeader(file: string): { id?: unknown; cwd?: unknown } | string {
+  const fd = openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(1 << 20);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    const nl = buf.subarray(0, n).indexOf(10);
+    const line = buf.subarray(0, nl < 0 ? n : nl).toString("utf8");
+    const h = JSON.parse(line);
+    return h?.type === "session" ? h : "the first line is not a session header";
+  } catch (e) {
+    return `unreadable session header (${errMsg(e)})`;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export class PiAdapter implements AgentAdapter {
@@ -180,10 +212,13 @@ class PiRun {
   private handle: ResumeHandle | undefined;
 
   private userAborted = false;
+  private abortedSignal!: () => void;
+  private readonly abortedPromise = new Promise<"aborted">((r) => (this.abortedSignal = () => r("aborted")));
   private abortPromise: Promise<void> | undefined;
   private question: { questionId: string; text: string; options?: string[] } | undefined;
   private failure: string | undefined;
   private lastText = "";
+  private modelError: string | undefined;
   private usage = { inputTokens: 0, outputTokens: 0, costUsd: 0, sawCost: false };
 
   constructor(
@@ -245,6 +280,7 @@ class PiRun {
   private abort(): Promise<void> {
     if (this.settled) return this.resultPromise.then(() => {});
     this.userAborted = true;
+    this.abortedSignal();
     return this.stopSession().then(() => this.resultPromise).then(() => {});
   }
 
@@ -302,11 +338,8 @@ class PiRun {
       async execute(toolCallId: string, params: any) {
         const self = thisRun;
         if (self.question) {
-          return {
-            content: [{ type: "text", text: "A question is already pending with the owner; ask only one at a time." }],
-            details: undefined,
-            isError: true,
-          } as any;
+          // Throwing marks the tool result as an error. Only the first ask_owner of a run is ever published.
+          throw new Error("A question is already pending with the owner; ask only one question at a time.");
         }
         const options =
           Array.isArray(params.options) && params.options.length > 0 ? params.options.map(String) : undefined;
@@ -320,6 +353,23 @@ class PiRun {
       },
     };
     return [bash as unknown as ToolDefinition, askOwner];
+  }
+
+  /**
+   * Pi's prompt() preflight (input hooks, auth) runs before the SDK marks a run active, and starting a run clears
+   * any abort requested meanwhile. So the abort is latched here (`userAborted`) and enforced at the one point every
+   * model request and tool execution flows from: the agent loop's start. After that point the run is active and
+   * the SDK's own abort() works.
+   */
+  private guardRunStart(session: AgentSession) {
+    const agent = session.agent as any;
+    for (const name of ["prompt", "continue"] as const) {
+      const original = agent[name].bind(agent);
+      agent[name] = (...args: unknown[]) => {
+        if (this.userAborted) return Promise.reject(new Error("aborted before the run started"));
+        return original(...args);
+      };
+    }
   }
 
   private onSessionEvent(event: AgentSessionEvent) {
@@ -350,9 +400,9 @@ class PiRun {
           }
           this.emit({ type: "usage", inputTokens, outputTokens, ...(cost !== undefined ? { costUsd: cost } : {}) });
         }
-        if (m.stopReason === "error") {
-          this.fail(m.errorMessage || "model request failed");
-        }
+        // Not final yet: with retries on (the machine's setting) Pi retries a transient error and a later message
+        // clears it. If it is still the last outcome when the prompt ends, drive() fails the run.
+        this.modelError = m.stopReason === "error" ? m.errorMessage || "model request failed" : undefined;
         return;
       }
       case "tool_execution_end": {
@@ -387,24 +437,34 @@ class PiRun {
 
       let sm: SessionManager;
       if (isResume) {
-        const file = this.resumeHandle!.sessionFile;
-        if (this.resumeHandle!.agent !== "pi" || typeof file !== "string" || !existsSync(file)) {
-          throw new Error(`pi session file not found: ${String(file)}`);
+        const h = this.resumeHandle!;
+        const file = h.sessionFile;
+        if (h.agent !== "pi" || typeof file !== "string" || !file) throw new Error(`not a resumable pi handle: ${JSON.stringify(h)}`);
+        if (!existsSync(file)) {
+          throw new Error(`pi session file ${file} does not exist: the session was never persisted; start a new session`);
+        }
+        const header = readSessionHeader(file);
+        if (typeof header === "string") throw new Error(`pi session file ${file}: ${header}`);
+        if (header.id !== h.sessionId) {
+          throw new Error(`pi session file ${file} is session ${String(header.id)}, not the handle's ${h.sessionId}`);
+        }
+        if (typeof header.cwd !== "string" || resolve(header.cwd) !== resolve(this.ws.path)) {
+          throw new Error(`pi session ${h.sessionId} belongs to ${String(header.cwd)}, not workspace ${this.ws.path}`);
         }
         sm = SessionManager.open(file, sessionDir, this.ws.path);
       } else {
         sm = SessionManager.create(this.ws.path, sessionDir);
       }
 
-      const settingsManager = SettingsManager.inMemory({ retry: { enabled: false } } as any);
+      // The machine's own Pi settings (retry policy included), as the Pi CLI reads them.
+      const settingsManager = SettingsManager.create(this.ws.path, agentDir);
       const append = [ASK_OWNER_PROMPT];
       if (this.spec.appendSystemPrompt) append.push(this.spec.appendSystemPrompt);
       const resourceLoader = new DefaultResourceLoader({
         cwd: this.ws.path,
         agentDir,
         settingsManager,
-        // Extensions in ~/.pi/agent or <cwd>/.pi would run with the worker's full environment.
-        noExtensions: true,
+        noExtensions: this.adapter.options.loadExtensions === false,
         appendSystemPrompt: append,
       });
       await resourceLoader.reload();
@@ -421,6 +481,7 @@ class PiRun {
         customTools: this.buildTools(),
       }));
       this.session = session;
+      this.guardRunStart(session);
       session.subscribe((e) => this.onSessionEvent(e));
       this.handle = { agent: "pi", sessionId: session.sessionId, sessionFile: session.sessionFile ?? "" };
       this.emit({ type: "session_started", handle: this.handle, model: `${model.provider}/${model.id}` });
@@ -448,7 +509,16 @@ class PiRun {
           "from where you left off.";
       }
 
-      if (!this.userAborted) await session.prompt(prompt, { expandPromptTemplates: false });
+      if (!this.userAborted) {
+        // Race the prompt against abort(): preflight (input hooks, auth) can be slow or stuck, and abort() must not
+        // wait for it. The run-start guard above makes the abandoned prompt a no-op if it ever gets that far.
+        const prompting = session.prompt(prompt, { expandPromptTemplates: false });
+        prompting.catch(() => {});
+        await Promise.race([prompting, this.abortedPromise]);
+        // An abort during a live run: let the SDK finish stopping it (tools killed) before the session is disposed.
+        if (this.userAborted) await this.stopSession();
+        else if (this.modelError !== undefined) this.fail(this.modelError);
+      }
     } catch (e) {
       if (!this.userAborted) this.fail(errMsg(e));
     } finally {

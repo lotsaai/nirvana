@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -401,5 +401,134 @@ describe("PiAdapter (faux model)", () => {
     const result = await r.result();
     expectWellFormed(evs, result);
     expect(result.status).toBe("failed");
+  });
+  test("machine setup: extensions in agentDir load by default and can be turned off", async () => {
+    const mk = async (loadExtensions?: boolean) => {
+      const t = await setup();
+      mkdirSync(join(t.root, "agent", "extensions"), { recursive: true });
+      writeFileSync(
+        join(t.root, "agent", "extensions", "probe.ts"),
+        `export default function (pi: any) {
+  pi.registerTool({ name: "ext_probe", label: "probe", description: "probe", parameters: { type: "object", properties: {} },
+    async execute() { return { content: [{ type: "text", text: "EXT-LOADED" }], details: {} }; } });
+}\n`,
+      );
+      t.core.setResponses([fauxAssistantMessage([fauxToolCall("ext_probe", {})]), fauxAssistantMessage("ok")]);
+      const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt, model: t.rt.getPhysicalModel("faux", "m1") as any, ...(loadExtensions === undefined ? {} : { loadExtensions }) });
+      const run = adapter.start(spec(), t.ws);
+      return ofType(await collect(run), "tool_result")[0]!;
+    };
+    const dflt = await mk();
+    expect(dflt.isError).toBe(false);
+    expect(dflt.output).toBe("EXT-LOADED");
+    const off = await mk(false);
+    expect(off.isError).toBe(true);
+    expect(off.output).not.toContain("EXT-LOADED");
+  });
+
+  test("machine setup: agentDir settings apply and retries are not disabled", async () => {
+    const t = await setup();
+    mkdirSync(join(t.root, "agent"), { recursive: true });
+    writeFileSync(join(t.root, "agent", "settings.json"), JSON.stringify({ retry: { enabled: true, maxRetries: 2, baseDelayMs: 5 } }));
+    t.core.setResponses([
+      fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error: try again" }),
+      fauxAssistantMessage("recovered"),
+    ]);
+    const run = t.adapter.start(spec(), t.ws);
+    const evs = await collect(run);
+    const result = await run.result();
+    expectWellFormed(evs, result);
+    expect(result.status).toBe("completed");
+    expect(result.summary).toBe("recovered");
+  });
+
+  test("two ask_owner calls in one message: the published id is the one resume expects", async () => {
+    const t = await setup();
+    t.core.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall("ask_owner", { text: "First?" }, { id: "q-a" }),
+        fauxToolCall("ask_owner", { text: "Second?" }, { id: "q-b" }),
+      ]),
+    ]);
+    const run = t.adapter.start(spec(), t.ws);
+    const evs = await collect(run);
+    const waiting = await run.result();
+    expectWellFormed(evs, waiting);
+    expect(waiting.status).toBe("waiting");
+    expect(ofType(evs, "question").map((q) => q.questionId)).toEqual(["q-a"]);
+    expect(waiting.question?.questionId).toBe("q-a");
+    const results = ofType(evs, "tool_result");
+    expect(results.find((r) => r.callId === "q-b")!.isError).toBe(true);
+    expect(results.find((r) => r.callId === "q-b")!.output).toContain("one question at a time");
+
+    // the unpublished id is refused; the published one is accepted, from a brand-new adapter
+    const wrong = t.newAdapter().resume(waiting.handle, spec(), t.ws, { answer: { questionId: "q-b", text: "x" } });
+    expect((await wrong.result()).status).toBe("failed");
+    await collect(wrong);
+    t.core.setResponses([fauxAssistantMessage("thanks")]);
+    const ok = t.newAdapter().resume(waiting.handle, spec(), t.ws, { answer: { questionId: "q-a", text: "yes" } });
+    await collect(ok);
+    expect((await ok.result()).status).toBe("completed");
+  });
+
+  test("resume refuses a handle whose session file has another id, another cwd, or never existed", async () => {
+    const t = await setup();
+    t.core.setResponses([fauxAssistantMessage("first")]);
+    const first = t.adapter.start(spec(), t.ws);
+    await collect(first);
+    const h = (await first.result()).handle;
+    const before = readFileSync(h.sessionFile as string, "utf8");
+
+    const fail = async (handle: any, ws = t.ws) => {
+      const r = t.newAdapter().resume(handle, spec(), ws, { prompt: "go" });
+      await collect(r);
+      return r.result();
+    };
+    const wrongId = await fail({ ...h, sessionId: "00000000-0000-0000-0000-000000000000" });
+    expect(wrongId.status).toBe("failed");
+    expect(wrongId.summary).toContain("not the handle's");
+
+    const otherWs = { ...t.ws, path: join(t.root, "elsewhere") };
+    const wrongCwd = await fail(h, otherWs);
+    expect(wrongCwd.status).toBe("failed");
+    expect(wrongCwd.summary).toContain("not workspace");
+
+    const gone = await fail({ ...h, sessionFile: join(t.root, "sessions", "never.jsonl") });
+    expect(gone.status).toBe("failed");
+    expect(gone.summary).toContain("never persisted; start a new session");
+
+    // nothing was written to the real file by the refused resumes
+    expect(readFileSync(h.sessionFile as string, "utf8")).toBe(before);
+  });
+
+  test("abort during prompt preflight (auth held) runs no model request and no tool", async () => {
+    const t = await setup();
+    let modelCalls = 0;
+    t.core.setResponses([
+      () => {
+        modelCalls++;
+        return fauxAssistantMessage([fauxToolCall("bash", { command: "echo ran > ran.txt" })]);
+      },
+    ]);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    (t.rt as any).hasConfiguredAuth = () => false;
+    (t.rt as any).checkAuth = async () => {
+      await gate;
+      return "key";
+    };
+    const run = t.adapter.start(spec(), t.ws);
+    const it = run.events[Symbol.asyncIterator]();
+    expect((await it.next()).value.event.type).toBe("session_started");
+    await run.abort(); // must settle while auth is still stuck
+    const result = await run.result();
+    expect(result.status).toBe("aborted");
+    release(); // the abandoned prompt now continues its preflight...
+    await new Promise((r) => setTimeout(r, 100)); // ...and must hit the run-start guard (negative check needs a grace period)
+    expect(modelCalls).toBe(0);
+    expect(existsSync(join(t.ws.path, "ran.txt"))).toBe(false);
+    const rest: AgentEventEnvelope[] = [];
+    for (let n = await it.next(); !n.done; n = await it.next()) rest.push(n.value);
+    expect(types(rest)).toEqual(["settled"]);
   });
 });
