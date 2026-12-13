@@ -14,6 +14,7 @@ import {
   LISTING,
   orphanError,
   refSha,
+  withRepoLock,
 } from "./common.ts";
 import type { CreateWorkspaceOptions, DestroyWorkspaceOptions, ExecOptions, Workspace, WorkspaceDriver } from "./types.ts";
 
@@ -22,6 +23,8 @@ export interface JjDriverOptions {
   root: string;
   /** Test seam: runs right before `git worktree remove`. */
   beforeRemove?: (ws: Workspace) => Promise<void>;
+  /** Test seam: runs between the deleteBranch keeper check and the branch deletion. */
+  afterBranchCheck?: (ws: Workspace) => Promise<void>;
   /** Test seam: runs inside the hub-init critical section, only when this call is the one that initializes the hub. */
   beforeHubInit?: (hubPath: string) => Promise<void> | void;
   /** Test seam: a hub lock untouched for this long is reclaimed as abandoned. Default 2 minutes. */
@@ -141,6 +144,14 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
     if (ws.driver !== "jj") throw new Error(`jj driver cannot checkpoint a ${ws.driver} workspace`);
     if (!existsSync(ws.path)) return;
     await jjChecked(["st"], ws.path); // snapshot the working copy and import raw git commits/HEAD
+    // A bookmark with several targets (git moved the branch while an export was blocked) has no single tip to trust.
+    const targets = await jjLines(bookmarkRevset(ws.branch), ws.path);
+    if (targets.length > 1) {
+      throw new Error(
+        `bookmark ${ws.branch} is conflicted (${targets.length} targets: ${targets.map((t) => t.slice(0, 12)).join(", ")}); ` +
+          `resolve it with \`jj bookmark set ${ws.branch} -r <commit>\` before checkpoint or destroy`,
+      );
+    }
 
     // Finalized tip: the newest non-empty commit at or below @-. A non-empty @ is unfinished work, never published.
     // Mid-operation (e.g. an unfinished rebase) HEAD is an intermediate commit; publishing it would outlive an abort.
@@ -289,31 +300,39 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
       } else if (present) {
         await jj(["st"], ws.path); // best effort: record the working copy so the commit stays visible in the hub
       }
-      // Decide before removing anything, so a refusal leaves the workspace and the branch as they were.
-      if (dopts.deleteBranch && !dopts.discardChanges) await assertBranchSafeToDelete(ws.repoPath, ws.branch);
+      // Keeper check and branch deletion are one step per repository (another destroy may hold the other keeper).
+      const finish = async (): Promise<void> => {
+        // Decide before removing anything, so a refusal leaves the workspace and the branch as they were.
+        if (dopts.deleteBranch && !dopts.discardChanges) {
+          await assertBranchSafeToDelete(ws.repoPath, ws.branch);
+          await opts.afterBranchCheck?.(ws);
+        }
 
-      if (present) {
-        await opts.beforeRemove?.(ws);
-        // Not forced without discardChanges: a file that appears after the checks blocks the removal.
-        await gitChecked(["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path], ws.repoPath);
-      }
-      await gitChecked(["worktree", "prune"], ws.repoPath);
-      if (existsSync(ws.hubPath)) {
-        // forget exits 0 for an unknown name, so confirm through the list.
-        if ((await workspaceNames(ws.hubPath)).includes(ws.workspaceName)) {
-          await jjChecked(["workspace", "forget", ws.workspaceName], ws.hubPath);
+        if (present) {
+          await opts.beforeRemove?.(ws);
+          // Not forced without discardChanges: a file that appears after the checks blocks the removal.
+          await gitChecked(["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path], ws.repoPath);
         }
-        if ((await workspaceNames(ws.hubPath)).includes(ws.workspaceName)) {
-          throw new Error(`jj workspace ${ws.workspaceName} is still registered in ${ws.hubPath} after forget`);
+        await gitChecked(["worktree", "prune"], ws.repoPath);
+        if (existsSync(ws.hubPath)) {
+          // forget exits 0 for an unknown name, so confirm through the list.
+          if ((await workspaceNames(ws.hubPath)).includes(ws.workspaceName)) {
+            await jjChecked(["workspace", "forget", ws.workspaceName], ws.hubPath);
+          }
+          if ((await workspaceNames(ws.hubPath)).includes(ws.workspaceName)) {
+            throw new Error(`jj workspace ${ws.workspaceName} is still registered in ${ws.hubPath} after forget`);
+          }
+          if (dopts.deleteBranch) {
+            // The hub does not auto-export: delete, export, then check the git ref is really gone.
+            await jjChecked(["bookmark", "delete", ws.branch], ws.hubPath); // absent bookmark: warning, exit 0
+            await exportAndVerify(ws.hubPath, ws.repoPath, ws.branch, undefined);
+          }
+        } else if (dopts.deleteBranch && (await refSha(ws.repoPath, `refs/heads/${ws.branch}`)) !== undefined) {
+          await gitChecked(["branch", "-D", "--", ws.branch], ws.repoPath);
         }
-        if (dopts.deleteBranch) {
-          // The hub does not auto-export: delete, export, then check the git ref is really gone.
-          await jjChecked(["bookmark", "delete", ws.branch], ws.hubPath); // absent bookmark: warning, exit 0
-          await exportAndVerify(ws.hubPath, ws.repoPath, ws.branch, undefined);
-        }
-      } else if (dopts.deleteBranch && (await refSha(ws.repoPath, `refs/heads/${ws.branch}`)) !== undefined) {
-        await gitChecked(["branch", "-D", "--", ws.branch], ws.repoPath);
-      }
+      };
+      if (dopts.deleteBranch) await withRepoLock(ws.repoPath, finish);
+      else await finish();
     },
 
     exec(ws: Workspace, argv: string[], env?: Record<string, string>, eopts?: ExecOptions) {

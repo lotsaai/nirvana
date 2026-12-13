@@ -9,11 +9,12 @@ import { git, gitRun, isolateHome, makeRepos } from "./helpers.ts";
  * Destroy safety contract: every driver must refuse to drop work. Each driver is exercised against the same
  * bare mirror, so the cases are driver-independent (raw git in the workspace is something agents do under both).
  */
-const drivers: Array<{ name: string; make: (root: string) => WorkspaceDriver }> = [
-  { name: "worktree", make: (root) => createWorktreeDriver({ root }) },
+type Seam = { afterBranchCheck?: (ws: Workspace) => Promise<void> };
+const drivers: Array<{ name: string; make: (root: string, seam?: Seam) => WorkspaceDriver }> = [
+  { name: "worktree", make: (root, seam) => createWorktreeDriver({ root, ...seam }) },
 ];
 if (!jjUnsupportedReason(await probeTools())) {
-  drivers.push({ name: "jj", make: (root) => createJjDriver({ root }) });
+  drivers.push({ name: "jj", make: (root, seam) => createJjDriver({ root, ...seam }) });
 } else {
   console.warn("jj driver contract tests skipped: jj/git missing or too old");
 }
@@ -128,6 +129,40 @@ for (const d of drivers) {
       expect((await gitRun(mirror, "rev-parse", "--verify", "--quiet", `refs/heads/${ws.branch}`)).code).toBe(1);
       expect(await git(mirror, "rev-parse", "refs/heads/keeper")).toBe(tip);
       await git(mirror, "update-ref", "-d", "refs/heads/keeper");
+    });
+
+    test("fix B: two concurrent deleteBranch destroys that are each other's only keeper cannot both delete", async () => {
+      // Gate: the first destroy to pass its keeper check waits until a second one passes too (the race), or 300ms.
+      let arrivals = 0;
+      let release!: () => void;
+      const second = new Promise<void>((r) => (release = r));
+      const seam: Seam = {
+        afterBranchCheck: async () => {
+          if (++arrivals >= 2) release();
+          else await Promise.race([second, Bun.sleep(300)]);
+        },
+      };
+      const idA = `s${++counter}`;
+      const idB = `s${++counter}`;
+      const root = join(home.dir, "ws", d.name, `race${idA}`);
+      const driver = d.make(root, seam);
+      const wsA = await driver.create({ taskId: idA, repoPath: mirror, baseRef: "main" });
+      const wsB = await driver.create({ taskId: idB, repoPath: mirror, baseRef: "main" });
+      await writeFile(join(wsA.path, "w.txt"), "work\n");
+      await git(wsA.path, "add", ".");
+      await git(wsA.path, "commit", "-q", "-m", "work");
+      const work = await git(wsA.path, "rev-parse", "HEAD");
+      await driver.destroy(wsB); // B's branch stays; point it at the same commit: each branch is the other's only keeper
+      await git(mirror, "update-ref", wsB.branch.replace(/^/, "refs/heads/"), work);
+      const results = await Promise.allSettled([
+        driver.destroy(wsA, { deleteBranch: true }),
+        driver.destroy(wsB, { deleteBranch: true }),
+      ]);
+      expect(results.filter((r) => r.status === "rejected").length).toBeGreaterThanOrEqual(1);
+      const holders = await git(mirror, "for-each-ref", "--contains", work, "--format=%(refname)", "refs/heads");
+      expect(holders).not.toBe("");
+      // Clean up so later tests start from a clean mirror.
+      await git(mirror, "update-ref", "-d", `refs/heads/${wsA.branch}`).catch(() => {});
     });
 
     test("triage 3: with discardChanges the caller opted in, so deleteBranch goes ahead", async () => {

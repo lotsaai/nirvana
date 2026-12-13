@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { run, runChecked, safeEnv, type RunOptions } from "./exec.ts";
 
 // Task ids become directory names and branch names, so keep them boring.
@@ -132,5 +132,28 @@ export async function assertBranchSafeToDelete(repo: string, branch: string): Pr
       `refusing to delete ${branch}: its tip ${tip.slice(0, 12)} is not reachable from any other branch, tag or remote, ` +
         `so deleting it would drop committed work. Merge or tag it, or pass discardChanges: true`,
     );
+  }
+}
+
+const repoLocks = new Map<string, Promise<void>>();
+
+/**
+ * Run `fn` with no other withRepoLock call for the same repository in this process running. The keeper check and
+ * the branch deletion of `destroy({deleteBranch})` must be one step: two branches can be each other's only keeper.
+ * In-process only (the daemon is the single writer per machine); callers serialize across processes themselves.
+ */
+export async function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+  const key = resolve(repo);
+  const prev = repoLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((r) => (release = r));
+  const tail = prev.then(() => mine);
+  repoLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (repoLocks.get(key) === tail) repoLocks.delete(key);
   }
 }

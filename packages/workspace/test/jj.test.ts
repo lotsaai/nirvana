@@ -544,4 +544,33 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     expect(inits).toBe(0); // the child's init was respected; we never initialized a second hub
     expect(ws.hubPath).toBe(JSON.parse(c.stdout).hubPath);
   });
+
+  /** Block the export, let checkpoint fail, then move the git branch with plain git: the bookmark gets two targets. */
+  async function conflictedBookmark() {
+    const f = fresh();
+    const ws = await f.create();
+    await writeFile(join(ws.path, "k.txt"), "k\n");
+    await jj(ws.path, "commit", "-m", "k");
+    const lock = `${join(mirror, "refs", "heads", ws.branch)}.lock`;
+    await writeFile(lock, ""); // export blocked: the jj bookmark moves, the git branch stays at the base
+    try {
+      await expect(f.driver.checkpoint(ws)).rejects.toThrow(/exported ref/);
+    } finally {
+      await rm(lock, { force: true });
+    }
+    const other = await git(mirror, "commit-tree", "-p", ws.baseSha, "-m", "elsewhere", `${ws.baseSha}^{tree}`);
+    await git(mirror, "update-ref", `refs/heads/${ws.branch}`, other);
+    return { f, ws };
+  }
+
+  test("fix A: checkpoint throws, naming the bookmark, when it has more than one target", async () => {
+    const { f, ws } = await conflictedBookmark();
+    await expect(f.driver.checkpoint(ws)).rejects.toThrow(new RegExp(`${ws.branch}.*conflict`));
+  });
+
+  test("fix A: non-discard destroy refuses a conflicted task bookmark and keeps the workspace", async () => {
+    const { f, ws } = await conflictedBookmark();
+    await expect(f.driver.destroy(ws)).rejects.toThrow(new RegExp(`${ws.branch}.*conflict`));
+    expect(existsSync(ws.path)).toBe(true);
+  });
 });

@@ -11,6 +11,7 @@ import {
   headReflogOrphans,
   orphanError,
   refSha,
+  withRepoLock,
 } from "./common.ts";
 import type { CreateWorkspaceOptions, ExecOptions, DestroyWorkspaceOptions, Workspace, WorkspaceDriver } from "./types.ts";
 
@@ -21,6 +22,8 @@ export interface WorktreeDriverOptions {
   root: string;
   /** Test seam: runs right before `git worktree remove`. */
   beforeRemove?: (ws: Workspace) => Promise<void>;
+  /** Test seam: runs between the deleteBranch keeper check and the branch deletion. */
+  afterBranchCheck?: (ws: Workspace) => Promise<void>;
 }
 
 /**
@@ -69,17 +72,25 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
         const orphans = await headReflogOrphans(ws.path);
         if (orphans.length > 0) throw orphanError(ws.taskId, orphans);
       }
-      // Decide before removing anything, so a refusal leaves the workspace and the branch as they were.
-      if (dopts.deleteBranch && !dopts.discardChanges) await assertBranchSafeToDelete(ws.repoPath, ws.branch);
+      // Keeper check and branch deletion are one step per repository (another destroy may hold the other keeper).
+      const finish = async (): Promise<void> => {
+        // Decide before removing anything, so a refusal leaves the workspace and the branch as they were.
+        if (dopts.deleteBranch && !dopts.discardChanges) {
+          await assertBranchSafeToDelete(ws.repoPath, ws.branch);
+          await opts.afterBranchCheck?.(ws);
+        }
 
-      if (present) {
-        await opts.beforeRemove?.(ws);
-        await gitChecked(["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path], ws.repoPath);
-      }
-      await gitChecked(["worktree", "prune"], ws.repoPath);
-      if (dopts.deleteBranch && (await refSha(ws.repoPath, branchRef)) !== undefined) {
-        await gitChecked(["branch", "-D", "--", ws.branch], ws.repoPath);
-      }
+        if (present) {
+          await opts.beforeRemove?.(ws);
+          await gitChecked(["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path], ws.repoPath);
+        }
+        await gitChecked(["worktree", "prune"], ws.repoPath);
+        if (dopts.deleteBranch && (await refSha(ws.repoPath, branchRef)) !== undefined) {
+          await gitChecked(["branch", "-D", "--", ws.branch], ws.repoPath);
+        }
+      };
+      if (dopts.deleteBranch) await withRepoLock(ws.repoPath, finish);
+      else await finish();
     },
 
     /** Commits already land on the branch (HEAD is attached to it), so there is nothing to publish. */
