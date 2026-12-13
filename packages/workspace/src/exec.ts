@@ -24,12 +24,30 @@ export interface RunOptions {
   maxOutputBytes?: number;
 }
 
-/** Read a stream, keeping at most `max` bytes (the rest is drained and discarded so the child never blocks). */
-async function collect(stream: ReadableStream<Uint8Array>, max: number): Promise<{ text: string; truncated: boolean }> {
+export interface CollectControl {
+  /** Set by the runner just before it cancels `reader` itself; only then is a read failure expected. */
+  cancelled: boolean;
+  /** The reader collect() locked the stream with. Cancel through this: a locked stream's own cancel() rejects. */
+  reader?: ReadableStreamDefaultReader<Uint8Array>;
+}
+
+/** After the deadline kill, how long to wait for the pipes to close before giving up on them. */
+export const GRACE_MS = 500;
+
+/**
+ * Read a stream, keeping at most `max` bytes (the rest is drained and discarded so the child never blocks).
+ * A read error is swallowed only if the runner cancelled the reader (`ctl.cancelled`); any other is rethrown.
+ */
+export async function collect(
+  stream: ReadableStream<Uint8Array>,
+  max: number,
+  ctl: CollectControl = { cancelled: false },
+): Promise<{ text: string; truncated: boolean }> {
   const chunks: Uint8Array[] = [];
   let kept = 0;
   let truncated = false;
   const reader = stream.getReader();
+  ctl.reader = reader;
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -43,8 +61,8 @@ async function collect(stream: ReadableStream<Uint8Array>, max: number): Promise
         truncated = true;
       }
     }
-  } catch {
-    // Stream cancelled after a timeout; keep what we have.
+  } catch (e) {
+    if (!ctl.cancelled) throw e; // a genuine read failure is not a clean capture
   }
   const text = new TextDecoder().decode(Buffer.concat(chunks)) + (truncated ? TRUNCATION_MARKER : "");
   return { text, truncated };
@@ -53,6 +71,10 @@ async function collect(stream: ReadableStream<Uint8Array>, max: number): Promise
 /**
  * Run a command with an argv array (never through a shell). The environment defaults to safeEnv(), never the
  * worker's full environment. The child leads its own process group so a timeout can kill its descendants too.
+ *
+ * On timeout the group is killed and, after GRACE_MS, the pipes are cancelled so run() returns even if a
+ * descendant outside the group (e.g. started with setsid) still holds them open. `timedOut` is then true but
+ * `code` is whatever the direct child exited with, which can be 0. Callers must check `timedOut` before `code`.
  */
 export async function run(
   argv: string[],
@@ -72,20 +94,27 @@ export async function run(
       proc.kill("SIGKILL");
     }
   };
-  let cancelPipes: () => void = () => {};
+  const outCtl: CollectControl = { cancelled: false };
+  const errCtl: CollectControl = { cancelled: false };
+  const cancelPipes = () => {
+    for (const ctl of [outCtl, errCtl]) {
+      ctl.cancelled = true;
+      void ctl.reader?.cancel().catch(() => {});
+    }
+  };
+  let grace: ReturnType<typeof setTimeout> | undefined;
   const timer = setTimeout(() => {
     timedOut = true;
     killGroup();
-    // A descendant outside the group could still hold the pipes open; don't wait for it forever.
-    setTimeout(() => cancelPipes(), 500);
+    grace = setTimeout(cancelPipes, GRACE_MS);
   }, timeoutMs);
-  cancelPipes = () => {
-    void proc.stdout.cancel().catch(() => {});
-    void proc.stderr.cancel().catch(() => {});
-  };
 
   try {
-    const [out, err, code] = await Promise.all([collect(proc.stdout, max), collect(proc.stderr, max), proc.exited]);
+    const [out, err, code] = await Promise.all([
+      collect(proc.stdout, max, outCtl),
+      collect(proc.stderr, max, errCtl),
+      proc.exited,
+    ]);
     return {
       code,
       stdout: out.text,
@@ -94,8 +123,13 @@ export async function run(
       truncated: out.truncated || err.truncated,
       ...(timedOut ? { stderr: `${err.text}\n[timed out after ${timeoutMs}ms; killed]\n` } : {}),
     };
+  } catch (e) {
+    killGroup(); // a pipe failed: don't leave the command running unobserved
+    cancelPipes();
+    throw e;
   } finally {
     clearTimeout(timer);
+    clearTimeout(grace);
   }
 }
 

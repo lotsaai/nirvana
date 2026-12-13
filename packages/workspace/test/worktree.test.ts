@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWorktreeDriver, run, runChecked, safeEnv } from "../src/index.ts";
+import { collect, GRACE_MS, type CollectControl } from "../src/exec.ts";
 
 let tmp: string;
 let repo: string;
@@ -126,6 +127,13 @@ describe("destroy", () => {
     );
   });
 
+  test("a failing cleanup prune is reported even without deleteBranch", async () => {
+    const f = fresh();
+    const ws = await create(f);
+    await f.driver.destroy(ws);
+    await expect(f.driver.destroy({ ...ws, repoPath: tmp })).rejects.toThrow(/worktree prune.*failed/);
+  });
+
   test("refuses to drop uncommitted work unless discardChanges is set", async () => {
     const f = fresh();
     const ws = await create(f);
@@ -154,6 +162,40 @@ describe("destroy", () => {
     await expect(f.driver.destroy(ws)).rejects.toThrow(/worktree remove.*failed/);
     expect(existsSync(ws.path)).toBe(true);
     await git(repo, "worktree", "unlock", ws.path);
+    await f.driver.destroy(ws);
+    expect(existsSync(ws.path)).toBe(false);
+  });
+
+  test("without discardChanges, a file that appears right before removal survives (removal is not forced)", async () => {
+    const f = fresh();
+    const driver = createWorktreeDriver({
+      root: join(tmp, "ws", f.id),
+      beforeRemove: async (w) => void (await writeFile(join(w.path, "late.txt"), "raced in\n")),
+    });
+    const ws = await driver.create({ taskId: f.id, repoPath: repo, baseRef: "main" });
+    await expect(driver.destroy(ws)).rejects.toThrow(/worktree remove.*failed/);
+    expect(existsSync(join(ws.path, "late.txt"))).toBe(true);
+    await driver.destroy(ws, { discardChanges: true });
+    expect(existsSync(ws.path)).toBe(false);
+  });
+
+  test("refuses when a tracked file is skip-worktree or assume-unchanged, even though status hides its edits", async () => {
+    const f = fresh();
+    const ws = await create(f);
+    await writeFile(join(ws.path, "a.txt"), "a\n");
+    await writeFile(join(ws.path, "b.txt"), "b\n");
+    await git(ws.path, "add", ".");
+    await git(ws.path, "commit", "-q", "-m", "two files");
+    for (const [file, flag] of [["a.txt", "--skip-worktree"], ["b.txt", "--assume-unchanged"]] as const) {
+      await git(ws.path, "update-index", flag, file);
+      await writeFile(join(ws.path, file), "hidden edit\n");
+      expect(await git(ws.path, "status", "--porcelain")).toBe(""); // status cannot see it
+      await expect(f.driver.destroy(ws)).rejects.toThrow(/skip-worktree|assume-unchanged/);
+      expect(existsSync(ws.path)).toBe(true);
+      expect(await Bun.file(join(ws.path, file)).text()).toBe("hidden edit\n");
+      await git(ws.path, "update-index", flag.replace("--", "--no-"), file);
+      await git(ws.path, "checkout", "--", file);
+    }
     await f.driver.destroy(ws);
     expect(existsSync(ws.path)).toBe(false);
   });
@@ -227,17 +269,61 @@ describe("exec", () => {
   test("times out: kills the command and its descendants, and says so", async () => {
     const f = fresh();
     const ws = await create(f);
-    const marker = join(tmp, `child-${f.id}.pid`);
+    const ready = join(tmp, `ready-${f.id}`);
+    const beat = join(tmp, `beat-${f.id}`);
+    // A grandchild keeps running and holds the pipes open, writing a heartbeat; the group kill must stop it.
+    const script = `(while :; do date +%s%N > ${beat}; sleep 0.05; done) & echo up > ${ready}; wait`;
     const started = Date.now();
-    // The shell backgrounds a grandchild that holds the pipes open; the group kill must reach it.
-    const r = await f.driver.exec(ws, ["sh", "-c", `sleep 30 & echo $! > ${marker}; wait`], undefined, { timeoutMs: 300 });
+    const pending = f.driver.exec(ws, ["sh", "-c", script], undefined, { timeoutMs: 1000 });
+    while (!existsSync(ready) || !existsSync(beat)) await Bun.sleep(10); // child is up and beating
+    const r = await pending;
     expect(Date.now() - started).toBeLessThan(5000);
     expect(r.timedOut).toBe(true);
     expect(r.code).not.toBe(0);
-    expect(r.stderr).toContain("timed out after 300ms");
-    const pid = Number((await Bun.file(marker).text()).trim());
-    await Bun.sleep(100);
-    expect(() => process.kill(pid, 0)).toThrow(); // grandchild is gone
+    expect(r.stderr).toContain("timed out after 1000ms");
+    const last = await Bun.file(beat).text();
+    await Bun.sleep(400);
+    expect(await Bun.file(beat).text()).toBe(last); // nothing is writing any more
+  });
+
+  test("times out promptly even if a process outside the group holds the pipes open", async () => {
+    const f = fresh();
+    const ws = await create(f);
+    const marker = join(tmp, `setsid-${f.id}.pid`);
+    const started = Date.now();
+    let r;
+    try {
+      // setsid moves sleep into its own session, so the group kill cannot reach it; the shell then exits.
+      r = await f.driver.exec(ws, ["sh", "-c", `setsid sleep 30 & echo $! > ${marker}`], undefined, { timeoutMs: 300 });
+    } finally {
+      try {
+        process.kill(Number((await Bun.file(marker).text()).trim()), "SIGKILL");
+      } catch {}
+    }
+    expect(Date.now() - started).toBeLessThan(300 + GRACE_MS + 1500);
+    expect(r.timedOut).toBe(true); // r.code may well be 0 here: the shell itself exited cleanly
+  });
+
+  test("a genuine stream read error is propagated, not reported as captured output", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("partial"));
+      },
+      pull(c) {
+        c.error(new Error("pipe broke"));
+      },
+    });
+    await expect(collect(stream, 1024)).rejects.toThrow(/pipe broke/);
+  });
+
+  test("a read cancelled by the runner is not an error", async () => {
+    const stream = new ReadableStream<Uint8Array>({ pull: () => new Promise(() => {}) });
+    const ctl: CollectControl = { cancelled: false };
+    const done = collect(stream, 1024, ctl);
+    await Bun.sleep(10);
+    ctl.cancelled = true;
+    await ctl.reader!.cancel();
+    expect((await done).text).toBe("");
   });
 
   test("truncates output per stream with a marker", async () => {

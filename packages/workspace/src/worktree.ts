@@ -7,6 +7,8 @@ import type { CreateWorkspaceOptions, ExecOptions, DestroyWorkspaceOptions, Work
 export interface WorktreeDriverOptions {
   /** Directory under which worktrees are created, one per task: `<root>/<taskId>`. */
   root: string;
+  /** Test seam: runs right before `git worktree remove`. */
+  beforeRemove?: (ws: Workspace) => Promise<void>;
 }
 
 // Task ids become directory names and branch names, so keep them boring.
@@ -51,13 +53,28 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
       // show-ref --verify --quiet: exit 0 = exists, 1 = absent, anything else is a real git failure.
       const branchExists = async (): Promise<boolean> => {
         const r = await git(["show-ref", "--verify", "--quiet", branchRef], ws.repoPath);
+        if (r.timedOut) throw new Error(`git show-ref ${branchRef} timed out`);
         if (r.code === 0) return true;
-        if (r.code === 1 && !r.timedOut) return false;
+        if (r.code === 1) return false;
         throw new Error(`git show-ref ${branchRef} failed (exit ${r.code}): ${r.stderr.trim()}`);
       };
 
       if (existsSync(ws.path)) {
         if (!dopts.discardChanges) {
+          // Status and `worktree remove` both trust the index flags, so edits to files marked assume-unchanged
+          // or skip-worktree are invisible to them. Refuse such worktrees rather than lose those edits.
+          // -v tags: lowercase = assume-unchanged, S/s = skip-worktree.
+          const listed = await gitChecked(["ls-files", "-v", "-z"], ws.path);
+          const hidden = listed
+            .split("\0")
+            .filter((e) => e !== "" && (/^[a-z]/.test(e) || e.startsWith("S")))
+            .map((e) => e.slice(2));
+          if (hidden.length > 0) {
+            throw new Error(
+              `workspace ${ws.taskId} has tracked files marked assume-unchanged or skip-worktree whose edits git cannot see; ` +
+                `clear the flags or pass discardChanges: true\n${hidden.join("\n")}`,
+            );
+          }
           // --ignored: ignored files are still the agent's files; a "clean" status must not hide them.
           const status = await gitChecked(["status", "--porcelain", "--ignored", "--untracked-files=all"], ws.path);
           if (status.trim() !== "") {
@@ -69,6 +86,7 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
           const reachable = (await branchExists())
             ? await git(["merge-base", "--is-ancestor", "HEAD", branchRef], ws.path)
             : undefined;
+          if (reachable?.timedOut) throw new Error("git merge-base --is-ancestor timed out");
           if (!reachable || reachable.code === 1) {
             throw new Error(
               `workspace ${ws.taskId}: HEAD is not reachable from ${ws.branch}; removing it would orphan commits. ` +
@@ -77,6 +95,7 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
           }
           if (reachable.code !== 0) throw new Error(`git merge-base --is-ancestor failed: ${reachable.stderr.trim()}`);
         }
+        await opts.beforeRemove?.(ws);
         await gitChecked(
           ["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path],
           ws.repoPath,
