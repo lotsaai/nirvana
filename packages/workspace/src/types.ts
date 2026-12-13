@@ -36,6 +36,17 @@ export interface ExecResult {
   code: number;
   stdout: string;
   stderr: string;
+  /** The command exceeded its timeout and was killed. `code` is then the kill status, not a real exit code. */
+  timedOut: boolean;
+  /** stdout or stderr exceeded maxOutputBytes and was cut (a marker is appended to the cut stream). */
+  truncated: boolean;
+}
+
+export interface ExecOptions {
+  /** Default 10 minutes. */
+  timeoutMs?: number;
+  /** Per stream. Default 1 MiB. */
+  maxOutputBytes?: number;
 }
 
 export interface WorkspaceDriver {
@@ -45,5 +56,5 @@ export interface WorkspaceDriver {
    * Run a command in the workspace with a minimal environment (see safeEnv). The worker's own secrets are
    * never inherited; pass anything the command needs in `env`.
    */
-  exec(ws: Workspace, argv: string[], env?: Record<string, string>): Promise<ExecResult>;
+  exec(ws: Workspace, argv: string[], env?: Record<string, string>, opts?: ExecOptions): Promise<ExecResult>;
 }
