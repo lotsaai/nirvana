@@ -1,0 +1,143 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { chmod, mkdir, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  createWorkspaceDriver,
+  jjUnsupportedReason,
+  MIN_GIT,
+  MIN_JJ,
+  parseVersion,
+  probeTools,
+  safeEnv,
+  versionAtLeast,
+  type ToolVersions,
+} from "../src/index.ts";
+import { isolateHome, makeRepos } from "./helpers.ts";
+
+let home: Awaited<ReturnType<typeof isolateHome>>;
+let seed: string;
+let mirror: string;
+let counter = 0;
+const real = await probeTools();
+const realSupported = !jjUnsupportedReason(real);
+
+beforeAll(async () => {
+  home = await isolateHome();
+  ({ seed, mirror } = await makeRepos(home.dir));
+});
+afterAll(async () => home.restore());
+
+const root = () => join(home.dir, "ws", `d${++counter}`);
+const T = (jj: string | null, git: string | null): ToolVersions => ({ jj: jj ? parseVersion(jj) : null, git: git ? parseVersion(git) : null });
+
+describe("version probe (triage 7, amendment 4)", () => {
+  test("parses the real tools' output", () => {
+    expect(parseVersion("jj 0.48.0-7c41378fabc3603d72c4b77fc3ab77cc0aab1412")).toEqual([0, 48, 0]);
+    expect(parseVersion("git version 2.47.3")).toEqual([2, 47, 3]);
+    expect(parseVersion("git version 2.39.5 (Apple Git-154)")).toEqual([2, 39, 5]);
+    expect(parseVersion("garbage")).toBeNull();
+  });
+
+  test("compares versions numerically, not as strings", () => {
+    expect(versionAtLeast([0, 46, 0], MIN_JJ)).toBe(true);
+    expect(versionAtLeast([0, 45, 9], MIN_JJ)).toBe(false);
+    expect(versionAtLeast([0, 100, 0], MIN_JJ)).toBe(true);
+    expect(versionAtLeast([1, 0, 0], MIN_JJ)).toBe(true);
+    expect(versionAtLeast([2, 41, 9], MIN_GIT)).toBe(false);
+    expect(versionAtLeast([2, 42, 0], MIN_GIT)).toBe(true);
+    expect(versionAtLeast(null, MIN_GIT)).toBe(false);
+  });
+
+  test("reasons: jj too old, jj missing, git too old, all fine", () => {
+    expect(jjUnsupportedReason(T("jj 0.45.0", "git version 2.47.3"))).toMatch(/jj 0\.45\.0 found, need >= 0\.46/);
+    expect(jjUnsupportedReason(T(null, "git version 2.47.3"))).toMatch(/jj missing/);
+    expect(jjUnsupportedReason(T("jj 0.48.0", "git version 2.41.0"))).toMatch(/git 2\.41\.0 found, need >= 2\.42/);
+    expect(jjUnsupportedReason(T("jj 0.48.0", "git version 2.47.3"))).toBeUndefined();
+  });
+
+  test("probeTools reads fake binaries on PATH and reports a missing one as null", async () => {
+    const bin = join(home.dir, `bin-${++counter}`);
+    await mkdir(bin, { recursive: true });
+    const fake = async (name: string, line: string) => {
+      await writeFile(join(bin, name), `#!/bin/sh\necho '${line}'\n`);
+      await chmod(join(bin, name), 0o755);
+    };
+    await fake("jj", "jj 0.45.2-deadbeef");
+    await fake("git", "git version 2.47.3");
+    const old = await probeTools(safeEnv({ PATH: bin }));
+    expect(old).toEqual({ jj: [0, 45, 2], git: [2, 47, 3] });
+    expect(jjUnsupportedReason(old)).toBeDefined();
+
+    const noJj = join(home.dir, `bin-${++counter}`);
+    await mkdir(noJj, { recursive: true });
+    await fake("git", "git version 2.47.3");
+    await symlink(join(bin, "git"), join(noJj, "git"));
+    expect(await probeTools(safeEnv({ PATH: noJj }))).toEqual({ jj: null, git: [2, 47, 3] });
+  });
+});
+
+describe("driver selection", () => {
+  const create = (d: ReturnType<typeof createWorkspaceDriver>, repoPath = mirror) => d.create({ taskId: `s${++counter}`, repoPath, baseRef: "main" });
+
+  test("jj < 0.46, git < 2.42, or jj missing fall back to the worktree driver", async () => {
+    for (const tools of [T("jj 0.45.2", "git version 2.47.3"), T("jj 0.48.0", "git version 2.41.0"), T(null, "git version 2.47.3")]) {
+      const d = createWorkspaceDriver({ root: root(), probe: async () => tools });
+      const ws = await create(d);
+      expect(ws.driver).toBe("worktree");
+      await d.destroy(ws, { deleteBranch: true });
+    }
+  });
+
+  test("falls back when the real PATH has no jj (stub PATH through the real probe)", async () => {
+    const bin = join(home.dir, `bin-${++counter}`);
+    await mkdir(bin, { recursive: true });
+    const gitPath = Bun.which("git")!;
+    await symlink(gitPath, join(bin, "git"));
+    const d = createWorkspaceDriver({ root: root(), probe: () => probeTools(safeEnv({ PATH: bin })) });
+    const ws = await create(d);
+    expect(ws.driver).toBe("worktree");
+    await d.destroy(ws, { deleteBranch: true });
+  });
+
+  test("uses a plain git worktree for a repo that is not a mirror (plan D1)", async () => {
+    const d = createWorkspaceDriver({ root: root(), probe: async () => T("jj 0.48.0", "git version 2.47.3") });
+    const ws = await create(d, seed);
+    expect(ws.driver).toBe("worktree");
+    await d.destroy(ws, { deleteBranch: true });
+  });
+
+  test.skipIf(!realSupported)("uses jj for a bare mirror with supported tools (real probe)", async () => {
+    const d = createWorkspaceDriver({ root: root() });
+    const ws = await create(d);
+    expect(ws.driver).toBe("jj");
+    await d.destroy(ws, { deleteBranch: true });
+  });
+
+  test("explicit prefer: worktree is honored even when jj is available", async () => {
+    const d = createWorkspaceDriver({ root: root(), prefer: "worktree", probe: async () => T("jj 0.48.0", "git version 2.47.3") });
+    const ws = await create(d);
+    expect(ws.driver).toBe("worktree");
+    await d.destroy(ws, { deleteBranch: true });
+  });
+
+  test("explicit prefer: jj never silently falls back: it throws when jj is unusable or the repo is not a mirror", async () => {
+    const old = createWorkspaceDriver({ root: root(), prefer: "jj", probe: async () => T("jj 0.45.0", "git version 2.47.3") });
+    await expect(create(old)).rejects.toThrow(/jj driver requested but unavailable: jj 0\.45\.0 found/);
+    const nonBare = createWorkspaceDriver({ root: root(), prefer: "jj", probe: async () => T("jj 0.48.0", "git version 2.47.3") });
+    await expect(create(nonBare, seed)).rejects.toThrow(/bare mirror/);
+  });
+
+  test.skipIf(!realSupported)("destroy, checkpoint and exec route on the handle's own driver, whatever the dispatcher prefers", async () => {
+    const r = root();
+    const auto = createWorkspaceDriver({ root: r });
+    const jjWs = await create(auto);
+    const wtOnly = createWorkspaceDriver({ root: r, prefer: "worktree" });
+    const wtWs = await create(wtOnly);
+    expect([jjWs.driver, wtWs.driver]).toEqual(["jj", "worktree"]);
+    for (const [d, ws] of [[wtOnly, jjWs], [auto, wtWs]] as const) {
+      expect((await d.exec(ws, ["git", "rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim()).toBe(ws.branch);
+      await d.checkpoint(ws);
+      await d.destroy(ws, { deleteBranch: true });
+    }
+  });
+});

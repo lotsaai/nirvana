@@ -1,31 +1,30 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { run, runChecked, safeEnv, type RunOptions } from "./exec.ts";
+import { run, safeEnv } from "./exec.ts";
+import {
+  assertBranchSafeToDelete,
+  assertTaskId,
+  assertWorktreeClean,
+  git,
+  gitChecked,
+  headReflogOrphans,
+  orphanError,
+  refSha,
+  withRepoLock,
+} from "./common.ts";
 import type { CreateWorkspaceOptions, ExecOptions, DestroyWorkspaceOptions, Workspace, WorkspaceDriver } from "./types.ts";
+
+export { assertTaskId };
 
 export interface WorktreeDriverOptions {
   /** Directory under which worktrees are created, one per task: `<root>/<taskId>`. */
   root: string;
   /** Test seam: runs right before `git worktree remove`. */
   beforeRemove?: (ws: Workspace) => Promise<void>;
+  /** Test seam: runs between the deleteBranch keeper check and the branch deletion. */
+  afterBranchCheck?: (ws: Workspace) => Promise<void>;
 }
-
-// Task ids become directory names and branch names, so keep them boring.
-const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-
-export function assertTaskId(taskId: string): void {
-  if (!TASK_ID.test(taskId) || taskId.includes("..") || taskId.endsWith(".lock")) {
-    throw new Error(`invalid task id: ${JSON.stringify(taskId)}`);
-  }
-}
-
-/** Git lifecycle commands: allowlisted env only (no inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE etc.), never prompt. */
-const gitEnv = () => safeEnv({ GIT_TERMINAL_PROMPT: "0" });
-const git = (argv: string[], cwd: string) => run(["git", ...argv], cwd, gitEnv());
-const gitChecked = (argv: string[], cwd: string, opts?: RunOptions) => runChecked(["git", ...argv], cwd, gitEnv(), opts);
-/** Destroy's safety listings must see every file; a huge cap (runChecked still throws if even this truncates). */
-const LISTING: RunOptions = { maxOutputBytes: 256 * 1024 * 1024, requireCompleteOutput: true };
 
 /**
  * v0 workspace driver: one git worktree per task on branch `agent/<taskId>`.
@@ -45,69 +44,57 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
 
       const baseSha = (await gitChecked(["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`], repo)).trim();
       await mkdir(root, { recursive: true });
-      // -b fails if the branch already exists, which is what we want: never silently reuse old work.
+      // -b fails if the branch already exists, which is what we want: never silently reuse old work. Git removes
+      // what it half-created itself, and a failed add never touches a pre-existing branch, so nothing to roll back.
       await gitChecked(["worktree", "add", "-b", branch, path, baseSha], repo);
       return { driver: "worktree", taskId, path, branch, repoPath: repo, baseSha };
     },
 
     async destroy(ws: Workspace, dopts: DestroyWorkspaceOptions = {}): Promise<void> {
+      if (ws.driver !== "worktree") throw new Error(`worktree driver cannot destroy a ${ws.driver} workspace`);
       const branchRef = `refs/heads/${ws.branch}`;
-      // show-ref --verify --quiet: exit 0 = exists, 1 = absent, anything else is a real git failure.
-      const branchExists = async (): Promise<boolean> => {
-        const r = await git(["show-ref", "--verify", "--quiet", branchRef], ws.repoPath);
-        if (r.timedOut) throw new Error(`git show-ref ${branchRef} timed out`);
-        if (r.code === 0) return true;
-        if (r.code === 1) return false;
-        throw new Error(`git show-ref ${branchRef} failed (exit ${r.code}): ${r.stderr.trim()}`);
-      };
+      const present = existsSync(ws.path);
 
-      if (existsSync(ws.path)) {
-        if (!dopts.discardChanges) {
-          // Status and `worktree remove` both trust the index flags, so edits to files marked assume-unchanged
-          // or skip-worktree are invisible to them. Refuse such worktrees rather than lose those edits.
-          // -v tags: lowercase = assume-unchanged, S/s = skip-worktree.
-          const listed = await gitChecked(["ls-files", "-v", "-z"], ws.path, LISTING);
-          const hidden = listed
-            .split("\0")
-            .filter((e) => e !== "" && (/^[a-z]/.test(e) || e.startsWith("S")))
-            .map((e) => e.slice(2));
-          if (hidden.length > 0) {
-            throw new Error(
-              `workspace ${ws.taskId} has tracked files marked assume-unchanged or skip-worktree whose edits git cannot see; ` +
-                `clear the flags or pass discardChanges: true\n${hidden.join("\n")}`,
-            );
-          }
-          // --ignored: ignored files are still the agent's files; a "clean" status must not hide them.
-          const status = await gitChecked(["status", "--porcelain", "--ignored", "--untracked-files=all"], ws.path, LISTING);
-          if (status.trim() !== "") {
-            throw new Error(
-              `workspace ${ws.taskId} has uncommitted, untracked or ignored files; commit them or pass discardChanges: true\n${status.trim()}`,
-            );
-          }
-          // Removing the worktree drops its HEAD and reflog. Commits only reachable from there would be orphaned.
-          const reachable = (await branchExists())
-            ? await git(["merge-base", "--is-ancestor", "HEAD", branchRef], ws.path)
-            : undefined;
-          if (reachable?.timedOut) throw new Error("git merge-base --is-ancestor timed out");
-          if (!reachable || reachable.code === 1) {
-            throw new Error(
-              `workspace ${ws.taskId}: HEAD is not reachable from ${ws.branch}; removing it would orphan commits. ` +
-                `Move them onto the branch or pass discardChanges: true`,
-            );
-          }
-          if (reachable.code !== 0) throw new Error(`git merge-base --is-ancestor failed: ${reachable.stderr.trim()}`);
+      if (present && !dopts.discardChanges) {
+        await assertWorktreeClean(ws.taskId, ws.path);
+        // Removing the worktree drops its HEAD and reflog. Commits only reachable from there would be orphaned.
+        const reachable = (await refSha(ws.repoPath, branchRef)) !== undefined
+          ? await git(["merge-base", "--is-ancestor", "HEAD", branchRef], ws.path)
+          : undefined;
+        if (reachable?.timedOut) throw new Error("git merge-base --is-ancestor timed out");
+        if (!reachable || reachable.code === 1) {
+          throw new Error(
+            `workspace ${ws.taskId}: HEAD is not reachable from ${ws.branch}; removing it would orphan commits. ` +
+              `Move them onto the branch or pass discardChanges: true`,
+          );
         }
-        await opts.beforeRemove?.(ws);
-        await gitChecked(
-          ["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path],
-          ws.repoPath,
-        );
+        if (reachable.code !== 0) throw new Error(`git merge-base --is-ancestor failed: ${reachable.stderr.trim()}`);
+        const orphans = await headReflogOrphans(ws.path);
+        if (orphans.length > 0) throw orphanError(ws.taskId, orphans);
       }
-      await gitChecked(["worktree", "prune"], ws.repoPath);
-      if (dopts.deleteBranch && (await branchExists())) {
-        await gitChecked(["branch", "-D", "--", ws.branch], ws.repoPath);
-      }
+      // Keeper check and branch deletion are one step per repository (another destroy may hold the other keeper).
+      const finish = async (): Promise<void> => {
+        // Decide before removing anything, so a refusal leaves the workspace and the branch as they were.
+        if (dopts.deleteBranch && !dopts.discardChanges) {
+          await assertBranchSafeToDelete(ws.repoPath, ws.branch);
+          await opts.afterBranchCheck?.(ws);
+        }
+
+        if (present) {
+          await opts.beforeRemove?.(ws);
+          await gitChecked(["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path], ws.repoPath);
+        }
+        await gitChecked(["worktree", "prune"], ws.repoPath);
+        if (dopts.deleteBranch && (await refSha(ws.repoPath, branchRef)) !== undefined) {
+          await gitChecked(["branch", "-D", "--", ws.branch], ws.repoPath);
+        }
+      };
+      if (dopts.deleteBranch) await withRepoLock(ws.repoPath, finish);
+      else await finish();
     },
+
+    /** Commits already land on the branch (HEAD is attached to it), so there is nothing to publish. */
+    async checkpoint(): Promise<void> {},
 
     exec(ws: Workspace, argv: string[], env?: Record<string, string>, eopts?: ExecOptions) {
       return run(argv, ws.path, safeEnv(env), eopts);

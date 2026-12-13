@@ -1,0 +1,55 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { run, runChecked, safeEnv } from "../src/index.ts";
+
+/**
+ * Isolate the process from the developer's git/jj configuration: HOME points at an empty directory (the drivers'
+ * allowlisted env inherits HOME, so global git config is not found) and helper commands get their own identity.
+ * Call from beforeAll, and the returned function from afterAll.
+ */
+export async function isolateHome(): Promise<{ dir: string; restore: () => Promise<void> }> {
+  const dir = await mkdtemp(join(tmpdir(), "nirvana-ws-test-"));
+  const home = join(dir, "home");
+  await mkdir(home, { recursive: true });
+  const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+  process.env.HOME = home;
+  delete process.env.XDG_CONFIG_HOME;
+  await writeFile(join(dir, "jj-config.toml"), "");
+  jjConfigPath = join(dir, "jj-config.toml");
+  return {
+    dir,
+    restore: async () => {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+let jjConfigPath = "/dev/null";
+
+export const git = async (cwd: string, ...args: string[]) =>
+  (await runChecked(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], cwd, safeEnv({ GIT_TERMINAL_PROMPT: "0" }))).trim();
+
+export const gitRun = (cwd: string, ...args: string[]) =>
+  run(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], cwd, safeEnv({ GIT_TERMINAL_PROMPT: "0" }));
+
+/** jj with the same isolation the driver applies, for tests that act as the agent. */
+export const jj = async (cwd: string, ...args: string[]) =>
+  (await runChecked(["jj", "--no-pager", "--color=never", ...args], cwd, safeEnv({ JJ_CONFIG: jjConfigPath, JJ_USER: "t", JJ_EMAIL: "t@t" }))).trim();
+
+/** A seed repo with one commit on main, and a bare mirror clone of it. Returns both paths. */
+export async function makeRepos(dir: string): Promise<{ seed: string; mirror: string }> {
+  const seed = join(dir, "seed");
+  const mirror = join(dir, "mirror.git");
+  await runChecked(["git", "init", "-q", "-b", "main", seed], dir, safeEnv());
+  await writeFile(join(seed, "README.md"), "hi\n");
+  await writeFile(join(seed, ".gitignore"), "*.ignored\n");
+  await git(seed, "add", ".");
+  await git(seed, "commit", "-q", "-m", "init");
+  await runChecked(["git", "clone", "-q", "--mirror", seed, mirror], dir, safeEnv());
+  return { seed, mirror };
+}
