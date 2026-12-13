@@ -1,0 +1,177 @@
+/**
+ * M1 spike for the Pi adapter, against the real model (openai-codex/gpt-6.2-sol, credentials from ~/.pi/agent/auth.json).
+ *
+ *   bun scripts/spike-pi.ts
+ *
+ * (a) a small real task in a git worktree; (b) SIGKILL the session process mid-run, then resume from the handle in a
+ * new process; (c) an ask_owner round trip across two processes. The session always runs in a child `bun` process
+ * whose environment is safeEnv() only, so the parent's secrets (CLAUDE_CODE_OAUTH_TOKEN etc.) are absent from it.
+ */
+import { mkdtempSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createWorktreeDriver, run, runChecked, safeEnv, type Workspace } from "../packages/workspace/src/index.ts";
+import { PiAdapter } from "../packages/agents/src/pi.ts";
+import type { AgentEventEnvelope, ResultEnvelope, ResumeHandle, ResumeInput, SessionSpec } from "../packages/agents/src/types.ts";
+
+interface ChildArgs {
+  mode: "start" | "resume";
+  spec: SessionSpec;
+  ws: Workspace;
+  sessionDir: string;
+  handle?: ResumeHandle;
+  input?: ResumeInput;
+}
+
+// ---------------------------------------------------------------- child: one adapter run, JSON lines on stdout
+async function child(raw: string) {
+  const args = JSON.parse(Buffer.from(raw, "base64").toString("utf8")) as ChildArgs;
+  const adapter = new PiAdapter({ sessionDir: args.sessionDir });
+  const r =
+    args.mode === "start"
+      ? adapter.start(args.spec, args.ws)
+      : adapter.resume(args.handle!, args.spec, args.ws, args.input);
+  for await (const e of r.events) console.log(JSON.stringify({ envelope: e }));
+  console.log(JSON.stringify({ result: await r.result() }));
+}
+
+// ---------------------------------------------------------------- parent
+const TAG = (s: string) => `\n===== ${s} =====`;
+const short = (s: string, n = 140) => (s.length > n ? s.slice(0, n) + "…" : s).replace(/\n/g, "⏎");
+
+function show(e: AgentEventEnvelope) {
+  const ev = e.event;
+  let detail = "";
+  switch (ev.type) {
+    case "session_started": detail = `${ev.model} session=${ev.handle.sessionId}`; break;
+    case "assistant_text": detail = short(ev.text); break;
+    case "tool_call": detail = `${ev.name} ${short(JSON.stringify(ev.input))}`; break;
+    case "tool_result": detail = `${ev.isError ? "ERR " : ""}${short(ev.output)}`; break;
+    case "question": detail = `${ev.questionId} ${short(ev.text)} ${JSON.stringify(ev.options ?? [])}`; break;
+    case "usage": detail = `in=${ev.inputTokens} out=${ev.outputTokens} cost=${ev.costUsd ?? "?"}`; break;
+    case "error": detail = ev.message; break;
+    case "settled": detail = `${ev.status} ${short(ev.summary ?? "")}`; break;
+  }
+  console.log(`  #${String(e.seq).padStart(2)} ${ev.type.padEnd(15)} ${detail}`);
+}
+
+interface ChildOutcome { events: AgentEventEnvelope[]; result?: ResultEnvelope; killed: boolean; exitCode: number | null }
+
+async function runChild(args: ChildArgs, opts: { killAfterToolCallMs?: number } = {}): Promise<ChildOutcome> {
+  const env = safeEnv(); // HOME is in the allowlist, so ~/.pi/agent/auth.json is found; nothing else leaks in
+  if ("CLAUDE_CODE_OAUTH_TOKEN" in env) throw new Error("spike child env must not carry CLAUDE_CODE_OAUTH_TOKEN");
+  const proc = Bun.spawn([process.execPath, import.meta.path, "child", Buffer.from(JSON.stringify(args)).toString("base64")], {
+    env, stdout: "pipe", stderr: "inherit", stdin: "ignore",
+  });
+  const out: ChildOutcome = { events: [], killed: false, exitCode: null };
+  const decoder = new TextDecoder();
+  let buf = "";
+  const handleLine = (line: string) => {
+    if (!line.trim()) return;
+    let msg: any;
+    try { msg = JSON.parse(line); } catch { console.log("  [child stdout]", line); return; }
+    if (msg.envelope) {
+      out.events.push(msg.envelope);
+      show(msg.envelope);
+      if (opts.killAfterToolCallMs !== undefined && !out.killed && msg.envelope.event.type === "tool_call") {
+        out.killed = true;
+        setTimeout(() => { console.log("  >>> SIGKILL child"); proc.kill("SIGKILL"); }, opts.killAfterToolCallMs);
+      }
+    } else if (msg.result) out.result = msg.result;
+  };
+  for await (const chunk of proc.stdout) {
+    buf += decoder.decode(chunk, { stream: true });
+    let i: number;
+    while ((i = buf.indexOf("\n")) >= 0) { handleLine(buf.slice(0, i)); buf = buf.slice(i + 1); }
+  }
+  handleLine(buf);
+  out.exitCode = await proc.exited;
+  return out;
+}
+
+const checks: Array<[string, boolean]> = [];
+function check(name: string, ok: boolean) {
+  checks.push([name, ok]);
+  console.log(`  ${ok ? "PASS" : "FAIL"}: ${name}`);
+}
+
+async function parent() {
+  const tmp = mkdtempSync(join(tmpdir(), "spike-pi-"));
+  const repo = join(tmp, "repo");
+  const sessionDir = join(tmp, "sessions");
+  const driver = createWorktreeDriver({ root: join(tmp, "worktrees") });
+  try {
+    await runChecked(["git", "init", "-q", "-b", "main", repo], tmp);
+    await runChecked(["git", "-C", repo, "config", "user.email", "spike@example.invalid"], tmp);
+    await runChecked(["git", "-C", repo, "config", "user.name", "spike"], tmp);
+    await Bun.write(join(repo, "README.md"), "# spike\n");
+    await runChecked(["git", "-C", repo, "add", "."], tmp);
+    await runChecked(["git", "-C", repo, "commit", "-q", "-m", "init"], tmp);
+    const mk = (taskId: string) => driver.create({ taskId, repoPath: repo, baseRef: "main" });
+
+    // (a) ------------------------------------------------------------------------------------------
+    console.log(TAG("(a) small real task"));
+    const wsA = await mk("spike-a");
+    const specA: SessionSpec = {
+      taskId: "spike-a",
+      prompt: "Create hello.ts in the current directory that prints the word hi (console.log). Run it with `bun hello.ts` to confirm. Keep it brief.",
+    };
+    const a = await runChild({ mode: "start", spec: specA, ws: wsA, sessionDir });
+    check("(a) settled completed", a.result?.status === "completed");
+    check("(a) hello.ts exists", existsSync(join(wsA.path, "hello.ts")));
+    const ran = await run(["bun", "hello.ts"], wsA.path, safeEnv());
+    check("(a) bun hello.ts prints hi", ran.stdout.trim() === "hi");
+    check("(a) seq strictly increasing 1..n, settled last", a.events.every((e, i) => e.seq === i + 1) && a.events.at(-1)?.event.type === "settled");
+    console.log("  usage:", JSON.stringify(a.result?.usage));
+
+    // (b) ------------------------------------------------------------------------------------------
+    console.log(TAG("(b) SIGKILL mid-run, resume in a new process"));
+    const wsB = await mk("spike-b");
+    const specB: SessionSpec = {
+      taskId: "spike-b",
+      prompt: "First run `sleep 8 && echo warmed` with the bash tool. After it finishes, create a file named done.txt containing exactly the text ok. Then reply with the word finished.",
+    };
+    const b1 = await runChild({ mode: "start", spec: specB, ws: wsB, sessionDir }, { killAfterToolCallMs: 1500 });
+    check("(b) child was SIGKILLed before settling", b1.killed && b1.result === undefined);
+    const started = b1.events.find((e) => e.event.type === "session_started")?.event;
+    const handle = started && started.type === "session_started" ? started.handle : undefined;
+    check("(b) handle captured and session file on disk", !!handle && existsSync(String(handle.sessionFile)));
+    check("(b) done.txt not yet created", !existsSync(join(wsB.path, "done.txt")));
+    if (handle) {
+      console.log("  --- resuming from handle", JSON.stringify(handle));
+      const b2 = await runChild({ mode: "resume", spec: specB, ws: wsB, sessionDir, handle });
+      check("(b) resumed run completed", b2.result?.status === "completed");
+      check("(b) same session id/file", b2.result?.handle.sessionId === handle.sessionId && b2.result?.handle.sessionFile === handle.sessionFile);
+      check("(b) done.txt created after resume", existsSync(join(wsB.path, "done.txt")) && readFileSync(join(wsB.path, "done.txt"), "utf8").trim() === "ok");
+    }
+
+    // (c) ------------------------------------------------------------------------------------------
+    console.log(TAG("(c) ask_owner round trip"));
+    const wsC = await mk("spike-c");
+    const specC: SessionSpec = {
+      taskId: "spike-c",
+      prompt: "Before doing anything else you MUST call the ask_owner tool to ask which greeting word to use, offering options hi and hello. After the owner answers, write exactly that word into greeting.txt, then reply done.",
+    };
+    const c1 = await runChild({ mode: "start", spec: specC, ws: wsC, sessionDir });
+    check("(c) settled waiting with a question", c1.result?.status === "waiting" && !!c1.result.question);
+    const q = c1.result?.question;
+    if (q && c1.result) {
+      console.log("  --- answering:", q.questionId);
+      const c2 = await runChild({
+        mode: "resume", spec: specC, ws: wsC, sessionDir, handle: c1.result.handle,
+        input: { answer: { questionId: q.questionId, text: "hello" } },
+      });
+      check("(c) resumed run completed", c2.result?.status === "completed");
+      check("(c) greeting.txt contains the answer", existsSync(join(wsC.path, "greeting.txt")) && readFileSync(join(wsC.path, "greeting.txt"), "utf8").trim() === "hello");
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  const failed = checks.filter(([, ok]) => !ok);
+  console.log(TAG(`${checks.length - failed.length}/${checks.length} checks passed`));
+  process.exit(failed.length ? 1 : 0);
+}
+
+if (process.argv[2] === "child") await child(process.argv[3]!);
+else await parent();

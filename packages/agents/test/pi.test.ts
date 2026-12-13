@@ -1,0 +1,405 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { Workspace } from "@nirvana/workspace";
+import { PiAdapter } from "../src/pi.ts";
+import type { AgentEvent, AgentEventEnvelope, AgentRun, ResultEnvelope, SessionSpec } from "../src/types.ts";
+
+// pi-ai is not a direct dependency of this package; resolve it relative to pi-coding-agent, which is.
+const piCodingAgent = Bun.resolveSync("@earendil-works/pi-coding-agent", import.meta.dir);
+const piAi: any = await import(Bun.resolveSync("@earendil-works/pi-ai", dirname(piCodingAgent)));
+const { createFauxCore, fauxAssistantMessage, fauxToolCall } = piAi;
+
+interface Env {
+  root: string;
+  ws: Workspace;
+  core: any;
+  rt: ModelRuntime;
+  adapter: PiAdapter;
+  newAdapter(): PiAdapter;
+}
+
+const roots: string[] = [];
+const savedToken = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+
+async function setup(): Promise<Env> {
+  const root = mkdtempSync(join(tmpdir(), "pi-adapter-test-"));
+  roots.push(root);
+  const wsPath = join(root, "work");
+  Bun.spawnSync(["mkdir", "-p", wsPath]);
+  const ws: Workspace = {
+    driver: "worktree",
+    taskId: "t1",
+    path: wsPath,
+    branch: "agent/t1",
+    repoPath: root,
+    baseSha: "0".repeat(40),
+  };
+  const core = createFauxCore({ provider: "faux", models: [{ id: "m1" }] });
+  const rt = await ModelRuntime.create({
+    authPath: join(root, "auth.json"),
+    modelsPath: null,
+    modelsStorePath: join(root, "models-store.json"),
+    refreshOnCreate: false,
+  } as any);
+  rt.registerProvider("faux", {
+    api: core.api,
+    apiKey: "x",
+    baseUrl: "http://faux.invalid",
+    streamSimple: core.streamSimple,
+    models: core.models.map((m: any) => ({ id: m.id, name: m.name ?? m.id, reasoning: false, input: ["text"], contextWindow: 100000, maxTokens: 4096, cost: m.cost })),
+  } as any);
+  const model = rt.getPhysicalModel("faux", "m1");
+  if (!model) throw new Error("faux model not registered");
+  const agentDir = join(root, "agent");
+  const newAdapter = () =>
+    new PiAdapter({ sessionDir: join(root, "sessions"), agentDir, modelRuntime: rt, model: model as any });
+  return { root, ws, core, rt, adapter: newAdapter(), newAdapter };
+}
+
+const spec = (over: Partial<SessionSpec> = {}): SessionSpec => ({ taskId: "t1", prompt: "do the thing", ...over });
+
+async function collect(run: AgentRun, onEvent?: (e: AgentEventEnvelope) => void): Promise<AgentEventEnvelope[]> {
+  const out: AgentEventEnvelope[] = [];
+  for await (const e of run.events) {
+    out.push(e);
+    onEvent?.(e);
+  }
+  return out;
+}
+
+const types = (evs: AgentEventEnvelope[]) => evs.map((e) => e.event.type);
+const ofType = <T extends AgentEvent["type"]>(evs: AgentEventEnvelope[], t: T) =>
+  evs.map((e) => e.event).filter((e): e is Extract<AgentEvent, { type: T }> => e.type === t);
+
+/** Contract checks that apply to every run. */
+function expectWellFormed(evs: AgentEventEnvelope[], result: ResultEnvelope) {
+  expect(evs.length).toBeGreaterThan(0);
+  evs.forEach((e, i) => {
+    expect(e.seq).toBe(i + 1);
+    expect(new Date(e.ts).toISOString()).toBe(e.ts);
+  });
+  expect(evs.filter((e) => e.event.type === "settled")).toHaveLength(1);
+  const last = evs[evs.length - 1]!.event;
+  expect(last.type).toBe("settled");
+  expect((last as any).status).toBe(result.status);
+}
+
+beforeEach(() => {
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = "SECRETPROBE";
+});
+
+afterEach(() => {
+  if (savedToken === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  else process.env.CLAUDE_CODE_OAUTH_TOKEN = savedToken;
+  while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true });
+});
+
+describe("PiAdapter (faux model)", () => {
+  test("normal completion", async () => {
+    const t = await setup();
+    t.core.setResponses([fauxAssistantMessage("all done")]);
+    const run = t.adapter.start(spec(), t.ws);
+    const evs = await collect(run);
+    const result = await run.result();
+
+    expectWellFormed(evs, result);
+    expect(types(evs)[0]).toBe("session_started");
+    expect(ofType(evs, "assistant_text").map((e) => e.text)).toEqual(["all done"]);
+    expect(result.status).toBe("completed");
+    expect(result.summary).toBe("all done");
+    expect(result.agent).toBe("pi");
+    expect(result.taskId).toBe("t1");
+    expect(result.handle.agent).toBe("pi");
+    expect(typeof result.handle.sessionId).toBe("string");
+    const file = result.handle.sessionFile as string;
+    expect(existsSync(file)).toBe(true);
+    expect(file.startsWith(join(t.root, "sessions"))).toBe(true);
+    // usage is summed from the faux model's usage reports
+    const usage = ofType(evs, "usage");
+    expect(usage.length).toBe(1);
+    expect(result.usage.outputTokens).toBe(usage[0]!.outputTokens);
+    expect(result.usage.outputTokens).toBeGreaterThan(0);
+    expect(result.usage.inputTokens).toBe(usage[0]!.inputTokens);
+  });
+
+  test("tool call and result; usage summed across turns", async () => {
+    const t = await setup();
+    t.core.setResponses([
+      fauxAssistantMessage([fauxToolCall("bash", { command: "echo hello > out.txt && cat out.txt" })]),
+      fauxAssistantMessage("wrote it"),
+    ]);
+    const run = t.adapter.start(spec(), t.ws);
+    const evs = await collect(run);
+    const result = await run.result();
+
+    expectWellFormed(evs, result);
+    const calls = ofType(evs, "tool_call");
+    const results = ofType(evs, "tool_result");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.name).toBe("bash");
+    expect((calls[0]!.input as any).command).toContain("echo hello");
+    expect(results).toHaveLength(1);
+    expect(results[0]!.callId).toBe(calls[0]!.callId);
+    expect(results[0]!.isError).toBe(false);
+    expect(results[0]!.output).toContain("hello");
+    expect(readFileSync(join(t.ws.path, "out.txt"), "utf8")).toBe("hello\n");
+    expect(types(evs).indexOf("tool_call")).toBeLessThan(types(evs).indexOf("tool_result"));
+
+    const usage = ofType(evs, "usage");
+    expect(usage).toHaveLength(2);
+    expect(result.usage.outputTokens).toBe(usage.reduce((a, u) => a + u.outputTokens, 0));
+    expect(result.usage.inputTokens).toBe(usage.reduce((a, u) => a + u.inputTokens, 0));
+    expect(result.status).toBe("completed");
+  });
+
+  test("bash tool commands do not see the worker's secrets", async () => {
+    const t = await setup();
+    expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("SECRETPROBE");
+    t.core.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall("bash", { command: 'echo "T=${CLAUDE_CODE_OAUTH_TOKEN:-unset} X=${NIRVANA_EXTRA:-unset}"; env' }),
+      ]),
+      fauxAssistantMessage("checked"),
+    ]);
+    const run = t.adapter.start(spec({ env: { NIRVANA_EXTRA: "from-spec" } }), t.ws);
+    const evs = await collect(run);
+    const result = await run.result();
+
+    expect(result.status).toBe("completed");
+    const out = ofType(evs, "tool_result")[0]!.output;
+    expect(out).toContain("T=unset");
+    expect(out).toContain("X=from-spec"); // spec.env does reach the command
+    expect(out).not.toContain("SECRETPROBE");
+    expect(out).toContain("PI_SESSION_ID="); // Pi's own session vars are still exposed
+    // and nowhere in the event stream
+    expect(JSON.stringify(evs)).not.toContain("SECRETPROBE");
+  });
+
+  test("model failure settles failed with an error event", async () => {
+    const t = await setup();
+    t.core.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "provider exploded" })]);
+    const run = t.adapter.start(spec(), t.ws);
+    const evs = await collect(run);
+    const result = await run.result();
+
+    expectWellFormed(evs, result);
+    expect(result.status).toBe("failed");
+    expect(result.summary).toContain("provider exploded");
+    expect(ofType(evs, "error").some((e) => e.message.includes("provider exploded"))).toBe(true);
+    expect(types(evs).indexOf("error")).toBeLessThan(types(evs).indexOf("settled"));
+  });
+
+  test("setup failure (unknown model) settles failed; result() never rejects", async () => {
+    const t = await setup();
+    const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt });
+    const run = adapter.start(spec({ model: "nope/missing" }), t.ws);
+    const evs = await collect(run);
+    const result = await run.result();
+    expectWellFormed(evs, result);
+    expect(result.status).toBe("failed");
+    expect(ofType(evs, "error")[0]!.message).toContain("nope/missing");
+  });
+
+  test("spec.model selects a registered model", async () => {
+    const t = await setup();
+    t.core.setResponses([fauxAssistantMessage("ok")]);
+    const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt });
+    const run = adapter.start(spec({ model: "faux/m1" }), t.ws);
+    const evs = await collect(run);
+    expect((await run.result()).status).toBe("completed");
+    expect((evs[0]!.event as any).model).toBe("faux/m1");
+  });
+
+  test("abort mid-run settles aborted; abort is idempotent; steer rejects after settle", async () => {
+    const t = await setup();
+    t.core.setResponses([
+      fauxAssistantMessage([fauxToolCall("bash", { command: "sleep 30" })]),
+      fauxAssistantMessage("never reached"),
+    ]);
+    const run = t.adapter.start(spec(), t.ws);
+    const started = Date.now();
+    let toolStarted!: () => void;
+    const toolSeen = new Promise<void>((r) => (toolStarted = r));
+    const evsP = collect(run, (e) => e.event.type === "tool_call" && toolStarted());
+    await toolSeen;
+    await new Promise((r) => setTimeout(r, 300)); // let the sleep actually start
+    await Promise.all([run.abort(), run.abort()]);
+    await run.abort();
+    const evs = await evsP;
+    const result = await run.result();
+
+    expect(Date.now() - started).toBeLessThan(15000);
+    expectWellFormed(evs, result);
+    expect(result.status).toBe("aborted");
+    expect(types(evs).filter((x) => x === "settled")).toHaveLength(1);
+    await expect(run.steer("too late")).rejects.toThrow();
+    await run.abort(); // still fine after settle
+    expect((await run.result()).status).toBe("aborted");
+  });
+
+  test("abort before the session is ready still settles aborted", async () => {
+    const t = await setup();
+    t.core.setResponses([fauxAssistantMessage("x")]);
+    const run = t.adapter.start(spec(), t.ws);
+    await run.abort();
+    const result = await run.result();
+    expect(result.status).toBe("aborted");
+    expectWellFormed(await collect(run), result);
+  });
+
+  test("steer reaches a running session", async () => {
+    const t = await setup();
+    const seen: string[] = [];
+    t.core.setResponses([
+      fauxAssistantMessage([fauxToolCall("bash", { command: "sleep 1" })]),
+      (ctx: any) => {
+        seen.push(JSON.stringify(ctx.messages));
+        return fauxAssistantMessage("steered");
+      },
+    ]);
+    const run = t.adapter.start(spec(), t.ws);
+    const evsP = collect(run);
+    await new Promise((r) => setTimeout(r, 500));
+    await run.steer("use tabs please");
+    const evs = await evsP;
+    const result = await run.result();
+    expectWellFormed(evs, result);
+    expect(result.status).toBe("completed");
+    expect(seen.join("")).toContain("use tabs please");
+  });
+
+  test("ask_owner settles waiting; resume with the answer completes", async () => {
+    const t = await setup();
+    t.core.setResponses([
+      fauxAssistantMessage([fauxToolCall("ask_owner", { text: "Which db?", options: ["pg", "sqlite"] }, { id: "q-1" })]),
+    ]);
+    const run = t.adapter.start(spec(), t.ws);
+    const evs = await collect(run);
+    const waiting = await run.result();
+
+    expectWellFormed(evs, waiting);
+    expect(waiting.status).toBe("waiting");
+    expect(waiting.question).toEqual({ questionId: "q-1", text: "Which db?", options: ["pg", "sqlite"] });
+    expect(ofType(evs, "question")).toEqual([{ type: "question", questionId: "q-1", text: "Which db?", options: ["pg", "sqlite"] }]);
+
+    // a wrong questionId is refused
+    const bad = t.newAdapter().resume(waiting.handle, spec(), t.ws, { answer: { questionId: "nope", text: "pg" } });
+    const badResult = await bad.result();
+    expect(badResult.status).toBe("failed");
+    expect(badResult.summary).toContain("q-1");
+    await collect(bad);
+
+    // the right one continues
+    let sawAnswer = "";
+    t.core.setResponses([
+      (ctx: any) => {
+        sawAnswer = JSON.stringify(ctx.messages);
+        return fauxAssistantMessage("using pg");
+      },
+    ]);
+    const run2 = t.newAdapter().resume(waiting.handle, spec(), t.ws, { answer: { questionId: "q-1", text: "pg please" } });
+    const evs2 = await collect(run2);
+    const done = await run2.result();
+    expectWellFormed(evs2, done);
+    expect(done.status).toBe("completed");
+    expect(done.summary).toBe("using pg");
+    expect(done.handle.sessionFile).toBe(waiting.handle.sessionFile);
+    expect(sawAnswer).toContain("pg please");
+    expect(sawAnswer).toContain("Which db?");
+    // the answer cannot be replayed once consumed
+    const again = t.newAdapter().resume(done.handle, spec(), t.ws, { answer: { questionId: "q-1", text: "pg please" } });
+    expect((await again.result()).status).toBe("failed");
+    await collect(again);
+  });
+
+  test("ask_owner sharing a batch with another tool still settles waiting (not aborted)", async () => {
+    const t = await setup();
+    t.core.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall("bash", { command: "echo side-effect > side.txt" }),
+        fauxToolCall("ask_owner", { text: "Proceed?" }, { id: "q-2" }),
+      ]),
+      fauxAssistantMessage("should not run before the owner answers"),
+    ]);
+    const run = t.adapter.start(spec(), t.ws);
+    const evs = await collect(run);
+    const result = await run.result();
+    expectWellFormed(evs, result);
+    expect(result.status).toBe("waiting");
+    expect(result.question?.questionId).toBe("q-2");
+    expect(ofType(evs, "tool_result")).toHaveLength(2);
+    expect(ofType(evs, "assistant_text").map((e) => e.text)).not.toContain("should not run before the owner answers");
+
+    // the session is still resumable with the answer
+    t.core.setResponses([fauxAssistantMessage("go on")]);
+    const run2 = t.newAdapter().resume(result.handle, spec(), t.ws, { answer: { questionId: "q-2", text: "yes" } });
+    await collect(run2);
+    expect((await run2.result()).status).toBe("completed");
+  });
+
+  test("resume after the run object is discarded continues the same session file", async () => {
+    const t = await setup();
+    t.core.setResponses([fauxAssistantMessage("first part")]);
+    let run: AgentRun | undefined = t.adapter.start(spec(), t.ws);
+    await collect(run);
+    const first = await run.result();
+    run = undefined; // discard the run and the adapter
+    const handle = JSON.parse(JSON.stringify(first.handle)); // handles are plain JSON
+
+    let seen = "";
+    t.core.setResponses([
+      (ctx: any) => {
+        seen = JSON.stringify(ctx.messages);
+        return fauxAssistantMessage("second part");
+      },
+    ]);
+    const before = readFileSync(handle.sessionFile, "utf8").split("\n").filter(Boolean).length;
+    const run2 = t.newAdapter().resume(handle, spec(), t.ws, { prompt: "now do the second part" });
+    const evs = await collect(run2);
+    const second = await run2.result();
+
+    expectWellFormed(evs, second);
+    expect(second.status).toBe("completed");
+    expect(second.summary).toBe("second part");
+    expect(second.handle.sessionId).toBe(handle.sessionId);
+    expect(second.handle.sessionFile).toBe(handle.sessionFile);
+    expect(seen).toContain("do the thing"); // the original prompt is in the replayed history
+    expect(seen).toContain("first part");
+    expect(seen).toContain("now do the second part");
+    const after = readFileSync(handle.sessionFile, "utf8").split("\n").filter(Boolean).length;
+    expect(after).toBeGreaterThan(before);
+  });
+
+  test("resume without input after an interruption sends a continue prompt", async () => {
+    const t = await setup();
+    t.core.setResponses([fauxAssistantMessage("part one")]);
+    const first = await (async () => {
+      const r = t.adapter.start(spec(), t.ws);
+      await collect(r);
+      return r.result();
+    })();
+    let seen = "";
+    t.core.setResponses([
+      (ctx: any) => {
+        seen = JSON.stringify(ctx.messages);
+        return fauxAssistantMessage("resumed");
+      },
+    ]);
+    const r2 = t.newAdapter().resume(first.handle, spec(), t.ws);
+    await collect(r2);
+    expect((await r2.result()).status).toBe("completed");
+    expect(seen).toContain("interrupted");
+  });
+
+  test("resume with a missing session file settles failed", async () => {
+    const t = await setup();
+    const r = t.adapter.resume({ agent: "pi", sessionId: "x", sessionFile: join(t.root, "gone.jsonl") }, spec(), t.ws);
+    const evs = await collect(r);
+    const result = await r.result();
+    expectWellFormed(evs, result);
+    expect(result.status).toBe("failed");
+  });
+});
