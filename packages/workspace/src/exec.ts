@@ -133,7 +133,10 @@ export async function run(
   }
 }
 
-/** Like run(), but throws with the command's stderr when it exits non-zero or times out. */
+/**
+ * Like run(), but throws with the command's stderr when it exits non-zero or times out. It also throws when
+ * stdout or stderr was truncated: callers use the output to make safety decisions, so partial output fails closed.
+ */
 export async function runChecked(
   argv: string[],
   cwd: string,
@@ -143,6 +146,9 @@ export async function runChecked(
   const r = await run(argv, cwd, env, opts);
   if (r.code !== 0 || r.timedOut) {
     throw new Error(`${argv.join(" ")} failed (exit ${r.code}${r.timedOut ? ", timed out" : ""}): ${r.stderr.trim() || r.stdout.trim()}`);
+  }
+  if (r.truncated) {
+    throw new Error(`${argv.join(" ")}: output was truncated at ${opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES} bytes; refusing to use partial output`);
   }
   return r.stdout;
 }

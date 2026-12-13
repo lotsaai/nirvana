@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { run, runChecked, safeEnv } from "./exec.ts";
+import { run, runChecked, safeEnv, type RunOptions } from "./exec.ts";
 import type { CreateWorkspaceOptions, ExecOptions, DestroyWorkspaceOptions, Workspace, WorkspaceDriver } from "./types.ts";
 
 export interface WorktreeDriverOptions {
@@ -23,7 +23,9 @@ export function assertTaskId(taskId: string): void {
 /** Git lifecycle commands: allowlisted env only (no inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE etc.), never prompt. */
 const gitEnv = () => safeEnv({ GIT_TERMINAL_PROMPT: "0" });
 const git = (argv: string[], cwd: string) => run(["git", ...argv], cwd, gitEnv());
-const gitChecked = (argv: string[], cwd: string) => runChecked(["git", ...argv], cwd, gitEnv());
+const gitChecked = (argv: string[], cwd: string, opts?: RunOptions) => runChecked(["git", ...argv], cwd, gitEnv(), opts);
+/** Destroy's safety listings must see every file; a huge cap (runChecked still throws if even this truncates). */
+const LISTING: RunOptions = { maxOutputBytes: 256 * 1024 * 1024 };
 
 /**
  * v0 workspace driver: one git worktree per task on branch `agent/<taskId>`.
@@ -64,7 +66,7 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
           // Status and `worktree remove` both trust the index flags, so edits to files marked assume-unchanged
           // or skip-worktree are invisible to them. Refuse such worktrees rather than lose those edits.
           // -v tags: lowercase = assume-unchanged, S/s = skip-worktree.
-          const listed = await gitChecked(["ls-files", "-v", "-z"], ws.path);
+          const listed = await gitChecked(["ls-files", "-v", "-z"], ws.path, LISTING);
           const hidden = listed
             .split("\0")
             .filter((e) => e !== "" && (/^[a-z]/.test(e) || e.startsWith("S")))
@@ -76,7 +78,7 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
             );
           }
           // --ignored: ignored files are still the agent's files; a "clean" status must not hide them.
-          const status = await gitChecked(["status", "--porcelain", "--ignored", "--untracked-files=all"], ws.path);
+          const status = await gitChecked(["status", "--porcelain", "--ignored", "--untracked-files=all"], ws.path, LISTING);
           if (status.trim() !== "") {
             throw new Error(
               `workspace ${ws.taskId} has uncommitted, untracked or ignored files; commit them or pass discardChanges: true\n${status.trim()}`,

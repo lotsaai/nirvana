@@ -57,7 +57,7 @@ export interface PiAdapterOptions {
   sessionDir?: string;
   /** Pi's global config dir (auth.json, context files, skills). Default ~/.pi/agent. */
   agentDir?: string;
-  /** Model/auth runtime. Default ModelRuntime.create(), which reads <agentDir>/auth.json. Injectable for tests. */
+  /** Model/auth runtime. Default ModelRuntime.create() on <agentDir>/auth.json and <agentDir>/models.json. Injectable for tests. */
   modelRuntime?: ModelRuntime;
   /** A ready model object; takes precedence over spec.model lookups. Injectable for tests. */
   model?: PiModel;
@@ -188,7 +188,9 @@ export class PiAdapter implements AgentAdapter {
   /** @internal */
   modelRuntime(): Promise<ModelRuntime> {
     if (this.opts.modelRuntime) return Promise.resolve(this.opts.modelRuntime);
-    this.runtimePromise ??= ModelRuntime.create();
+    // Same paths the Pi CLI/SDK use for a given agent dir (agent-session-services.js, sdk.js).
+    const dir = this.agentDir();
+    this.runtimePromise ??= ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: join(dir, "models.json") });
     return this.runtimePromise;
   }
 }

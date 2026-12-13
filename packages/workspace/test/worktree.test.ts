@@ -347,3 +347,29 @@ describe("exec", () => {
     expect(r.stdout.length).toBeLessThan(1024 * 1024 + 100);
   });
 });
+
+describe("truncated git output fails closed", () => {
+  test("runChecked throws when output was truncated", async () => {
+    await expect(
+      runChecked(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a"], tmp, safeEnv(), { maxOutputBytes: 100 }),
+    ).rejects.toThrow(/truncated/);
+    expect(await runChecked(["echo", "ok"], tmp, safeEnv(), { maxOutputBytes: 100 })).toBe("ok\n");
+  });
+
+  test("destroy refuses an assume-unchanged edit past the default 1 MiB cap of ls-files output", async () => {
+    const f = fresh();
+    const ws = await create(f);
+    // 6000 files x ~230-byte names > 1 MiB of `ls-files -v -z`. Written in one script, added in one command.
+    const dir = join(ws.path, "d");
+    const script = `mkdir -p "$1"; cd "$1"; i=0; pad=$(printf 'x%.0s' $(seq 1 200)); while [ $i -lt 6000 ]; do : > "f$i-$pad"; i=$((i+1)); done; : > zzz-last.txt`;
+    await runChecked(["sh", "-c", script, "sh", dir], ws.path);
+    await git(ws.path, "add", "-A");
+    await git(ws.path, "commit", "-q", "-m", "many");
+    const listing = await run(["git", "ls-files", "-v", "-z"], ws.path, safeEnv());
+    expect(listing.truncated).toBe(true);
+    await git(ws.path, "update-index", "--assume-unchanged", "d/zzz-last.txt");
+    await writeFile(join(dir, "zzz-last.txt"), "precious\n");
+    await expect(f.driver.destroy(ws)).rejects.toThrow(/assume-unchanged|skip-worktree/);
+    expect(existsSync(join(dir, "zzz-last.txt"))).toBe(true);
+  }, 15000);
+});

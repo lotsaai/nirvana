@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -599,5 +599,23 @@ describe("PiAdapter (faux model)", () => {
     const rest: AgentEventEnvelope[] = [];
     for (let n = await it.next(); !n.done; n = await it.next()) rest.push(n.value);
     expect(types(rest)).toEqual(["settled"]);
+  });
+});
+
+describe("model runtime paths", () => {
+  test("without an injected modelRuntime, ModelRuntime.create uses <agentDir>/auth.json and models.json", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agentdir-"));
+    roots.push(dir);
+    const fake = {} as ModelRuntime;
+    const spy = spyOn(ModelRuntime, "create").mockResolvedValue(fake);
+    try {
+      const adapter = new PiAdapter({ agentDir: dir, sessionDir: join(dir, "sessions") });
+      expect(await adapter.modelRuntime()).toBe(fake);
+      expect(await adapter.modelRuntime()).toBe(fake);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0]![0]).toEqual({ authPath: join(dir, "auth.json"), modelsPath: join(dir, "models.json") });
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
