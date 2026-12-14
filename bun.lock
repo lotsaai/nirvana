@@ -41,6 +41,9 @@
     "packages/protocol": {
       "name": "@nirvana/protocol",
       "version": "0.0.0",
+      "dependencies": {
+        "zod": "4.6.7",
+      },
     },
     "packages/workspace": {
       "name": "@nirvana/workspace",
