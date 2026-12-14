@@ -81,11 +81,11 @@ describe("process-group quiescence", () => {
   });
 
   test("members that parse oddly (command name with spaces and parentheses) are still found", async () => {
-    // comm comes from the executable's file name, so run `sleep` through a symlink with an awkward name
+    // comm comes from the executable's file name, so run a program that just waits through a symlink with an awkward name (bun itself: it does not dispatch on argv[0], unlike multicall coreutils)
     const dir = await mkdtemp(join(tmpdir(), "nirvana-comm-"));
     const exe = join(dir, "we ird) (name");
-    await symlink(must(Bun.which("sleep"), "sleep on PATH"), exe);
-    const p = Bun.spawn([exe, "60"], { detached: true });
+    await symlink(process.execPath, exe);
+    const p = Bun.spawn([exe, "-e", "setTimeout(() => {}, 60_000)"], { detached: true });
     try {
       await until(() => liveGroupMembers(p.pid).includes(p.pid), "the process to show in its group");
       expect(readFileSync(`/proc/${p.pid}/stat`, "utf8")).toContain("(we ird) (name)");
