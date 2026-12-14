@@ -102,15 +102,6 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
       const s = store.get(sessionId);
       if (!s || FINAL_STATES.includes(s.state) || s.terminalSeq !== null) return { count: total, more: false };
       const path = join(s.dir, EVENTS_FILE);
-      let want = chunk;
-      let got = read(path, s.logOffset, want);
-      if (got.bytes.length === 0) return { count: total, more: false };
-      // Grow the window until it holds a newline, the end of the file, or the line limit.
-      while (got.bytes.indexOf(10) < 0 && got.bytes.length === want && want < maxLine && s.logOffset + want < got.size) {
-        want = Math.min(want * 2, maxLine);
-        got = read(path, s.logOffset, want);
-      }
-      const bytes = got.bytes;
       const scanFrom = skipScan.get(sessionId);
       if (scanFrom !== undefined) {
         // Look for the end of the over-long line; one invalid_line and the offset past it commit together.
@@ -131,12 +122,27 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
             skipScan.delete(sessionId);
             outbox.notify(sessionId);
             total++;
+            spent += nl + 1;
             break;
           }
           pos += r.bytes.length;
+          spent += r.bytes.length;
+          if (spent >= budget) {
+            skipScan.set(sessionId, pos); // resume here on the next turn
+            return { count: total, more: true };
+          }
         }
         continue;
       }
+      let want = chunk;
+      let got = read(path, s.logOffset, want);
+      if (got.bytes.length === 0) return { count: total, more: false };
+      // Grow the window until it holds a newline, the end of the file, or the line limit.
+      while (got.bytes.indexOf(10) < 0 && got.bytes.length === want && want < maxLine && s.logOffset + want < got.size) {
+        want = Math.min(want * 2, maxLine);
+        got = read(path, s.logOffset, want);
+      }
+      const bytes = got.bytes;
       // Cut the window into complete lines.
       const lines: Uint8Array[] = [];
       let pos = 0;
@@ -184,6 +190,7 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
 
   return {
     drain,
+    pass,
     /** Poll `drain` every `intervalMs` until the returned stop function is called. */
     watch(sessionId: string, intervalMs = 50): () => void {
       let stopped = false;

@@ -182,3 +182,27 @@ test("watch drains a big backlog across several turns of the event loop instead 
   expect(partial.length).toBeGreaterThan(2); // the loop ran while the backlog was still being drained
   expect(d.store.get(s.id)!.lastSeq).toBe(N);
 });
+
+test("skipping over-long lines counts against the poll budget: many short turns, offset stays until the newline", () => {
+  const { d, s } = setup();
+  const tail = createTail({ db: d.db, outbox: d.outbox, store: d.store, chunkBytes: 1024, maxLineBytes: 2048, pollBytes: 4096 });
+  const long = (c: string) => `{"type":"huge","payload":"${c.repeat(40_000)}"}\n`;
+  logLine(s.dir, "before");
+  logRaw(s.dir, long("x"));
+  logRaw(s.dir, long("y"));
+  logLine(s.dir, "after");
+  const total = Buffer.byteLength(readFileSync(join(s.dir, "events.jsonl"), "utf8"));
+  const first = tail.pass(s.id, 4096);
+  expect(first.more).toBe(true); // one budget, not the whole 80 KB backlog
+  expect(types(d, s.id)).toEqual(["before"]);
+  const lineStart = d.store.get(s.id)!.logOffset;
+  let turns = 1;
+  for (let r = first; r.more; turns++) {
+    r = tail.pass(s.id, 4096);
+    if (types(d, s.id).length === 1) expect(d.store.get(s.id)!.logOffset).toBe(lineStart); // not past the line before its newline
+    if (turns > 1000) throw new Error("no progress");
+  }
+  expect(turns).toBeGreaterThan(10);
+  expect(types(d, s.id)).toEqual(["before", "invalid_line", "invalid_line", "after"]);
+  expect(d.store.get(s.id)!.logOffset).toBe(total);
+});
