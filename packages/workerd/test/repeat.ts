@@ -1,3 +1,4 @@
+export {}; // a module, so top-level await type-checks
 // Run a test file N times in a row and report: `bun packages/workerd/test/repeat.ts <N> <test file>` (the `test:m3` script).
 // Exit code 0 only if every run passed.
 const n = Number(process.argv[2]);
