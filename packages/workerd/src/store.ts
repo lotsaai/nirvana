@@ -1,5 +1,5 @@
-import { eq, ne, and, notInArray, asc } from "drizzle-orm";
-import { newId } from "@nirvana/protocol";
+import { eq, ne, and, notInArray, asc, isNull } from "drizzle-orm";
+import { newId, type Json } from "@nirvana/protocol";
 import { IMMEDIATE, type WorkerDb, type WorkerTx } from "./db.ts";
 import { FINAL_STATES, sessions, type SessionState } from "./schema.ts";
 import type { Runner } from "./config.ts";
@@ -77,6 +77,17 @@ export function createSessionStore(db: WorkerDb, now: Clock = Date.now) {
         .update(sessions)
         .set({ pgid: null, updatedAt: now(), ...(identity ? { pid: identity.pid, pidStart: identity.pidStart } : {}) })
         .where(eq(sessions.id, id))
+        .run();
+    },
+    /**
+     * Record the workspace a `prepare` made, when the row went final while it was being made (so `update` refused it):
+     * `cleanup` can then find the on-disk workspace. Works in any state, a final one included; sets only `workspace`,
+     * and only when the row has none yet. Never changes the state.
+     */
+    recordWorkspace(id: string, workspace: { [key: string]: Json }): void {
+      db.update(sessions)
+        .set({ workspace, updatedAt: now() })
+        .where(and(eq(sessions.id, id), isNull(sessions.workspace)))
         .run();
     },
     /** Change columns of a non-final session (never resurrects a `closed`/`interrupted` one). */

@@ -26,8 +26,11 @@ export function fakeWorkspaces(root: string) {
     calls,
     failCreate: 0,
     checkpointError: null as string | null,
+    /** When set, `create` makes its directory only after this promise resolves (the test decides when). */
+    gate: null as Promise<void> | null,
     async create(i: { taskId: string; repo: string; baseRef: string; recover?: boolean }) {
       calls.push(`create${i.recover ? "+recover" : ""}:${i.taskId}`);
+      if (impl.gate) await impl.gate;
       if (impl.failCreate > 0) {
         impl.failCreate--;
         throw new Error("create failed on purpose");

@@ -1,10 +1,20 @@
 import { must } from "../src/must.ts";
 import { afterEach, describe, setDefaultTimeout, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { newId } from "@nirvana/protocol";
-import { RESULT_FILE, leaderStatus, quiesceGroup, quiesceSession, readChildIdentity, readProcStat, type FaultPoint } from "../src/index.ts";
+import { newId, type Json } from "@nirvana/protocol";
+import type { Workspace } from "@nirvana/workspace";
+import {
+  RESULT_FILE,
+  createWorkspaceManager,
+  leaderStatus,
+  quiesceGroup,
+  quiesceSession,
+  readChildIdentity,
+  readProcStat,
+  type FaultPoint,
+} from "../src/index.ts";
 import { boot, fakeWorkspaces, prompt, reapAndRemove, type Booted, type BootOptions } from "./daemon-utils.ts";
 import type { FakeConfig } from "./fake-adapter.ts";
 import { FakeCp } from "./fake-cp.ts";
@@ -826,3 +836,70 @@ describe("lease lost", () => {
     expect(d.outbox.count(id)).toBe(0);
   });
 });
+
+describe("a workspace made while the session was interrupted", () => {
+  test("keeps its handle on the row: the state stays interrupted, nothing spawns, and cleanup accepts the row", async () => {
+    const s = setup();
+    let release = () => {};
+    s.workspaces.gate = new Promise<void>((r) => (release = r));
+    const d = s.boot({ workspaces: s.workspaces });
+    await d.start();
+    const { taskId, id } = await s.offer(d, { events: 1 });
+    await waitFor(() => s.workspaces.calls.includes(`create:${taskId}`), "create to be pending");
+    d.outbox.interrupt(id); // what the transport does when the lease is lost
+    release();
+    const row = await waitFor(() => {
+      const r = d.store.get(id);
+      return r?.workspace ? r : undefined;
+    }, "the workspace handle on the row");
+    expect(row.state).toBe("interrupted");
+    expect(row.workspace).toMatchObject({ taskId, path: join(s.dir, "ws", taskId), baseRef: "main" });
+    expect(row.pid).toBeNull();
+    expect(existsSync(join(row.dir, "child.pid"))).toBe(false);
+    expect(s.types(id)).not.toContain("result");
+
+    expect(existsSync(join(s.dir, "ws", taskId))).toBe(true); // the daemon never deleted it
+    rmSync(join(s.dir, "ws", taskId), { recursive: true }); // the fake directory is no git checkout: let cleanup skip the checkpoint
+    const destroyed: string[] = [];
+    const real = createWorkspaceManager({ dataDir: s.dir, prefer: "worktree" });
+    const manager = createWorkspaceManager({
+      dataDir: s.dir,
+      prefer: "worktree",
+      driver: {
+        ...real.driver,
+        checkpoint: async () => {},
+        destroy: async (ws) => {
+          destroyed.push(ws.taskId);
+        },
+      },
+    });
+    const handle = must(workspaceHandle(row.workspace), "the stored workspace");
+    await manager.cleanup({ state: row.state, workspace: handle, pgid: row.pgid });
+    expect(destroyed).toEqual([taskId]);
+  });
+
+  test("positive control: an uninterrupted prepare records the workspace and moves on to spawning", async () => {
+    const s = setup();
+    const f = freezeAt("spawning");
+    const d = s.boot({ workspaces: s.workspaces, faults: f.faults });
+    await d.start();
+    const { taskId, id } = await s.offer(d, { events: 1 });
+    await f.reached;
+    const row = must(d.store.get(id), "the row");
+    expect(row.state).toBe("spawning");
+    expect(row.workspace).toMatchObject({ taskId, path: join(s.dir, "ws", taskId), baseRef: "main" });
+  });
+});
+
+function workspaceHandle(w: { [key: string]: Json } | null): Workspace | null {
+  if (w === null) return null;
+  const str = (k: string): string => String(w[k]);
+  return {
+    driver: "worktree",
+    taskId: str("taskId"),
+    path: str("path"),
+    branch: str("branch"),
+    repoPath: str("repoPath"),
+    baseSha: str("baseSha"),
+  };
+}
