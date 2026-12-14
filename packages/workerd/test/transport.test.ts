@@ -98,7 +98,7 @@ test("offer -> claim: the reply is journaled as `claimed` and the supervisor hoo
   expect(seen).toEqual([row.id]);
 });
 
-test("#1 a claim reply lost before journaling is adopted from hello_ok.leases: one session row; a repeat reuses it", async () => {
+test("#1 a claim reply lost before journaling is adopted from hello_ok.leases: one session row; a repeat reuses it; a lease with a CP session is not adopted", async () => {
   const seen: string[] = [];
   const { cp, d } = start({ hooks: { onSession: (r) => void seen.push(r.id) } });
   const taskId = newId();
@@ -113,14 +113,15 @@ test("#1 a claim reply lost before journaling is adopted from hello_ok.leases: o
   await waitFor(() => cp.of("hello").length === 2 && d.transport.isReady(), "the second hello_ok");
   expect(d.store.all()).toHaveLength(1);
   expect(seen).toEqual([row.id]);
-  // the CP's own session id is used when it has one
+  // a lease whose session the CP already has, with no local row, can only come from a lost worker.db: not adopted
   const other = newId();
-  const sid = newId();
-  cp.leases.push({ lease_id: other, task_id: newId(), session_id: sid, expires_at: Date.now() + 30_000, task: cp.taskSpec(newId()) });
+  cp.leases.push({ lease_id: other, task_id: newId(), session_id: newId(), expires_at: Date.now() + 30_000, task: cp.taskSpec(newId()) });
   cp.dropConnections();
-  const adopted = await waitFor(() => d.store.get(sid), "the adopted session with the CP's id");
-  expect(adopted).toMatchObject({ leaseId: other, opened: true });
-  expect(d.store.all()).toHaveLength(2);
+  await waitFor(() => cp.of("hello").length === 3 && d.transport.isReady(), "the third hello_ok");
+  expect(d.store.byLease(other)).toBeNull();
+  expect(d.store.all()).toHaveLength(1);
+  expect(d.logs.some((l) => l.includes("not adopting"))).toBe(true);
+  expect(seen).toEqual([row.id]);
 });
 
 test("#1 a duplicate claim reply reuses the row (UNIQUE lease_id)", () => {

@@ -237,9 +237,18 @@ export function createTransport(opts: TransportOptions) {
     const leases = ok.leases ?? [];
     const cursors = ok.cursors ?? {};
     c.leaseTtlMs = ok.lease_ttl_ms ?? 30_000;
-    // 1. adopt every live lease with no local row (a claim reply that never reached us)
+    // 1. adopt every live lease with no local row (a claim reply that never reached us). A lease whose session the
+    //    control plane already has is NOT adopted: only this daemon generates session ids and it journals a row before
+    //    it ever sends session_open, so this can only happen if worker.db was lost. The server's cursor for that
+    //    session is unknown here (hello listed only local sessions), so a new row would number events from 1 and the
+    //    server would drop them as replays while we acked and deleted them. The lease is left to expire instead.
     for (const l of leases) {
-      if (!store.byLease(l.lease_id)) journal({ leaseId: l.lease_id, taskId: l.task_id, task: l.task as Record<string, unknown>, sessionId: l.session_id });
+      if (store.byLease(l.lease_id)) continue;
+      if (l.session_id !== null) {
+        log(`lease ${l.lease_id} has a control-plane session this worker has no record of: not adopting it`);
+        continue;
+      }
+      journal({ leaseId: l.lease_id, taskId: l.task_id, task: l.task as Record<string, unknown> });
     }
     // 2. the server's cursor is the truth: drop acked rows with acked_seq in one transaction; a queued result it
     //    already holds closes the session. 3. a session whose lease is no longer live and whose result is not in is lost.
