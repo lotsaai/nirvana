@@ -208,6 +208,7 @@ describe.skipIf(!!noGit)("#13 base ref resolution", () => {
     await git(mirror, "update-ref", "-d", "refs/heads/agent");
   });
 
+  // Writes and deletes 30,000 refs (~3.4s locally); explicit timeout for slower runners.
   test("row 6: tens of thousands of agent refs do not truncate the reachability listing and reject a good base", async () => {
     // refs/heads/agent/* sorts before feature/x and main; > 1 MiB of them used to cut the listing before the real holders
     const lines = Array.from(
@@ -232,7 +233,7 @@ describe.skipIf(!!noGit)("#13 base ref resolution", () => {
       });
       await p2.exited;
     }
-  });
+  }, 30_000);
 
   test("short or upper-case commit ids, tag objects and unknown names are rejected", async () => {
     await expect(resolveBase(mirror, up.c2.slice(0, 12))).rejects.toThrow(/not found/u);

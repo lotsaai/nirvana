@@ -502,6 +502,7 @@ describe.skipIf(!!unsupported)("jj driver: exec", () => {
 });
 
 describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
+  // Each jj command that touches the blocked ref waits ~0.4s for the lock; ~4s locally, so a slow runner needs headroom.
   test("fix 1: a checkpoint retry re-verifies the git ref; it fails while the ref is blocked and repairs it once unblocked", async () => {
     const f = fresh();
     const ws = await f.create();
@@ -519,8 +520,9 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     // Unblocked, the retry repairs the branch, and destroy is then allowed.
     await f.driver.destroy(ws);
     expect(await ref(mirror, `refs/heads/${ws.branch}`)).toBe(tip);
-  });
+  }, 30_000);
 
+  // Three rounds of two racing creates, ~1.8s locally; explicit timeout for slower runners.
   test("fix 2: a create that loses a race for the same task id never touches the winner's workspace", async () => {
     for (let round = 0; round < 3; round++) {
       const f = fresh();
@@ -534,7 +536,7 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
       expect(await refExists(mirror, `refs/heads/${winner.branch}`)).toBe(true);
       await f.driver.destroy(winner, { deleteBranch: true });
     }
-  });
+  }, 30_000);
 
   test("fix 3: checkpoint does not publish an intermediate commit while a rebase is in progress", async () => {
     const f = fresh();
@@ -562,6 +564,7 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     expect(await ref(mirror, `refs/heads/keeper-${f.id}`)).toBe(moved);
   });
 
+  // The child holds the hub lock for 1.5s on purpose (~1.8s locally); explicit timeout for slower runners.
   test("fix 5: a hub lock held by a live initializer is not reclaimed as stale", async () => {
     const f = fresh({ lockStaleMs: 300 });
     const script = join(import.meta.dir, "fixtures", "create-one.ts");
@@ -580,7 +583,7 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     expect(c.code).toBe(0);
     expect(inits).toBe(0); // the child's init was respected; we never initialized a second hub
     expect(ws.hubPath).toBe(JSON.parse(c.stdout).hubPath);
-  });
+  }, 30_000);
 
   /** Block the export, let checkpoint fail, then move the git branch with plain git: the bookmark gets two targets. */
   async function conflictedBookmark() {
@@ -600,16 +603,18 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     return { f, ws };
   }
 
+  // Blocks the ref export first (~0.4s per jj command waiting on the lock); ~1.3s locally, explicit timeout for slower runners.
   test("fix A: checkpoint throws, naming the bookmark, when it has more than one target", async () => {
     const { f, ws } = await conflictedBookmark();
     await expect(f.driver.checkpoint(ws)).rejects.toThrow(new RegExp(`${ws.branch}.*conflict`, "u"));
-  });
+  }, 30_000);
 
+  // Blocks the ref export first (~0.4s per jj command waiting on the lock); ~1.3s locally, explicit timeout for slower runners.
   test("fix A: non-discard destroy refuses a conflicted task bookmark and keeps the workspace", async () => {
     const { f, ws } = await conflictedBookmark();
     await expect(f.driver.destroy(ws)).rejects.toThrow(new RegExp(`${ws.branch}.*conflict`, "u"));
     expect(existsSync(ws.path)).toBe(true);
-  });
+  }, 30_000);
 
   test("fix 2: a bookmark conflicted between a deletion and a commit is detected (checkpoint throws, destroy refuses)", async () => {
     const f = fresh();
