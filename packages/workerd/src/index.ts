@@ -1,4 +1,15 @@
-export { loadConfig, secretsOf, sessionDir, workerDbPath, workerDir, DEFAULT_CP_URL, type Runner, type WorkerdConfig } from "./config.ts";
+export {
+  loadConfig,
+  loadLocation,
+  secretsOf,
+  sessionDir,
+  workerDbPath,
+  workerDir,
+  DEFAULT_CP_URL,
+  type Runner,
+  type WorkerdConfig,
+  type WorkerLocation,
+} from "./config.ts";
 export { createWorkerDb, migrateWorkerDb, openWorkerDb, IMMEDIATE, WORKER_MIGRATIONS_FOLDER, type WorkerDb, type WorkerTx } from "./db.ts";
 export * as workerSchema from "./schema.ts";
 export { FINAL_STATES, SESSION_STATE, type SessionState } from "./schema.ts";

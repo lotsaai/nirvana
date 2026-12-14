@@ -1,5 +1,5 @@
 import { cleanupTask } from "./cleanup.ts";
-import { workerDir, loadConfig } from "./config.ts";
+import { workerDir, loadConfig, loadLocation } from "./config.ts";
 import { acquireDataLock, createDaemon } from "./daemon.ts";
 
 // The worker daemon process. Configuration is environment only (see `loadConfig`), plus for tests:
@@ -16,9 +16,7 @@ if (command === "cleanup") {
     process.exit(2);
   }
   try {
-    // the token is not used here: a placeholder lets `loadConfig` check the rest
-    const cfg = loadConfig({ ...process.env, NIRVANA_WORKER_TOKEN: process.env.NIRVANA_WORKER_TOKEN || "unused" });
-    const removed = await cleanupTask(cfg, taskId);
+    const removed = await cleanupTask(loadLocation(), taskId);
     console.log(removed ? `removed workspace ${removed} (branch agent/${taskId} kept)` : `task ${taskId} has no workspace`);
     process.exit(0);
   } catch (e) {

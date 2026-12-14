@@ -1,19 +1,42 @@
 import { existsSync } from "node:fs";
-import { workerDbPath, workerDir, type WorkerdConfig } from "./config.ts";
+import { join } from "node:path";
+import { assertTaskId } from "@nirvana/workspace";
+import { workerDbPath, workerDir, type WorkerLocation } from "./config.ts";
 import { openWorkerDb } from "./db.ts";
-import { isFinal, createSessionStore } from "./store.ts";
+import { leaderStatus, readChildIdentity } from "./identity.ts";
+import { liveGroupMembers, markedMembers } from "./quiesce.ts";
+import { isFinal, createSessionStore, type SessionRow } from "./store.ts";
 import { workspaceOf } from "./supervisor.ts";
 import { createWorkspaceManager, type WorkspaceManager } from "./workspaces.ts";
 
 /**
+ * Pids of every process of the session that may still be alive, looked up without signalling anything: the stored
+ * group, the child identity published in the session dir (the row may not have recorded it yet; a pid whose start
+ * time differs was reused and is not the child, nor is its group ours), and anything carrying the session marker
+ * (tool commands that left the group).
+ */
+function liveSessionProcesses(row: SessionRow): number[] {
+  const pids = new Set<number>();
+  if (row.pgid !== null) for (const p of liveGroupMembers(row.pgid)) pids.add(p);
+  const child = readChildIdentity(row.dir);
+  if (child) {
+    const status = leaderStatus({ pid: child.pid, pidStart: child.pid_start });
+    if (status === "alive") pids.add(child.pid);
+    if (status !== "reused") for (const p of liveGroupMembers(child.pgid)) pids.add(p);
+  }
+  for (const p of markedMembers(row.id)) pids.add(p);
+  return [...pids].sort((a, b) => a - b);
+}
+
+/**
  * `workerd cleanup <task-id>`: remove the workspace of one task whose local session is final (`closed` or
  * `interrupted`). Everything else is `WorkspaceManager.cleanup`: group check, checkpoint, allowlisted build output,
- * strict destroy. The `agent/<task-id>` branch stays in the mirror (it is the task's output). Safe to repeat: a
+ * strict destroy, after a read-only check that no process of the session is alive. The `agent/<task-id>` branch stays in the mirror (it is the task's output). Safe to repeat: a
  * workspace that is already gone is a no-op. Throws an Error with a message fit for the operator on every refusal.
  * Returns the removed workspace's path, or null when the session never had a workspace.
  */
 export async function cleanupTask(
-  config: Pick<WorkerdConfig, "dataDir" | "name">,
+  config: WorkerLocation,
   taskId: string,
   workspaces: Pick<WorkspaceManager, "cleanup"> = createWorkspaceManager({ dataDir: workerDir(config) }),
 ): Promise<string | null> {
@@ -29,10 +52,27 @@ export async function cleanupTask(
         `refusing to clean up task ${taskId}: its session is ${live.map((r) => r.state).join(", ")} (cleanup needs closed or interrupted); workspace left alone`,
       );
     }
+    for (const row of rows) {
+      const alive = liveSessionProcesses(row);
+      if (alive.length > 0) {
+        throw new Error(
+          `refusing to clean up task ${taskId}: the session still has live processes (pids ${alive.join(", ")}); workspace left alone`,
+        );
+      }
+    }
     let removed: string | null = null;
     for (const row of rows) {
       const workspace = workspaceOf(row.workspace);
-      if (!workspace) continue;
+      if (!workspace) {
+        assertTaskId(taskId);
+        const path = join(workerDir(config), "ws", taskId);
+        if (existsSync(path)) {
+          throw new Error(
+            `task ${taskId}: ${path} exists without a saved handle (the daemon stopped between creating the workspace and recording it); it needs recovery, left alone`,
+          );
+        }
+        continue;
+      }
       await workspaces.cleanup({ state: row.state, workspace, pgid: row.pgid });
       removed = workspace.path;
     }

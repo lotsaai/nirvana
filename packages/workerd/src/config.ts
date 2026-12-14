@@ -33,6 +33,16 @@ const csv = (s: string | undefined): string[] =>
     .map((x) => x.trim())
     .filter((x) => x !== "");
 
+/** Where a worker's data lives: all that the commands that never connect (`workerd cleanup`) need. */
+export type WorkerLocation = Pick<WorkerdConfig, "name" | "dataDir">;
+
+/** NIRVANA_WORKER_NAME (required) and NIRVANA_DATA_DIR (default ./.data), validated as the daemon does. */
+export function loadLocation(env: Record<string, string | undefined> = process.env): WorkerLocation {
+  const name = env.NIRVANA_WORKER_NAME ?? "";
+  if (!NAME.test(name)) throw new Error("NIRVANA_WORKER_NAME is required: 1-64 characters of A-Z a-z 0-9 . _ -");
+  return { name, dataDir: resolve(env.NIRVANA_DATA_DIR || ".data") };
+}
+
 /**
  * Parse and validate the configuration from an environment:
  *   NIRVANA_WORKER_NAME (required), NIRVANA_WORKER_TOKEN (required), NIRVANA_CP_URL, NIRVANA_DATA_DIR (default ./.data),
@@ -41,8 +51,7 @@ const csv = (s: string | undefined): string[] =>
  * Throws a plain Error naming the variable (never its value).
  */
 export function loadConfig(env: Record<string, string | undefined> = process.env): WorkerdConfig {
-  const name = env.NIRVANA_WORKER_NAME ?? "";
-  if (!NAME.test(name)) throw new Error("NIRVANA_WORKER_NAME is required: 1-64 characters of A-Z a-z 0-9 . _ -");
+  const { name, dataDir } = loadLocation(env);
   const token = env.NIRVANA_WORKER_TOKEN ?? "";
   if (!token) throw new Error("NIRVANA_WORKER_TOKEN is required");
   if (token.length > MAX_TOKEN_CHARS) throw new Error(`NIRVANA_WORKER_TOKEN must be at most ${MAX_TOKEN_CHARS} characters`);
@@ -64,7 +73,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     name,
     token,
     cpUrl,
-    dataDir: resolve(env.NIRVANA_DATA_DIR || ".data"),
+    dataDir,
     slots,
     tags,
     runners: [...new Set(runners)] as Runner[],
