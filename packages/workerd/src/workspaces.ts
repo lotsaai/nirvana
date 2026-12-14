@@ -12,7 +12,7 @@ import {
 } from "@nirvana/workspace";
 import { gitChecked, LISTING } from "./git.ts";
 import { ensureMirror, fetchMirror, resolveBase, type ResolvedBase } from "./mirror.ts";
-import { quiesceGroup } from "./quiesce.ts";
+import { liveGroupMembers } from "./quiesce.ts";
 
 /** Ignored build output that `cleanupWorkspace` may delete before the strict destroy. Anything else ignored blocks it. */
 export const DEFAULT_CLEAN_NAMES = ["node_modules", "dist", ".next", "target", ".turbo", ".cache"];
@@ -47,7 +47,7 @@ export interface CleanupInput {
   /** The session's state; only `closed` and `interrupted` may be cleaned up. */
   state: string;
   workspace: Workspace;
-  /** The session's process group, killed and awaited first; null when it never had one. */
+  /** The session's process group, or null when it never had one. Never signalled: cleanup refuses while it has live members. */
   pgid: number | null;
 }
 
@@ -58,9 +58,10 @@ export interface WorkspaceManager {
   /** Publish the agent's finished commits on `agent/<task-id>`. The caller has quiesced the session's group. */
   checkpoint(ws: Workspace): Promise<void>;
   /**
-   * The only way a workspace is removed (nothing cleans up automatically): quiesce the group, checkpoint, delete the
-   * allowlisted ignored output, then the driver's strict `destroy`. The branch is kept; it is the task's output.
-   * Throws, leaving the workspace in place, if the state is wrong, the group does not quiesce, or anything else
+   * The only way a workspace is removed (nothing cleans up automatically): check that the session's process group has
+   * no live member (it never sends a signal), checkpoint, delete the allowlisted ignored output, then the driver's
+   * strict `destroy`. The branch is kept; it is the task's output.
+   * Throws, leaving the workspace in place, if the state is wrong, the group is alive, or anything else
    * (an ignored `.env`, uncommitted work) would be lost.
    */
   cleanup(input: CleanupInput): Promise<void>;
@@ -177,9 +178,13 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
       if (workspace.path !== ownedPath(workspace.taskId)) {
         throw new Error(`refusing to clean up ${workspace.path}: not the workspace path of task ${workspace.taskId}`);
       }
+      // Cleanup can run long after the session ended, when the stored pgid may name an unrelated group: it never
+      // signals. The session runner kills the group when the child ends (where the process identity is known).
       if (pgid !== null) {
-        const q = await quiesceGroup(pgid);
-        if (!q.quiescent) throw new Error(`process group ${pgid} did not quiesce (pids ${q.remaining.join(", ")}); workspace left alone`);
+        const live = liveGroupMembers(pgid);
+        if (live.length > 0) {
+          throw new Error(`process group ${pgid} still has live processes (pids ${live.join(", ")}): the session is still running or the pgid was reused; workspace left alone`);
+        }
       }
       if (existsSync(workspace.path)) {
         await driver.checkpoint(workspace);

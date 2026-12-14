@@ -279,25 +279,42 @@ for (const [prefer, skip] of suites) {
       expect(existsSync(workspace.path)).toBe(true);
     });
 
-    test("kills the session's process group first: a straggler writing into the workspace cannot survive cleanup", async () => {
+    test("row 2: a live process group makes cleanup refuse, and cleanup never signals it", async () => {
       const f = fresh(prefer);
       const { workspace } = await finished(f);
       // a leader that exits at once and a grandchild that keeps running in the same group
       const p = Bun.spawn(["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"], { detached: true, stdout: "pipe", cwd: workspace.path });
       const grandchild = Number((await new Response(p.stdout).text()).trim());
       await p.exited;
-      const isAlive = () => liveGroupMembers(p.pid).includes(grandchild);
-      expect(isAlive()).toBe(true);
+      try {
+        expect(liveGroupMembers(p.pid)).toEqual([grandchild]);
+        await expect(f.manager.cleanup({ state: "closed", workspace, pgid: p.pid })).rejects.toThrow(/still has live processes|pgid reused/);
+        expect(liveGroupMembers(p.pid)).toEqual([grandchild]); // not killed
+        expect(existsSync(join(workspace.path, "node_modules"))).toBe(true); // nothing deleted
+        expect(existsSync(workspace.path)).toBe(true);
+      } finally {
+        try {
+          process.kill(grandchild, "SIGKILL"); // one pid we spawned and read back; never a group
+        } catch {} // already gone (only if the code under test killed it)
+      }
+      await until(() => liveGroupMembers(p.pid).length === 0, "the grandchild to die");
+      // the group is now empty: the same call proceeds
       await f.manager.cleanup({ state: "closed", workspace, pgid: p.pid });
-      await until(() => !isAlive(), "the grandchild to die");
       expect(existsSync(workspace.path)).toBe(false);
     });
 
-    test("refuses to signal an unsafe process group id and leaves the workspace alone", async () => {
+    test("row 2: a pgid that names a live group which is not the session's (a reused pgid) blocks, it is not killed", async () => {
       const f = fresh(prefer);
       const { workspace } = await finished(f);
-      await expect(f.manager.cleanup({ state: "closed", workspace, pgid: 1 })).rejects.toThrow(/refusing to signal/);
-      expect(existsSync(workspace.path)).toBe(true);
+      const stranger = Bun.spawn(["sleep", "60"], { detached: true }); // its own group, nothing to do with the session
+      try {
+        await until(() => liveGroupMembers(stranger.pid).length === 1, "the stranger to show in its group");
+        await expect(f.manager.cleanup({ state: "closed", workspace, pgid: stranger.pid })).rejects.toThrow(/still has live processes|pgid reused/);
+        expect(liveGroupMembers(stranger.pid)).toEqual([stranger.pid]);
+      } finally {
+        stranger.kill("SIGKILL");
+        await stranger.exited;
+      }
     });
   });
 }
