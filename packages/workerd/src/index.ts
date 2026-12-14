@@ -57,6 +57,7 @@ export {
 export {
   DEFAULT_SUPERVISOR_TIMING,
   createSupervisor,
+  workspaceOf,
   type FaultPoint,
   type Faults,
   type Supervisor,
@@ -64,3 +65,4 @@ export {
   type SupervisorTiming,
 } from "./supervisor.ts";
 export { acquireDataLock, createDaemon, type Daemon, type DaemonOptions } from "./daemon.ts";
+export { cleanupTask } from "./cleanup.ts";
