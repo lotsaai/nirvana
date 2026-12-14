@@ -9,7 +9,10 @@ const PATTERNS: RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu,
 ];
 
-export type Redactor = <T>(value: T) => T;
+/** Anything the redactor may be handed: primitives, arrays and objects (possibly cyclic, so not `Json`). */
+type Plain = string | number | boolean | bigint | symbol | null | undefined | object;
+
+export type Redactor = <T extends Plain>(value: T) => T;
 
 /**
  * Build the function every event and result payload goes through before it is stored or sent. It replaces, in every
@@ -36,7 +39,7 @@ export function createRedactor(secrets: Iterable<string>): Redactor {
     return out;
   };
 
-  const walk = (value: unknown, seen: WeakSet<object>): unknown => {
+  const walk = (value: Plain, seen: WeakSet<object>): Plain => {
     if (typeof value === "string") return scrub(value);
     if (value === null || typeof value !== "object") return value;
     if (seen.has(value)) return "[circular]";
@@ -50,5 +53,5 @@ export function createRedactor(secrets: Iterable<string>): Redactor {
     }
   };
 
-  return <T>(value: T): T => walk(value, new WeakSet()) as T;
+  return <T extends Plain>(value: T): T => walk(value, new WeakSet()) as T;
 }

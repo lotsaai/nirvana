@@ -1,3 +1,5 @@
+import type { Json } from "./json.ts";
+
 /**
  * Git ref-format rules, ported to TypeScript (see `git check-ref-format`). Differentially tested against the
  * real command. Only the rules git applies to a full ref name are implemented; `validateBaseRef` adds nirvana's
@@ -32,7 +34,7 @@ function reserved(full: string): string | null {
  * lowercase commit id. Rejects everything else, in particular revision expressions (`main~1`, `main^`, `@{u}`)
  * that a workspace driver would otherwise evaluate, and the reserved refs.
  */
-export function validateBaseRef(input: unknown): BaseRef {
+export function validateBaseRef(input: Json | undefined): BaseRef {
   if (typeof input !== "string" || input === "") return { ok: false, reason: "base ref must be a non-empty string" };
   if (SHA.test(input)) return { ok: true, kind: "sha", value: input };
   if (input.startsWith("-")) return { ok: false, reason: "base ref must not start with '-'" };

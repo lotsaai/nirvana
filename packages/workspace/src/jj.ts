@@ -172,8 +172,8 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
     // Mid-operation (e.g. an unfinished rebase) HEAD is an intermediate commit; publishing it would outlive an abort.
     const operation = await gitOperationInProgress(ws.path);
     const tips = operation ? [] : await jjLines(`heads(::@- ~ ::${commitRevset(ws.baseSha)} ~ empty())`, ws.path);
-    if (tips.length === 1) {
-      const tip = tips[0]!;
+    const [tip] = tips;
+    if (tips.length === 1 && tip !== undefined) {
       const marks = await jjLines(bookmarkRevset(ws.branch), ws.path);
       if (marks.length <= 1 && marks[0] !== tip) {
         // Fast-forward only: a bookmark that is not an ancestor of the tip is left alone (destroy will then refuse).
@@ -250,7 +250,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         if (attached !== `refs/heads/${branch}`) throw new Error(`HEAD is ${attached}, expected refs/heads/${branch}`);
       } catch (e) {
         const problems: string[] = [];
-        const attempt = async (what: string, fn: () => Promise<unknown>) => {
+        const attempt = async (what: string, fn: () => Promise<void>) => {
           try {
             await fn();
           } catch (err) {
@@ -258,7 +258,10 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
           }
         };
         // Forget only a workspace this attempt added: the name may belong to a racing create that won.
-        if (workspaceAdded) await attempt("forget workspace", () => jjChecked(["workspace", "forget", workspaceName], hub));
+        if (workspaceAdded)
+          await attempt("forget workspace", async () => {
+            await jjChecked(["workspace", "forget", workspaceName], hub);
+          });
         if (createdBookmark) {
           await attempt("delete bookmark", async () => {
             await jjChecked(["bookmark", "delete", branch], hub);

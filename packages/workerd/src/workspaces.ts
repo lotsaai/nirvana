@@ -143,13 +143,13 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
     const handle = reconstructWorkspace({ driver: await driverKind(), root: wsRoot, taskId, repoPath: mirror });
     await unlockRegistration(mirror, path);
     const destroy = () => driver.destroy(handle, { discardChanges: true, deleteBranch: true });
-    let failure: unknown;
+    let destroyFailed = false;
     try {
       await destroy();
-    } catch (e) {
-      failure = e;
+    } catch {
+      destroyFailed = true;
     }
-    if (failure !== undefined || existsSync(path)) {
+    if (destroyFailed || existsSync(path)) {
       await rm(path, { recursive: true, force: true });
       await destroy();
     }

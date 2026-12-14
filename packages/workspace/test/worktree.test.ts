@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWorktreeDriver, run, runChecked, safeEnv } from "../src/index.ts";
 import { collect, GRACE_MS, type CollectControl } from "../src/exec.ts";
-import { isolateHome } from "./helpers.ts";
+import { isolateHome, must } from "./helpers.ts";
 
 let tmp: string;
 let home: Awaited<ReturnType<typeof isolateHome>>;
@@ -329,7 +329,7 @@ describe("exec", () => {
     const done = collect(stream, 1024, ctl);
     await Bun.sleep(10);
     ctl.cancelled = true;
-    await ctl.reader!.cancel();
+    await must(ctl.reader, "the stream reader").cancel();
     expect((await done).text).toBe("");
   });
 

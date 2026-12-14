@@ -83,7 +83,8 @@ async function refCommit(mirror: string, full: string): Promise<string | null> {
   // `show-ref --verify` is an exact lookup: unlike `rev-parse <name>` it never falls back to another spelling.
   const exact = await git(["show-ref", "--verify", "--", full], mirror);
   if (exact.code !== 0) return null;
-  const object = exact.stdout.trim().split(" ")[0]!;
+  const object = exact.stdout.trim().split(" ")[0];
+  if (object === undefined) throw new Error("unreachable: split returned no elements");
   const peeled = await git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${object}^{commit}`], mirror);
   if (peeled.code !== 0) throw new Error(`${full} does not point at a commit`);
   return peeled.stdout.trim();
@@ -127,9 +128,10 @@ export async function resolveBase(mirror: string, baseRef: string): Promise<Reso
     const commit = await refCommit(mirror, full);
     if (commit) found.push({ ref: full, commit });
   }
-  if (found.length === 0) throw new Error(`base ref ${JSON.stringify(baseRef)} not found in the mirror`);
+  const [first] = found;
+  if (first === undefined) throw new Error(`base ref ${JSON.stringify(baseRef)} not found in the mirror`);
   if (found.length > 1 && new Set(found.map((f) => f.commit)).size > 1) {
     throw new Error(`base ref ${JSON.stringify(baseRef)} is ambiguous (${found.map((f) => f.ref).join(", ")}); use the full ref`);
   }
-  return found[0]!;
+  return first;
 }

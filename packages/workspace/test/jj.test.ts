@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createJjDriver, jjUnsupportedReason, probeTools, run, safeEnv, type JjWorkspace, type Workspace } from "../src/index.ts";
-import { git, gitRun, isolateHome, jj, makeRepos } from "./helpers.ts";
+import { git, gitRun, isolateHome, jj, makeRepos, must } from "./helpers.ts";
 
 const unsupported = jjUnsupportedReason(await probeTools());
 if (unsupported) console.warn(`jj driver tests skipped: ${unsupported}`);
@@ -196,7 +196,7 @@ describe.skipIf(!!unsupported)("jj driver: hub initialization is serialized (tri
     expect(maxActive).toBe(1);
     expect(new Set(results.map((w) => w.hubPath)).size).toBe(1);
     expect((await readdir(join(f.root, ".hub"))).filter((e) => !e.includes("."))).toHaveLength(1); // no tmp/lock leftovers
-    const names = (await jj(results[0]!.hubPath, "workspace", "list", "-T", 'name ++ "\\n"')).split("\n");
+    const names = (await jj(must(results[0], "first result").hubPath, "workspace", "list", "-T", 'name ++ "\\n"')).split("\n");
     expect(names.sort()).toEqual(["default", ...results.map((w) => w.workspaceName)].sort());
   });
 

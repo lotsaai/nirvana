@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { Json } from "../src/index.ts";
 import { checkRefFormat, validateBaseRef } from "../src/index.ts";
 
 const git = Bun.which("git");
@@ -73,7 +74,7 @@ describe("checkRefFormat vs git check-ref-format", () => {
 
 describe("validateBaseRef", () => {
   const ok = (s: string) => expect(validateBaseRef(s)).toMatchObject({ ok: true });
-  const no = (s: unknown) => expect(validateBaseRef(s)).toMatchObject({ ok: false });
+  const no = (s: Json | undefined) => expect(validateBaseRef(s)).toMatchObject({ ok: false });
   test("accepts names, full refs and full-length lowercase ids", () => {
     for (const s of ["main", "feature/x", "v1.2.3", "refs/heads/main", "refs/tags/v1", "ünï", "abcd", "ABCDEF"]) ok(s);
     ok("a".repeat(40));

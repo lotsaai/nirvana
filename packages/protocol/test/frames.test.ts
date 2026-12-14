@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { Json } from "../src/index.ts";
 import {
   ADMIN_FRAME_TYPES,
   AdminFrame,
@@ -11,9 +12,9 @@ import {
   newId,
 } from "../src/index.ts";
 
-const ev = (seq: number, payload: unknown = { i: seq }) => ({ seq, ts: "t", type: "msg", payload });
-const ok = (schema: { safeParse(v: unknown): { success: boolean } }, v: unknown) => expect(schema.safeParse(v).success).toBe(true);
-const bad = (schema: { safeParse(v: unknown): { success: boolean } }, v: unknown) => expect(schema.safeParse(v).success).toBe(false);
+const ev = (seq: number, payload: Json = { i: seq }) => ({ seq, ts: "t", type: "msg", payload });
+const ok = (schema: { safeParse(v: Json): { success: boolean } }, v: Json) => expect(schema.safeParse(v).success).toBe(true);
+const bad = (schema: { safeParse(v: Json): { success: boolean } }, v: Json) => expect(schema.safeParse(v).success).toBe(false);
 
 describe("hello", () => {
   test("admin and worker forms", () => {

@@ -23,8 +23,11 @@ export function parseVersion(output: string): Version | null {
 
 export function versionAtLeast(v: Version | null, min: Version): boolean {
   if (!v) return false;
-  for (let i = 0; i < 3; i++) if (v[i]! !== min[i]!) return v[i]! > min[i]!;
-  return true;
+  const [major, minor, patch] = v;
+  const [minMajor, minMinor, minPatch] = min;
+  if (major !== minMajor) return major > minMajor;
+  if (minor !== minMinor) return minor > minMinor;
+  return patch >= minPatch;
 }
 
 const fmt = (v: Version | null) => (v ? v.join(".") : "missing");

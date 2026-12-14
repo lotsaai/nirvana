@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import type { Json } from "@nirvana/protocol";
 
 // control.db. Every primary key is a UUID v7 (`newId()` from @nirvana/protocol). Times are epoch milliseconds.
 // Lease ids are compared for equality only; there is no fencing number anywhere.
@@ -69,7 +70,7 @@ export const leases = sqliteTable(
     expiresAt: integer().notNull(),
     releasedAt: integer(),
     releaseReason: text({ enum: RELEASE_REASON }),
-    placementReason: text({ mode: "json" }).$type<unknown>(),
+    placementReason: text({ mode: "json" }).$type<Json>(),
     createdAt: integer().notNull(),
   },
   (t) => [
@@ -106,8 +107,8 @@ export const sessions = sqliteTable(
     lastEventSeq: integer().notNull().default(0),
     lastActivityAt: integer().notNull(),
     /** {driver, path, branch, repoPath, baseSha, baseRef}; null when preparation failed permanently. */
-    workspace: text({ mode: "json" }).$type<unknown>(),
-    result: text({ mode: "json" }).$type<unknown>(),
+    workspace: text({ mode: "json" }).$type<Json>(),
+    result: text({ mode: "json" }).$type<Json>(),
     createdAt: integer().notNull(),
   },
   (t) => [
@@ -128,7 +129,7 @@ export const events = sqliteTable(
     seq: integer().notNull(),
     type: text().notNull(),
     ts: text().notNull(),
-    payload: text({ mode: "json" }).notNull().$type<unknown>(),
+    payload: text({ mode: "json" }).notNull().$type<Json>(),
   },
   (t) => [uniqueIndex("events_session_seq").on(t.sessionId, t.seq)],
 );

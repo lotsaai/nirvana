@@ -65,3 +65,9 @@ export async function makeRepos(dir: string): Promise<{ seed: string; mirror: st
   await runChecked(["git", "clone", "-q", "--mirror", seed, mirror], dir, safeEnv());
   return { seed, mirror };
 }
+
+/** Narrow a value a test has just arranged to exist; throws (a test bug) instead of using `!`. */
+export function must<T>(value: T | null | undefined, what: string): T {
+  if (value === null || value === undefined) throw new Error(`expected ${what} to be present`);
+  return value;
+}

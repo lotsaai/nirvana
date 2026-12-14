@@ -5,6 +5,8 @@ import { createRedactor } from "../src/index.ts";
 // Canaries are generated per run; nothing in this file is a real credential.
 const tok = (n = 24) => randomBytes(n).toString("hex").slice(0, n);
 
+type Cyclic = { a: { s: string }; b: { s: string }; self?: Cyclic | string };
+
 describe("redaction", () => {
   test("exact secret values (>= 8 chars) are removed from every string, key and nesting level", () => {
     const worker = `wk-${tok()}`;
@@ -81,9 +83,9 @@ describe("redaction", () => {
   test("cycles do not hang; shared (non-cyclic) references are redacted both times", () => {
     const secret = tok();
     const shared = { s: secret };
-    const cyc: Record<string, unknown> = { a: shared, b: shared };
+    const cyc: Cyclic = { a: shared, b: shared };
     cyc.self = cyc;
-    const out = createRedactor([secret])(cyc) as Record<string, any>;
+    const out = createRedactor([secret])(cyc);
     expect(out.a.s).toBe("[redacted]");
     expect(out.b.s).toBe("[redacted]");
     expect(out.self).toBe("[circular]");

@@ -12,7 +12,7 @@ import {
   versionAtLeast,
   type ToolVersions,
 } from "../src/index.ts";
-import { isolateHome, makeRepos } from "./helpers.ts";
+import { isolateHome, makeRepos, must } from "./helpers.ts";
 
 let home: Awaited<ReturnType<typeof isolateHome>>;
 let seed: string;
@@ -95,7 +95,7 @@ describe("driver selection", () => {
   test("falls back when the real PATH has no jj (stub PATH through the real probe)", async () => {
     const bin = join(home.dir, `bin-${++counter}`);
     await mkdir(bin, { recursive: true });
-    const gitPath = Bun.which("git")!;
+    const gitPath = must(Bun.which("git"), "git on PATH");
     await symlink(gitPath, join(bin, "git"));
     const d = createWorkspaceDriver({ root: root(), probe: () => probeTools(safeEnv({ PATH: bin })) });
     const ws = await create(d);
