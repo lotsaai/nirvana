@@ -20,6 +20,7 @@ import type {
   AgentEvent,
   AgentEventEnvelope,
   AgentRun,
+  JsonValue,
   ResultEnvelope,
   ResumeHandle,
   ResumeInput,
@@ -100,17 +101,12 @@ class EventQueue implements AsyncIterable<AgentEventEnvelope> {
   }
 }
 
-function errMsg(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
-function textOf(content: unknown): string {
+function textOf(content: string | { type: string; text?: string }[] | undefined): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
-  return content
-    .filter((c) => c && c.type === "text" && typeof c.text === "string")
-    .map((c) => c.text as string)
-    .join("");
+  let text = "";
+  for (const c of content) if (c && c.type === "text" && typeof c.text === "string") text += c.text;
+  return text;
 }
 
 /** Split "provider/model-id" at the first slash. */
@@ -128,29 +124,32 @@ export function parseModelRef(ref: string): { provider: string; id: string } | u
  */
 function pendingQuestionId(sm: SessionManager): string | undefined {
   let pending: string | undefined;
-  for (const entry of sm.getBranch() as any[]) {
-    if (entry?.type !== "message") continue;
+  for (const entry of sm.getBranch()) {
+    if (entry.type !== "message") continue;
     const m = entry.message;
-    if (m?.role === "user") pending = undefined;
-    else if (m?.role === "toolResult" && m.toolName === ASK_OWNER_TOOL && !m.isError && typeof m.details?.questionId === "string") {
-      pending = m.details.questionId;
+    if (m.role === "user") pending = undefined;
+    else if (m.role === "toolResult" && m.toolName === ASK_OWNER_TOOL && !m.isError) {
+      const details = m.details as { questionId?: string } | undefined;
+      if (typeof details?.questionId === "string") pending = details.questionId;
     }
   }
   return pending;
 }
 
 /** First line of a session file parsed as its header, or an error string. Reads at most 1 MiB. */
-function readSessionHeader(file: string): { id?: unknown; cwd?: unknown } | string {
+function readSessionHeader(file: string): { id?: JsonValue; cwd?: JsonValue } | string {
   const fd = openSync(file, "r");
   try {
     const buf = Buffer.alloc(1 << 20);
     const n = readSync(fd, buf, 0, buf.length, 0);
     const nl = buf.subarray(0, n).indexOf(10);
     const line = buf.subarray(0, nl < 0 ? n : nl).toString("utf8");
-    const h = JSON.parse(line);
-    return h?.type === "session" ? h : "the first line is not a session header";
+    const h: JsonValue = JSON.parse(line);
+    return h !== null && typeof h === "object" && !Array.isArray(h) && h.type === "session"
+      ? { id: h.id, cwd: h.cwd }
+      : "the first line is not a session header";
   } catch (e) {
-    return `unreadable session header (${errMsg(e)})`;
+    return `unreadable session header (${e instanceof Error ? e.message : String(e)})`;
   } finally {
     closeSync(fd);
   }
@@ -340,8 +339,8 @@ class PiRun {
           options: { type: "array", items: { type: "string" }, description: "Optional suggested answers." },
         },
         required: ["text"],
-      } as any,
-      async execute(toolCallId: string, params: any) {
+      },
+      async execute(toolCallId, params: { text: string; options?: string[] }) {
         const self = thisRun;
         if (self.question) {
           // Throwing marks the tool result as an error. Only the first ask_owner of a run is ever published.
@@ -353,10 +352,10 @@ class PiRun {
           content: [{ type: "text", text: ASK_OWNER_PLACEHOLDER }],
           details: { questionId: toolCallId },
           terminate: true,
-        } as any;
+        };
       },
     };
-    return [bash as unknown as ToolDefinition, askOwner];
+    return [bash as ToolDefinition, askOwner];
   }
 
   /**
@@ -366,14 +365,17 @@ class PiRun {
    * the SDK's own abort() works.
    */
   private guardRunStart(session: AgentSession) {
-    const agent = session.agent as any;
-    for (const name of ["prompt", "continue"] as const) {
-      const original = agent[name].bind(agent);
-      agent[name] = (...args: unknown[]) => {
-        if (this.userAborted) return Promise.reject(new Error("aborted before the run started"));
-        return original(...args);
-      };
-    }
+    const agent = session.agent;
+    const prompt = agent.prompt.bind(agent);
+    const resumeLoop = agent.continue.bind(agent);
+    agent.prompt = ((...args: Parameters<typeof prompt>) => {
+      if (this.userAborted) return Promise.reject(new Error("aborted before the run started"));
+      return prompt(...args);
+    }) as typeof agent.prompt;
+    agent.continue = () => {
+      if (this.userAborted) return Promise.reject(new Error("aborted before the run started"));
+      return resumeLoop();
+    };
   }
 
   /**
@@ -393,8 +395,8 @@ class PiRun {
   private onSessionEvent(event: AgentSessionEvent) {
     switch (event.type) {
       case "message_end": {
-        const m = event.message as any;
-        if (m?.role !== "assistant") return;
+        const m = event.message;
+        if (m.role !== "assistant") return;
         const text = textOf(m.content).trim();
         if (text) {
           this.lastText = text;
@@ -402,7 +404,7 @@ class PiRun {
         }
         for (const block of m.content ?? []) {
           if (block?.type === "toolCall") {
-            this.emit({ type: "tool_call", callId: block.id, name: block.name, input: block.arguments });
+            this.emit({ type: "tool_call", callId: block.id, name: block.name, input: block.arguments as JsonValue });
           }
         }
         const u = m.usage;
@@ -447,7 +449,6 @@ class PiRun {
   }
 
   private async drive(): Promise<void> {
-    const isResume = this.resumeHandle !== undefined;
     let session: AgentSession | undefined;
     try {
       const sessionDir = this.adapter.sessionDir();
@@ -457,8 +458,8 @@ class PiRun {
       const model = this.resolveModel(rt);
 
       let sm: SessionManager;
-      if (isResume) {
-        const h = this.resumeHandle!;
+      if (this.resumeHandle) {
+        const h = this.resumeHandle;
         const file = h.sessionFile;
         if (h.agent !== "pi" || typeof file !== "string" || !file) throw new Error(`not a resumable pi handle: ${JSON.stringify(h)}`);
         if (!existsSync(file)) {
@@ -529,7 +530,7 @@ class PiRun {
       }
 
       let prompt: string;
-      if (!isResume) {
+      if (!this.resumeHandle) {
         prompt = this.spec.prompt;
       } else if (this.input && "answer" in this.input) {
         const pending = pendingQuestionId(sm);
@@ -562,7 +563,7 @@ class PiRun {
         else if (this.question && !this.publishQuestion()) this.fail("ask_owner's result was not persisted; no question was published");
       }
     } catch (e) {
-      if (!this.userAborted) this.fail(errMsg(e));
+      if (!this.userAborted) this.fail(e instanceof Error ? e.message : String(e));
     } finally {
       this.sessionReady();
       try {

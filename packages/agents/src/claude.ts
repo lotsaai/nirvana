@@ -6,6 +6,7 @@ import {
   type PermissionMode,
   type Query,
   type SDKMessage,
+  type SDKResultMessage,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { safeEnv, type Workspace } from "@nirvana/workspace";
@@ -14,6 +15,7 @@ import type {
   AgentEvent,
   AgentEventEnvelope,
   AgentRun,
+  JsonValue,
   ResultEnvelope,
   ResumeHandle,
   ResumeInput,
@@ -76,13 +78,17 @@ export interface ClaudeMapperState {
  * per run. `model_usage_since_last_result` carries exactly this result's spend, so prefer it; otherwise
  * difference consecutive cumulative totals within the run.
  */
-function resultCost(m: any, state: ClaudeMapperState): number | undefined {
+function resultCost(m: SDKResultMessage, state: ClaudeMapperState): number | undefined {
   const total = typeof m.total_cost_usd === "number" ? m.total_cost_usd : undefined;
-  const since = m.model_usage_since_last_result;
+  // The SDK's types do not declare this field, but real results carry it (see test fixtures).
+  const since = (m as SDKResultMessage & { model_usage_since_last_result?: Record<string, { costUSD?: number } | null> })
+    .model_usage_since_last_result;
   let delta: number | undefined;
   if (since && typeof since === "object") {
-    const costs = Object.values(since).map((v: any) => v?.costUSD);
-    if (costs.length > 0 && costs.every((c) => typeof c === "number")) delta = (costs as number[]).reduce((a, b) => a + b, 0);
+    const entries = Object.values(since);
+    const costs: number[] = [];
+    for (const v of entries) if (typeof v?.costUSD === "number") costs.push(v.costUSD);
+    if (entries.length > 0 && costs.length === entries.length) delta = costs.reduce((a, b) => a + b, 0);
   }
   if (delta === undefined && total !== undefined) {
     if (state.prevTotalCost !== undefined) delta = Math.max(0, total - state.prevTotalCost);
@@ -97,53 +103,63 @@ export function newMapperState(cwd: string, resumed = false): ClaudeMapperState 
   return { cwd, ...(resumed ? { resumed } : {}), usage: { inputTokens: 0, outputTokens: 0 } };
 }
 
-function toolResultText(content: unknown): string {
+type ToolResultBlock = Extract<Exclude<SDKUserMessage["message"]["content"], string>[number], { type: "tool_result" }>;
+
+function toolResultText(content: ToolResultBlock["content"]): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
     return content
-      .map((b: any) => (b?.type === "text" ? String(b.text ?? "") : b?.type ? `[${b.type}]` : ""))
+      .map((b) => (b.type === "text" ? String(b.text ?? "") : b.type ? `[${b.type}]` : ""))
       .filter(Boolean)
       .join("\n");
   }
   return content == null ? "" : JSON.stringify(content);
 }
 
+function jsonField(v: JsonValue | undefined, key: string): JsonValue | undefined {
+  return v !== null && typeof v === "object" && !Array.isArray(v) ? v[key] : undefined;
+}
+
+function jsonObject(v: JsonValue | undefined): { [k: string]: JsonValue } {
+  return v !== null && typeof v === "object" && !Array.isArray(v) ? v : {};
+}
+
 /** Turn a deferred question-tool call into the question event payload. */
-export function questionFromToolUse(id: string, input: any): { questionId: string; text: string; options?: string[] } {
-  const qs: any[] = Array.isArray(input?.questions) ? input.questions : [];
-  if (qs.length === 0) return { questionId: id, text: typeof input?.question === "string" ? input.question : JSON.stringify(input) };
-  const text = qs.map((q) => String(q?.question ?? "")).join("\n");
-  const opts = qs.length === 1 && Array.isArray(qs[0]?.options) ? qs[0].options.map((o: any) => String(o?.label ?? o)) : undefined;
+export function questionFromToolUse(id: string, input: JsonValue): { questionId: string; text: string; options?: string[] } {
+  const questions = jsonField(input, "questions");
+  const qs: JsonValue[] = Array.isArray(questions) ? questions : [];
+  const single = jsonField(input, "question");
+  if (qs.length === 0) return { questionId: id, text: typeof single === "string" ? single : JSON.stringify(input) };
+  const text = qs.map((q) => String(jsonField(q, "question") ?? "")).join("\n");
+  const rawOpts = qs.length === 1 ? jsonField(qs[0], "options") : undefined;
+  const opts = Array.isArray(rawOpts) ? rawOpts.map((o) => String(jsonField(o, "label") ?? o)) : undefined;
   return opts && opts.length ? { questionId: id, text, options: opts } : { questionId: id, text };
 }
 
 /** Map one SDK message to zero or more events. Mutates `state` (session handle, last result, usage). */
 export function mapClaudeMessage(msg: SDKMessage, state: ClaudeMapperState): AgentEvent[] {
   const out: AgentEvent[] = [];
-  const m = msg as any;
-  if (!state.handle && typeof m.session_id === "string" && m.session_id) {
-    state.handle = { agent: "claude", sessionId: m.session_id, cwd: state.cwd };
+  if (!state.handle && "session_id" in msg && typeof msg.session_id === "string" && msg.session_id) {
+    state.handle = { agent: "claude", sessionId: msg.session_id, cwd: state.cwd };
     out.push(
-      m.type === "system" && m.subtype === "init" && m.model
-        ? { type: "session_started", handle: state.handle, model: m.model }
+      msg.type === "system" && msg.subtype === "init" && msg.model
+        ? { type: "session_started", handle: state.handle, model: msg.model }
         : { type: "session_started", handle: state.handle },
     );
   }
   // Subagent (Task tool) traffic is nested under parent_tool_use_id; v0 reports only the top-level agent.
-  if (m.parent_tool_use_id) return out;
+  if ("parent_tool_use_id" in msg && msg.parent_tool_use_id) return out;
 
-  if (m.type === "assistant") {
-    const blocks: any[] = Array.isArray(m.message?.content) ? m.message.content : [];
-    const text = blocks
-      .filter((b) => b.type === "text")
-      .map((b) => b.text)
-      .join("");
+  if (msg.type === "assistant") {
+    const blocks = Array.isArray(msg.message?.content) ? msg.message.content : [];
+    const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join("");
     if (text.trim()) out.push({ type: "assistant_text", text });
     for (const b of blocks) {
-      if (b.type === "tool_use") out.push({ type: "tool_call", callId: b.id, name: b.name, input: b.input });
+      // A tool input is JSON the model produced; the SDK types it as unknown.
+      if (b.type === "tool_use") out.push({ type: "tool_call", callId: b.id, name: b.name, input: b.input as JsonValue });
     }
-  } else if (m.type === "user" && !m.isReplay) {
-    const content = m.message?.content;
+  } else if (msg.type === "user" && !("isReplay" in msg && msg.isReplay)) {
+    const content = msg.message?.content;
     if (Array.isArray(content)) {
       for (const b of content) {
         if (b?.type === "tool_result") {
@@ -151,12 +167,12 @@ export function mapClaudeMessage(msg: SDKMessage, state: ClaudeMapperState): Age
         }
       }
     }
-  } else if (m.type === "result") {
-    state.lastResult = m;
-    const u = m.usage ?? {};
-    const inputTokens = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
-    const outputTokens = u.output_tokens ?? 0;
-    const costUsd = resultCost(m, state);
+  } else if (msg.type === "result") {
+    state.lastResult = msg;
+    const u = msg.usage;
+    const inputTokens = (u?.input_tokens ?? 0) + (u?.cache_creation_input_tokens ?? 0) + (u?.cache_read_input_tokens ?? 0);
+    const outputTokens = u?.output_tokens ?? 0;
+    const costUsd = resultCost(msg, state);
     state.usage.inputTokens += inputTokens;
     state.usage.outputTokens += outputTokens;
     if (costUsd !== undefined) state.usage.costUsd = (state.usage.costUsd ?? 0) + costUsd;
@@ -176,7 +192,7 @@ export function finishClaudeRun(state: ClaudeMapperState, outcome: RunOutcome): 
       { type: "settled", status: "failed", summary: outcome.message },
     ];
   }
-  const r = state.lastResult as any;
+  const r = state.lastResult;
   if (!r) {
     const message = "Claude session ended without a result";
     return [
@@ -187,7 +203,7 @@ export function finishClaudeRun(state: ClaudeMapperState, outcome: RunOutcome): 
   if (r.subtype === "success" && r.stop_reason === "tool_deferred" && r.deferred_tool_use) {
     const d = r.deferred_tool_use;
     if ((QUESTION_TOOLS as readonly string[]).includes(d.name)) {
-      const q = questionFromToolUse(d.id, d.input);
+      const q = questionFromToolUse(d.id, d.input as JsonValue);
       return [
         { type: "question", ...q },
         { type: "settled", status: "waiting", summary: q.text },
@@ -200,7 +216,7 @@ export function finishClaudeRun(state: ClaudeMapperState, outcome: RunOutcome): 
     ];
   }
   if (r.subtype !== "success" || r.is_error) {
-    const errs: string[] = Array.isArray(r.errors) && r.errors.length ? r.errors : [];
+    const errs = r.subtype !== "success" && Array.isArray(r.errors) ? r.errors : [];
     const message = errs.length ? errs.join("; ") : r.subtype !== "success" ? r.subtype : String(r.result || "error result");
     return [
       { type: "error", message },
@@ -241,7 +257,8 @@ class Channel<T> implements AsyncIterable<T> {
   [Symbol.asyncIterator](): AsyncIterator<T> {
     return {
       next: () => {
-        if (this.items.length) return Promise.resolve({ value: this.items.shift()!, done: false });
+        const item = this.items.shift();
+        if (item !== undefined) return Promise.resolve({ value: item, done: false });
         if (this.closed) return Promise.resolve({ value: undefined, done: true });
         return new Promise((resolve) => this.waiters.push(resolve));
       },
@@ -251,11 +268,6 @@ class Channel<T> implements AsyncIterable<T> {
 
 function userMessage(text: string): SDKUserMessage {
   return { type: "user", message: { role: "user", content: text }, parent_tool_use_id: null } as SDKUserMessage;
-}
-
-function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message || err.name;
-  return String(err);
 }
 
 const DEFAULT_CONTINUE = "Continue the task where you left off.";
@@ -308,8 +320,10 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
     const answer = resume?.input && "answer" in resume.input ? resume.input.answer : undefined;
 
     const questionHook: HookCallback = async (hookInput, toolUseID) => {
-      const toolInput = (hookInput as any).tool_input ?? {};
-      const qs: any[] = Array.isArray(toolInput.questions) ? toolInput.questions : [];
+      // The SDK types tool_input as unknown; for AskUserQuestion it is a JSON object.
+      const toolInput = jsonObject("tool_input" in hookInput ? (hookInput.tool_input as JsonValue) : undefined);
+      const questions = toolInput.questions;
+      const qs: JsonValue[] = Array.isArray(questions) ? questions : [];
       // The contract carries one answer per question, so a batch cannot be answered faithfully.
       if (qs.length !== 1) {
         return {
@@ -323,7 +337,7 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
         };
       }
       if (answer && toolUseID === answer.questionId) {
-        const answers: Record<string, string> = { [String(qs[0]?.question ?? "")]: answer.text };
+        const answers: Record<string, string> = { [String(jsonField(qs[0], "question") ?? "")]: answer.text };
         return {
           hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...toolInput, answers } },
         };
@@ -387,11 +401,18 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
         }
         finish(abortRequested ? { kind: "aborted" } : { kind: "ended" });
       } catch (err) {
-        finish(abortRequested ? { kind: "aborted" } : { kind: "error", message: errorMessage(err) });
+        finish(
+          abortRequested ? { kind: "aborted" } : { kind: "error", message: err instanceof Error ? err.message || err.name : String(err) },
+        );
       }
     };
     // Start on the next tick so callers can attach to `events` first; run() itself never throws.
-    queueMicrotask(() => void run().catch((err) => finish({ kind: "error", message: errorMessage(err) })));
+    queueMicrotask(
+      () =>
+        void run().catch((err: Error | string) =>
+          finish({ kind: "error", message: err instanceof Error ? err.message || err.name : String(err) }),
+        ),
+    );
 
     return {
       events,
