@@ -59,6 +59,7 @@ export function makeDaemon(o: {
     dir, config, sqlite, db, store, outbox, tail, transport, logs, redact,
     /** What the supervisor will do after a claim: workspace known, child running. */
     setRunning(id: string, workspace: Record<string, unknown> | null = null) {
+      mkdirSync(store.get(id)!.dir, { recursive: true });
       store.update(id, { state: "running", workspace });
       transport.kick(id);
     },
