@@ -203,6 +203,20 @@ describe.skipIf(!!noGit)("#13 base ref resolution", () => {
     await git(mirror, "update-ref", "-d", "refs/heads/agent");
   });
 
+  test("row 6: tens of thousands of agent refs do not truncate the reachability listing and reject a good base", async () => {
+    // refs/heads/agent/* sorts before feature/x and main; > 1 MiB of them used to cut the listing before the real holders
+    const lines = Array.from({ length: 30_000 }, (_, i) => `create refs/heads/agent/bulk-${String(i).padStart(6, "0")}-${"x".repeat(30)} ${up.c2}`);
+    const proc = Bun.spawn(["git", "update-ref", "--stdin"], { cwd: mirror, stdin: new TextEncoder().encode(lines.join("\n") + "\n"), stdout: "ignore", stderr: "pipe" });
+    expect(await proc.exited).toBe(0);
+    try {
+      expect(await ok(up.c1)).toBe(up.c1); // reachable from main/light too, but listed after every agent ref
+    } finally {
+      const del = lines.map((l) => l.replace(/^create (\S+) .*$/, "delete $1"));
+      const p2 = Bun.spawn(["git", "update-ref", "--stdin"], { cwd: mirror, stdin: new TextEncoder().encode(del.join("\n") + "\n"), stdout: "ignore" });
+      await p2.exited;
+    }
+  });
+
   test("short or upper-case commit ids, tag objects and unknown names are rejected", async () => {
     await expect(resolveBase(mirror, up.c2.slice(0, 12))).rejects.toThrow(/not found/);
     await expect(resolveBase(mirror, up.c2.toUpperCase())).rejects.toThrow(/not found/);

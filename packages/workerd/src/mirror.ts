@@ -3,7 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { validateBaseRef } from "@nirvana/protocol";
 import { withRepoLock } from "@nirvana/workspace";
-import { git, gitChecked } from "./git.ts";
+import { git, gitChecked, LISTING } from "./git.ts";
 
 /**
  * The daemon's copy of a source repository. Branches and tags are mirrored; `agent` and `agent/*` are not: they are
@@ -115,8 +115,9 @@ export async function resolveBase(mirror: string, baseRef: string): Promise<Reso
     // A tag object's id peels to another commit; only a commit id is a commit id.
     if (found.code !== 0 || found.stdout.trim() !== v.value) throw new Error(`base ${v.value} is not a commit in the mirror`);
     const holders = await gitChecked(
-      ["for-each-ref", "--contains", v.value, "--format=%(refname)", "refs/heads", "refs/tags"],
+      ["for-each-ref", "--contains", v.value, "--format=%(refname)", "--exclude=refs/heads/agent", "refs/heads", "refs/tags"],
       mirror,
+      LISTING, // complete output or an error, never a silently cut list; agent refs are excluded in git (git >= 2.42)
     );
     if (!holders.split("\n").some((r) => r !== "" && usable(r))) {
       throw new Error(`base ${v.value} is not reachable from any branch or tag of the mirror (agent branches do not count)`);
