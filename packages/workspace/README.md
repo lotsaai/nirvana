@@ -19,8 +19,11 @@ not on the branch (jj: commits below `@` not on the branch), and, with `deleteBr
 It requires that no live session process is running in the workspace (the daemon kills the session's process group
 first). `checkpoint` publishes jj-made commits to the branch; call it after a session ends.
 
-Known gap (M2): ignored files such as `node_modules` make a non-discard `destroy` refuse in both drivers; the daemon needs
-a policy for ignored build output.
+Ignored files such as `node_modules` make a non-discard `destroy` refuse in both drivers. The daemon (`@nirvana/workerd`)
+deletes allowlisted ignored build output first and then calls the strict `destroy`; see `docs/design/v0.md` section 7.
+
+`jjHubPath` and `reconstructWorkspace` let a caller find a hub and rebuild a handle without a saved one (the driver derives
+its hub path through the same function); `withRepoLock` is the per-repository mutex `destroy({ deleteBranch })` takes.
 
 ## Deferred from review
 
