@@ -132,7 +132,7 @@ export function createControlServer(opts: ServerOptions) {
         if (rows.length < 200 || f.sent !== rows.at(-1)!.seq) break;
       }
       if (session && session.status !== "running" && session.status !== "waiting" && f.sent >= session.lastEventSeq) {
-        send(f.conn, { t: "follow_end", session_id: sessionId, reason: session.status });
+        reply(f.conn, { t: "follow_end", session_id: sessionId, reason: session.status });
         drop(f);
       }
     }
