@@ -3,7 +3,7 @@ import { events, leases, sessions, tasks } from "@nirvana/db";
 import { newId } from "@nirvana/protocol";
 import { eq } from "drizzle-orm";
 import { cancel, claim, sweep } from "../src/index.ts";
-import { addTask, addWorker, memDb, at } from "./helpers.ts";
+import { addTask, addWorker, memDb, at, must } from "./helpers.ts";
 
 // PR2 adds openSession and ingest; here the session and its events are inserted directly.
 function withSession(committed = 3) {
@@ -12,15 +12,23 @@ function withSession(committed = 3) {
   const t = addTask(db);
   const { leaseId } = claim(db, { taskId: t, workerId: w, ttlMs: 1000, now: at(0) }) as { leaseId: string };
   const s = newId();
-  db.insert(sessions).values({ id: s, taskId: t, leaseId, workerId: w, runner: "claude", lastEventSeq: committed, lastActivityAt: 1, createdAt: 1 }).run();
-  for (let seq = 1; seq <= committed; seq++) db.insert(events).values({ id: newId(), sessionId: s, seq, type: "msg", ts: "t", payload: { seq } }).run();
+  db.insert(sessions)
+    .values({ id: s, taskId: t, leaseId, workerId: w, runner: "claude", lastEventSeq: committed, lastActivityAt: 1, createdAt: 1 })
+    .run();
+  for (let seq = 1; seq <= committed; seq++)
+    db.insert(events).values({ id: newId(), sessionId: s, seq, type: "msg", ts: "t", payload: { seq } }).run();
   return { db, sqlite, w, t, leaseId, s };
 }
 const state = (db: ReturnType<typeof memDb>["db"], s: string, t: string, l: string) => ({
-  session: db.select().from(sessions).where(eq(sessions.id, s)).get()!.status,
-  task: db.select().from(tasks).where(eq(tasks.id, t)).get()!.status,
-  lease: db.select().from(leases).where(eq(leases.id, l)).get()!.releaseReason,
-  events: db.select().from(events).where(eq(events.sessionId, s)).all().map((e) => e.seq),
+  session: must(db.select().from(sessions).where(eq(sessions.id, s)).get(), "the database row").status,
+  task: must(db.select().from(tasks).where(eq(tasks.id, t)).get(), "the database row").status,
+  lease: must(db.select().from(leases).where(eq(leases.id, l)).get(), "the database row").releaseReason,
+  events: db
+    .select()
+    .from(events)
+    .where(eq(events.sessionId, s))
+    .all()
+    .map((e) => e.seq),
 });
 
 test("sweep releases the lease, requeues the task and interrupts the session; committed events stay", () => {
@@ -40,12 +48,12 @@ test("sweep and cancel leave an already-settled session alone", () => {
     const { db, s } = withSession();
     db.update(sessions).set({ status }).where(eq(sessions.id, s)).run();
     sweep(db, { now: at(5000) });
-    expect(db.select().from(sessions).get()!.status).toBe(status);
+    expect(must(db.select().from(sessions).get(), "the database row").status).toBe(status);
   }
   const { db, s, t } = withSession();
   db.update(sessions).set({ status: "completed" }).where(eq(sessions.id, s)).run();
   cancel(db, { taskId: t, now: at(5) });
-  expect(db.select().from(sessions).get()!.status).toBe("completed");
+  expect(must(db.select().from(sessions).get(), "the database row").status).toBe("completed");
 });
 
 test("a task whose attempts are used up fails on sweep, and its session is still interrupted", () => {
@@ -63,7 +71,7 @@ for (const [name, run] of [
   test(`${name}: lease release, session change and task transition are one transaction (fault injected on the task update)`, () => {
     const { db, sqlite, t, leaseId, s } = withSession();
     sqlite.run("CREATE TRIGGER boom BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'injected'); END");
-    expect(() => run(db, t)).toThrow(/injected/);
+    expect(() => run(db, t)).toThrow(/injected/u);
     sqlite.run("DROP TRIGGER boom");
     expect(state(db, s, t, leaseId)).toEqual({ session: "running", task: "leased", lease: null, events: [1, 2, 3] });
     run(db, t); // and it works once the fault is gone

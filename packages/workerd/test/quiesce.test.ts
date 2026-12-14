@@ -4,17 +4,23 @@ import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { liveGroupMembers, quiesceGroup } from "../src/index.ts";
-import { until } from "./helpers.ts";
+import { must, until } from "./helpers.ts";
 
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
-    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.startsWith("Z") ? false : true;
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.startsWith("Z") === false;
   } catch {
     return false;
   }
 };
-const state = (pid: number) => { try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[0]; } catch { return "gone"; } };
+const state = (pid: number) => {
+  try {
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.split(" ")[0];
+  } catch {
+    return "gone";
+  }
+};
 
 /** A group leader that exits at once, leaving a grandchild running in the same group. Returns pgid and grandchild pid. */
 async function leaderGoneGrandchildAlive() {
@@ -69,16 +75,16 @@ describe("process-group quiescence", () => {
   });
 
   test("refuses pgids that would signal everything, init, or this process's own group", async () => {
-    for (const bad of [0, 1, -1, 1.5, NaN]) await expect(quiesceGroup(bad)).rejects.toThrow(/refusing/);
-    const own = Number(readFileSync("/proc/self/stat", "utf8").split(") ")[1]!.split(" ")[2]);
-    await expect(quiesceGroup(own)).rejects.toThrow(/own process group/);
+    for (const bad of [0, 1, -1, 1.5, NaN]) await expect(quiesceGroup(bad)).rejects.toThrow(/refusing/u);
+    const own = Number(must(readFileSync("/proc/self/stat", "utf8").split(") ")[1], "text after comm").split(" ")[2]);
+    await expect(quiesceGroup(own)).rejects.toThrow(/own process group/u);
   });
 
   test("members that parse oddly (command name with spaces and parentheses) are still found", async () => {
     // comm comes from the executable's file name, so run `sleep` through a symlink with an awkward name
     const dir = await mkdtemp(join(tmpdir(), "nirvana-comm-"));
     const exe = join(dir, "we ird) (name");
-    await symlink(Bun.which("sleep")!, exe);
+    await symlink(must(Bun.which("sleep"), "sleep on PATH"), exe);
     const p = Bun.spawn([exe, "60"], { detached: true });
     try {
       await until(() => liveGroupMembers(p.pid).includes(p.pid), "the process to show in its group");

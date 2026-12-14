@@ -53,10 +53,7 @@
       "indexes": {
         "events_session_seq": {
           "name": "events_session_seq",
-          "columns": [
-            "session_id",
-            "seq"
-          ],
+          "columns": ["session_id", "seq"],
           "isUnique": true
         }
       },
@@ -65,12 +62,8 @@
           "name": "events_session_id_sessions_id_fk",
           "tableFrom": "events",
           "tableTo": "sessions",
-          "columnsFrom": [
-            "session_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["session_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         }
@@ -142,24 +135,18 @@
       "indexes": {
         "leases_one_active": {
           "name": "leases_one_active",
-          "columns": [
-            "task_id"
-          ],
+          "columns": ["task_id"],
           "isUnique": true,
           "where": "\"leases\".\"released_at\" IS NULL"
         },
         "leases_task": {
           "name": "leases_task",
-          "columns": [
-            "task_id"
-          ],
+          "columns": ["task_id"],
           "isUnique": false
         },
         "leases_expiry": {
           "name": "leases_expiry",
-          "columns": [
-            "expires_at"
-          ],
+          "columns": ["expires_at"],
           "isUnique": false,
           "where": "\"leases\".\"released_at\" IS NULL"
         }
@@ -169,12 +156,8 @@
           "name": "leases_task_id_tasks_id_fk",
           "tableFrom": "leases",
           "tableTo": "tasks",
-          "columnsFrom": [
-            "task_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["task_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         },
@@ -182,12 +165,8 @@
           "name": "leases_worker_id_workers_id_fk",
           "tableFrom": "leases",
           "tableTo": "workers",
-          "columnsFrom": [
-            "worker_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["worker_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         }
@@ -291,16 +270,12 @@
       "indexes": {
         "sessions_lease": {
           "name": "sessions_lease",
-          "columns": [
-            "lease_id"
-          ],
+          "columns": ["lease_id"],
           "isUnique": true
         },
         "sessions_task": {
           "name": "sessions_task",
-          "columns": [
-            "task_id"
-          ],
+          "columns": ["task_id"],
           "isUnique": false
         }
       },
@@ -309,12 +284,8 @@
           "name": "sessions_task_id_tasks_id_fk",
           "tableFrom": "sessions",
           "tableTo": "tasks",
-          "columnsFrom": [
-            "task_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["task_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         },
@@ -322,12 +293,8 @@
           "name": "sessions_lease_id_leases_id_fk",
           "tableFrom": "sessions",
           "tableTo": "leases",
-          "columnsFrom": [
-            "lease_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["lease_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         },
@@ -335,12 +302,8 @@
           "name": "sessions_worker_id_workers_id_fk",
           "tableFrom": "sessions",
           "tableTo": "workers",
-          "columnsFrom": [
-            "worker_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["worker_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         }
@@ -449,10 +412,7 @@
       "indexes": {
         "tasks_status_created": {
           "name": "tasks_status_created",
-          "columns": [
-            "status",
-            "created_at"
-          ],
+          "columns": ["status", "created_at"],
           "isUnique": false
         }
       },

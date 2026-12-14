@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { reconstructWorkspace, type JjWorkspace, type Workspace } from "@nirvana/workspace";
-import { createWorkspaceManager, liveGroupMembers, mirrorPath, type WorkspaceManager } from "../src/index.ts";
+import { createWorkspaceManager, liveGroupMembers, mirrorPath } from "../src/index.ts";
 import { git, isolateHome, makeUpstream, noGit, noJj, refs, until, type Upstream } from "./helpers.ts";
 
 setDefaultTimeout(60_000);
@@ -58,7 +58,13 @@ for (const [prefer, skip] of suites) {
 
     test("#13: the driver accepts the pinned commit id (an older commit, a peeled annotated tag, a raw id)", async () => {
       const f = fresh(prefer);
-      for (const [i, [baseRef, want]] of ([["light", up.c1], ["v2", up.c2], [up.c1, up.c1]] as const).entries()) {
+      for (const [i, [baseRef, want]] of (
+        [
+          ["light", up.c1],
+          ["v2", up.c2],
+          [up.c1, up.c1],
+        ] as const
+      ).entries()) {
         const { workspace } = await f.manager.create(f.input(`${f.id}-${i}`, baseRef));
         expect(workspace.baseSha).toBe(want);
         expect(await git(workspace.path, "rev-parse", "HEAD")).toBe(want);
@@ -97,7 +103,7 @@ for (const [prefer, skip] of suites) {
     test("#4 case A: workspace fully created, handle never saved: plain create fails, recovering create succeeds", async () => {
       const f = fresh(prefer);
       const { workspace: first } = await f.manager.create(f.input());
-      await expect(f.manager.create(f.input())).rejects.toThrow(/already exists/);
+      await expect(f.manager.create(f.input())).rejects.toThrow(/already exists/u);
       const { workspace: again } = await f.manager.create(f.input(f.id, "main", { recover: true }));
       expect(again).toEqual(first);
       expect(await git(again.path, "symbolic-ref", "HEAD")).toBe(`refs/heads/${again.branch}`);
@@ -109,7 +115,7 @@ for (const [prefer, skip] of suites) {
       const path = join(f.wsRoot, f.id);
       await mkdir(join(path, "half"), { recursive: true });
       await writeFile(join(path, "half", "junk"), "x");
-      await expect(f.manager.create(f.input())).rejects.toThrow(/already exists/);
+      await expect(f.manager.create(f.input())).rejects.toThrow(/already exists/u);
       const { workspace } = await f.manager.create(f.input(f.id, "main", { recover: true }));
       expect(existsSync(join(workspace.path, "half"))).toBe(false);
       expect(await git(workspace.path, "rev-parse", "HEAD")).toBe(up.c2);
@@ -119,7 +125,7 @@ for (const [prefer, skip] of suites) {
       const f = fresh(prefer);
       const { workspace } = await f.manager.create(f.input());
       await rm(workspace.path, { recursive: true, force: true });
-      await expect(f.manager.create(f.input())).rejects.toThrow(/already exists/);
+      await expect(f.manager.create(f.input())).rejects.toThrow(/already exists/u);
       const { workspace: again } = await f.manager.create(f.input(f.id, "main", { recover: true }));
       expect(again).toEqual(workspace);
       expect(existsSync(again.path)).toBe(true);
@@ -135,7 +141,7 @@ for (const [prefer, skip] of suites) {
       await rm(path, { recursive: true, force: true });
       await mkdir(path, { recursive: true });
       await writeFile(join(path, "partial"), "x");
-      await expect(f.manager.create(f.input())).rejects.toThrow(/already exists/);
+      await expect(f.manager.create(f.input())).rejects.toThrow(/already exists/u);
       const { workspace } = await f.manager.create(f.input(f.id, "main", { recover: true }));
       expect(await git(workspace.path, "rev-parse", "HEAD")).toBe(up.c2);
       expect(await git(f.mirror, "worktree", "list", "--porcelain")).not.toContain("locked");
@@ -155,7 +161,7 @@ for (const [prefer, skip] of suites) {
     test("#4: a task id that is not a plain directory name never reaches the filesystem", async () => {
       const f = fresh(prefer);
       for (const bad of ["../x", "a/b", ".hidden", "a b", ""]) {
-        await expect(f.manager.create(f.input(bad, "main", { recover: true })), bad).rejects.toThrow(/invalid task id/);
+        await expect(f.manager.create(f.input(bad, "main", { recover: true })), bad).rejects.toThrow(/invalid task id/u);
       }
     });
   });
@@ -175,7 +181,7 @@ for (const [prefer, skip] of suites) {
     test("the strict destroy alone refuses ignored build output (the gap cleanup closes)", async () => {
       const f = fresh(prefer);
       const { workspace } = await finished(f);
-      await expect(f.manager.driver.destroy(workspace)).rejects.toThrow(/ignored files/);
+      await expect(f.manager.driver.destroy(workspace)).rejects.toThrow(/ignored files/u);
     });
 
     test("closed: allowlisted ignored output is removed at any depth, the workspace is destroyed, the branch stays", async () => {
@@ -200,7 +206,7 @@ for (const [prefer, skip] of suites) {
       const f = fresh(prefer);
       const { workspace } = await finished(f);
       await writeFile(join(workspace.path, ".env"), "SECRET_PLACEHOLDER=1\n");
-      await expect(f.manager.cleanup({ state: "closed", workspace, pgid: null })).rejects.toThrow(/\.env/);
+      await expect(f.manager.cleanup({ state: "closed", workspace, pgid: null })).rejects.toThrow(/\.env/u);
       expect(await readFile(join(workspace.path, ".env"), "utf8")).toBe("SECRET_PLACEHOLDER=1\n");
       expect(existsSync(join(workspace.path, "work.txt"))).toBe(true);
       expect(existsSync(join(workspace.path, "node_modules"))).toBe(false); // the allowlisted output is already gone
@@ -214,7 +220,7 @@ for (const [prefer, skip] of suites) {
       const { workspace } = await finished(f);
       await mkdir(join(workspace.path, "target"));
       await writeFile(join(workspace.path, "target", "mine.txt"), "not ignored\n");
-      await expect(f.manager.cleanup({ state: "closed", workspace, pgid: null })).rejects.toThrow(/target\/mine\.txt/);
+      await expect(f.manager.cleanup({ state: "closed", workspace, pgid: null })).rejects.toThrow(/target\/mine\.txt/u);
       expect(await readFile(join(workspace.path, "target", "mine.txt"), "utf8")).toBe("not ignored\n");
     });
 
@@ -224,7 +230,7 @@ for (const [prefer, skip] of suites) {
       await writeFile(join(f.mirror, "info", "exclude"), "/dist\n"); // ignore a top-level entry `dist` ...
       await rm(join(workspace.path, "dist"), { recursive: true, force: true });
       await writeFile(join(workspace.path, "dist"), "a file, not a directory\n"); // ... which here is a file
-      await expect(f.manager.cleanup({ state: "closed", workspace, pgid: null })).rejects.toThrow(/dist/);
+      await expect(f.manager.cleanup({ state: "closed", workspace, pgid: null })).rejects.toThrow(/dist/u);
       expect(await readFile(join(workspace.path, "dist"), "utf8")).toBe("a file, not a directory\n");
       expect(existsSync(join(workspace.path, "node_modules"))).toBe(false); // real build directories still went
     });
@@ -233,7 +239,7 @@ for (const [prefer, skip] of suites) {
       const f = fresh(prefer);
       const { workspace } = await finished(f);
       await writeFile(join(workspace.path, "scratch.txt"), "unsaved\n");
-      await expect(f.manager.cleanup({ state: "interrupted", workspace, pgid: null })).rejects.toThrow(/uncommitted|untracked|changes/);
+      await expect(f.manager.cleanup({ state: "interrupted", workspace, pgid: null })).rejects.toThrow(/uncommitted|untracked|changes/u);
       expect(await readFile(join(workspace.path, "scratch.txt"), "utf8")).toBe("unsaved\n");
     });
 
@@ -265,7 +271,7 @@ for (const [prefer, skip] of suites) {
       const f = fresh(prefer);
       const { workspace } = await finished(f);
       for (const state of ["claimed", "preparing", "spawning", "running", "settled", "", "CLOSED"]) {
-        await expect(f.manager.cleanup({ state, workspace, pgid: null }), state).rejects.toThrow(/need closed or interrupted/);
+        await expect(f.manager.cleanup({ state, workspace, pgid: null }), state).rejects.toThrow(/need closed or interrupted/u);
       }
       expect(existsSync(join(workspace.path, "node_modules"))).toBe(true);
       expect(existsSync(workspace.path)).toBe(true);
@@ -275,7 +281,7 @@ for (const [prefer, skip] of suites) {
       const f = fresh(prefer);
       const { workspace } = await finished(f);
       const forged = { ...workspace, path: join(f.dataDir, "elsewhere") } as Workspace;
-      await expect(f.manager.cleanup({ state: "closed", workspace: forged, pgid: null })).rejects.toThrow(/not the workspace path/);
+      await expect(f.manager.cleanup({ state: "closed", workspace: forged, pgid: null })).rejects.toThrow(/not the workspace path/u);
       expect(existsSync(workspace.path)).toBe(true);
     });
 
@@ -288,7 +294,9 @@ for (const [prefer, skip] of suites) {
       await p.exited;
       try {
         expect(liveGroupMembers(p.pid)).toEqual([grandchild]);
-        await expect(f.manager.cleanup({ state: "closed", workspace, pgid: p.pid })).rejects.toThrow(/still has live processes|pgid reused/);
+        await expect(f.manager.cleanup({ state: "closed", workspace, pgid: p.pid })).rejects.toThrow(
+          /still has live processes|pgid reused/u,
+        );
         expect(liveGroupMembers(p.pid)).toEqual([grandchild]); // not killed
         expect(existsSync(join(workspace.path, "node_modules"))).toBe(true); // nothing deleted
         expect(existsSync(workspace.path)).toBe(true);
@@ -309,7 +317,9 @@ for (const [prefer, skip] of suites) {
       const stranger = Bun.spawn(["sleep", "60"], { detached: true }); // its own group, nothing to do with the session
       try {
         await until(() => liveGroupMembers(stranger.pid).length === 1, "the stranger to show in its group");
-        await expect(f.manager.cleanup({ state: "closed", workspace, pgid: stranger.pid })).rejects.toThrow(/still has live processes|pgid reused/);
+        await expect(f.manager.cleanup({ state: "closed", workspace, pgid: stranger.pid })).rejects.toThrow(
+          /still has live processes|pgid reused/u,
+        );
         expect(liveGroupMembers(stranger.pid)).toEqual([stranger.pid]);
       } finally {
         stranger.kill("SIGKILL");
@@ -322,7 +332,7 @@ for (const [prefer, skip] of suites) {
 describe.skipIf(!!noGit)("manager options", () => {
   test("cleanup names must be plain directory names", () => {
     for (const bad of ["", "a/b", "..", ".git", ".jj", "*", "a b", ":(glob)x"]) {
-      expect(() => createWorkspaceManager({ dataDir: "/tmp/x", cleanNames: [bad] }), bad).toThrow(/invalid cleanup name/);
+      expect(() => createWorkspaceManager({ dataDir: "/tmp/x", cleanNames: [bad] }), bad).toThrow(/invalid cleanup name/u);
     }
   });
 });

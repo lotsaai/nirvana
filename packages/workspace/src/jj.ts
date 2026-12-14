@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, rename, rm, stat, utimes } from "node:fs/promises";
+import { appendFile, mkdir, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { run, runChecked, safeEnv, type RunOptions } from "./exec.ts";
 import {
@@ -17,6 +17,7 @@ import {
   withRepoLock,
 } from "./common.ts";
 import { jjHubPath } from "./handle.ts";
+import { LOCK_STALE_MS, withHubLock, withWorktreeLock } from "./lock.ts";
 import type { CreateWorkspaceOptions, DestroyWorkspaceOptions, ExecOptions, Workspace, WorkspaceDriver } from "./types.ts";
 
 export interface JjDriverOptions {
@@ -35,49 +36,11 @@ export interface JjDriverOptions {
 const JJ_USER = "nirvana";
 const JJ_EMAIL = "nirvana@localhost";
 
-/** In-process half of hub-init serialization, keyed by hub path. The lock directory covers other processes. */
-const hubMutex = new Map<string, Promise<void>>();
-const LOCK_STALE_MS = 2 * 60 * 1000;
-const LOCK_WAIT_MS = 3 * 60 * 1000;
-
-async function withHubLock<T>(hub: string, staleMs: number, fn: () => Promise<T>): Promise<T> {
-  const prev = hubMutex.get(hub) ?? Promise.resolve();
-  let release!: () => void;
-  const mine = new Promise<void>((r) => (release = r));
-  const tail = prev.then(() => mine);
-  hubMutex.set(hub, tail);
-  await prev;
-  const lockDir = `${hub}.lock`;
-  try {
-    await mkdir(join(hub, ".."), { recursive: true });
-    const deadline = Date.now() + LOCK_WAIT_MS;
-    for (;;) {
-      try {
-        await mkdir(lockDir); // atomic: exactly one process wins
-        break;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-        const age = await stat(lockDir).then((s) => Date.now() - s.mtimeMs, () => 0);
-        if (age > staleMs) await rm(lockDir, { recursive: true, force: true }); // holder died
-        else if (Date.now() > deadline) throw new Error(`timed out waiting for hub lock ${lockDir}`);
-        else await Bun.sleep(25);
-      }
-    }
-    // Keep the lock fresh while we hold it, so a slow init is never mistaken for a dead holder.
-    const refresh = setInterval(() => void utimes(lockDir, new Date(), new Date()).catch(() => {}), Math.max(10, staleMs / 4));
-    try {
-      return await fn();
-    } finally {
-      clearInterval(refresh);
-      await rm(lockDir, { recursive: true, force: true });
-    }
-  } finally {
-    release();
-    if (hubMutex.get(hub) === tail) hubMutex.delete(hub);
-  }
-}
-
-const lines = (s: string) => s.split("\n").map((l) => l.trim()).filter(Boolean);
+const lines = (s: string) =>
+  s
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
 
 /**
  * jj-first workspace driver. One jj repo ("hub") per source repo, backed by the bare mirror
@@ -90,8 +53,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
   const configPath = join(root, ".jj-config.toml");
 
   /** jj config comes only from a driver-owned empty file, never the user's; identity is fixed so jj never warns. */
-  const jjEnv = () =>
-    safeEnv({ JJ_CONFIG: configPath, JJ_USER, JJ_EMAIL, GIT_TERMINAL_PROMPT: "0" });
+  const jjEnv = () => safeEnv({ JJ_CONFIG: configPath, JJ_USER, JJ_EMAIL, GIT_TERMINAL_PROMPT: "0" });
   const jjArgs = (args: string[]) => ["jj", "--no-pager", "--color=never", ...args];
   const jj = (args: string[], cwd: string) => run(jjArgs(args), cwd, jjEnv());
   const jjChecked = (args: string[], cwd: string, o?: RunOptions) => runChecked(jjArgs(args), cwd, jjEnv(), o);
@@ -105,6 +67,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
   }
 
   const hubPathFor = (repo: string) => jjHubPath(root, repo);
+  const worktreeLocked = <T>(repo: string, fn: () => Promise<T>) => withWorktreeLock(root, repo, fn, opts.lockStaleMs ?? LOCK_STALE_MS);
 
   /** Create the hub once per source repo, even with concurrent creators in this or another process. */
   async function ensureHub(repo: string): Promise<string> {
@@ -148,7 +111,11 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
     // A conflicted bookmark (git moved the branch while an export was blocked) has no single tip to trust. Use jj's own
     // flag: a deletion-versus-commit conflict shows a single target, so counting targets misses it.
     const conflicted = lines(
-      await jjChecked(["bookmark", "list", "-T", 'if(remote, "", if(conflict, "C\\n", ""))', `exact:${JSON.stringify(ws.branch)}`], ws.path, LISTING),
+      await jjChecked(
+        ["bookmark", "list", "-T", 'if(remote, "", if(conflict, "C\\n", ""))', `exact:${JSON.stringify(ws.branch)}`],
+        ws.path,
+        LISTING,
+      ),
     );
     if (conflicted.length > 0) {
       const targets = await jjLines(bookmarkRevset(ws.branch), ws.path);
@@ -162,12 +129,13 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
     // Mid-operation (e.g. an unfinished rebase) HEAD is an intermediate commit; publishing it would outlive an abort.
     const operation = await gitOperationInProgress(ws.path);
     const tips = operation ? [] : await jjLines(`heads(::@- ~ ::${commitRevset(ws.baseSha)} ~ empty())`, ws.path);
-    if (tips.length === 1) {
-      const tip = tips[0]!;
+    const [tip] = tips;
+    if (tips.length === 1 && tip !== undefined) {
       const marks = await jjLines(bookmarkRevset(ws.branch), ws.path);
       if (marks.length <= 1 && marks[0] !== tip) {
         // Fast-forward only: a bookmark that is not an ancestor of the tip is left alone (destroy will then refuse).
-        const forward = marks.length === 0 || (await jjLines(`${bookmarkRevset(ws.branch)} & ::${commitRevset(tip)}`, ws.path)).length === 1;
+        const forward =
+          marks.length === 0 || (await jjLines(`${bookmarkRevset(ws.branch)} & ::${commitRevset(tip)}`, ws.path)).length === 1;
         if (forward) {
           await jjChecked(["bookmark", "set", ws.branch, "-r", commitRevset(tip)], ws.path);
           await exportAndVerify(ws.path, ws.repoPath, ws.branch, tip);
@@ -228,7 +196,9 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
       let createdBookmark = false;
       let workspaceAdded = false;
       try {
-        await jjChecked(["workspace", "add", "--colocate", "--name", workspaceName, "-r", commitRevset(baseSha), path], hub);
+        await worktreeLocked(repo, () =>
+          jjChecked(["workspace", "add", "--colocate", "--name", workspaceName, "-r", commitRevset(baseSha), path], hub),
+        );
         workspaceAdded = true;
         await jjChecked(["bookmark", "create", branch, "-r", commitRevset(baseSha)], path);
         createdBookmark = true;
@@ -239,7 +209,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         if (attached !== `refs/heads/${branch}`) throw new Error(`HEAD is ${attached}, expected refs/heads/${branch}`);
       } catch (e) {
         const problems: string[] = [];
-        const attempt = async (what: string, fn: () => Promise<unknown>) => {
+        const attempt = async (what: string, fn: () => Promise<void>) => {
           try {
             await fn();
           } catch (err) {
@@ -247,7 +217,10 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
           }
         };
         // Forget only a workspace this attempt added: the name may belong to a racing create that won.
-        if (workspaceAdded) await attempt("forget workspace", () => jjChecked(["workspace", "forget", workspaceName], hub));
+        if (workspaceAdded)
+          await attempt("forget workspace", async () => {
+            await jjChecked(["workspace", "forget", workspaceName], hub);
+          });
         if (createdBookmark) {
           await attempt("delete bookmark", async () => {
             await jjChecked(["bookmark", "delete", branch], hub);
@@ -256,7 +229,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         }
         await attempt("remove directory", async () => {
           await rm(path, { recursive: true, force: true });
-          await gitChecked(["worktree", "prune"], repo);
+          await worktreeLocked(repo, () => gitChecked(["worktree", "prune"], repo));
         });
         const err = e instanceof Error ? e : new Error(String(e));
         if (problems.length > 0) err.message += `\n(rollback incomplete: ${problems.join("; ")})`;
@@ -279,7 +252,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         await assertWorktreeClean(ws.taskId, ws.path, [".jj"]);
         await jjChecked(["st"], ws.path); // snapshot; imports raw git commits and HEAD
         // jj sees edits to skip-worktree / assume-unchanged files that git status cannot.
-        if ((await jjLines("@", ws.path, "empty ++ \"\\n\""))[0] !== "true") {
+        if ((await jjLines("@", ws.path, 'empty ++ "\\n"'))[0] !== "true") {
           throw new Error(`workspace ${ws.taskId}: the jj working-copy commit has changes; commit or discard them (discardChanges: true)`);
         }
         await checkpoint(ws);
@@ -288,8 +261,9 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         if (unsaved.length > 0) {
           throw new Error(
             `workspace ${ws.taskId}: ${unsaved.length} commit(s) are not reachable from ${ws.branch}; ` +
-              `removing the workspace would leave them on no branch. Move them onto the branch or pass discardChanges: true\n` +
-              unsaved.map((s) => s.slice(0, 12)).join("\n"),
+              `removing the workspace would leave them on no branch. Move them onto the branch or pass discardChanges: true\n${unsaved
+                .map((s) => s.slice(0, 12))
+                .join("\n")}`,
           );
         }
         // Detached-HEAD commits that jj never imported exist only in this worktree's reflog. jj-known commits are
@@ -316,9 +290,11 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         if (present) {
           await opts.beforeRemove?.(ws);
           // Not forced without discardChanges: a file that appears after the checks blocks the removal.
-          await gitChecked(["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path], ws.repoPath);
+          await worktreeLocked(ws.repoPath, () =>
+            gitChecked(["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path], ws.repoPath),
+          );
         }
-        await gitChecked(["worktree", "prune"], ws.repoPath);
+        await worktreeLocked(ws.repoPath, () => gitChecked(["worktree", "prune"], ws.repoPath));
         if (existsSync(ws.hubPath)) {
           // forget exits 0 for an unknown name, so confirm through the list.
           if ((await workspaceNames(ws.hubPath)).includes(ws.workspaceName)) {
@@ -333,7 +309,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
             await exportAndVerify(ws.hubPath, ws.repoPath, ws.branch, undefined);
           }
         } else if (dopts.deleteBranch && (await refSha(ws.repoPath, `refs/heads/${ws.branch}`)) !== undefined) {
-          await gitChecked(["branch", "-D", "--", ws.branch], ws.repoPath);
+          await worktreeLocked(ws.repoPath, () => gitChecked(["branch", "-D", "--", ws.branch], ws.repoPath));
         }
       };
       if (dopts.deleteBranch) await withRepoLock(ws.repoPath, finish);

@@ -1,7 +1,9 @@
-import { ServerFrame, newId } from "@nirvana/protocol";
+import { ServerFrame, newId, type Json, type ServerMessage } from "@nirvana/protocol";
 
-type Res = { t: "res"; rid: string; ok: boolean; reason?: string; [k: string]: unknown };
-type Listener = (f: ServerFrame) => void;
+export type Res = Extract<ServerMessage, { t: "res" }>;
+/** A request frame: a type tag plus JSON fields (the client adds `rid`). */
+export type AdminRequest = { t: string; [k: string]: Json | undefined };
+type Listener = (f: ServerMessage) => void;
 
 /** A thin admin client: one authenticated socket, request/response by `rid`, plus pushed `event` and `follow_end` frames. */
 export class AdminClient {
@@ -16,10 +18,9 @@ export class AdminClient {
       const p = ServerFrame.safeParse(safeJson(m.data));
       if (!p.success) return;
       if (p.data.t === "res") {
-        this.pending.get(p.data.rid)?.resolve(p.data as Res);
+        this.pending.get(p.data.rid)?.resolve(p.data);
         this.pending.delete(p.data.rid);
-      }
-      else for (const l of this.listeners) l(p.data);
+      } else for (const l of this.listeners) l(p.data);
     });
     ws.addEventListener("close", (e) => {
       this.closed = { code: e.code, reason: e.reason };
@@ -49,7 +50,7 @@ export class AdminClient {
   }
 
   /** Send a request (a `rid` is added) and wait for its `res`. Rejects if the socket closes first. */
-  request(frame: { t: string; [k: string]: unknown }): Promise<Res> {
+  request(frame: AdminRequest): Promise<Res> {
     const rid = newId();
     return new Promise((resolve, reject) => {
       if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
@@ -81,20 +82,22 @@ export class AdminClient {
  */
 export async function* transcriptPages(
   c: AdminClient,
-  target: { task_id: string } | { session_id: string },
+  target: { task_id?: Json | undefined; session_id?: Json | undefined },
   afterSeq = 0,
   limit = 1000,
 ): AsyncGenerator<Res> {
   let page = await c.request({ t: "transcript.read", ...target, after_seq: afterSeq, limit });
   yield page;
-  while (page.ok && (page.events as unknown[]).length === limit) {
-    const last = (page.events as { seq: number }[]).at(-1)!.seq;
-    page = await c.request({ t: "transcript.read", session_id: page.session_id, after_seq: last, limit });
+  while (page.ok && Array.isArray(page.events) && page.events.length === limit) {
+    const last = page.events.at(-1);
+    const seq = last !== null && typeof last === "object" && !Array.isArray(last) ? last.seq : undefined;
+    if (typeof seq !== "number") throw new Error("transcript page ends with an event without a seq");
+    page = await c.request({ t: "transcript.read", session_id: page.session_id, after_seq: seq, limit });
     yield page;
   }
 }
 
-function safeJson(s: string): unknown {
+function safeJson(s: string): Json {
   try {
     return JSON.parse(s);
   } catch {

@@ -5,6 +5,9 @@ import type { Workspace } from "@nirvana/workspace";
  * the daemon and control plane only ever see SessionSpec, AgentEvent and ResultEnvelope.
  */
 
+/** Any JSON value: tool inputs and handle fields are plain JSON. */
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [k: string]: JsonValue };
+
 export type AgentKind = "claude" | "pi";
 
 export interface SessionSpec {
@@ -20,7 +23,7 @@ export interface SessionSpec {
 }
 
 /** Opaque data an adapter needs to resume a session later, possibly from a new process. JSON-serializable. */
-export type ResumeHandle = { agent: AgentKind; sessionId: string; [k: string]: unknown };
+export type ResumeHandle = { agent: AgentKind; sessionId: string; [k: string]: JsonValue };
 
 export type AgentEvent =
   | { type: "session_started"; handle: ResumeHandle; model?: string }
@@ -30,7 +33,7 @@ export type AgentEvent =
    * these, interleaved with the tool calls and results.
    */
   | { type: "assistant_text"; text: string }
-  | { type: "tool_call"; callId: string; name: string; input: unknown }
+  | { type: "tool_call"; callId: string; name: string; input: JsonValue }
   | { type: "tool_result"; callId: string; isError: boolean; output: string }
   /**
    * The agent asked the owner something. The run then settles with status "waiting": the session is saved and
@@ -65,9 +68,7 @@ export interface ResultEnvelope {
   question?: { questionId: string; text: string; options?: string[] };
 }
 
-export type ResumeInput =
-  | { answer: { questionId: string; text: string } }
-  | { prompt: string };
+export type ResumeInput = { answer: { questionId: string; text: string } } | { prompt: string };
 
 export interface AgentRun {
   /** Single-consumer stream; ends after the "settled" event. */

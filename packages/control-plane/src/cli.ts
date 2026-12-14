@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
-import { AdminClient, transcriptPages } from "./client.ts";
+import type { Json } from "@nirvana/protocol";
+import { AdminClient, transcriptPages, type AdminRequest } from "./client.ts";
 
 // `nirvana`: a thin admin client. Output is JSON, one object per line. Exit 0 on success, 1 on a refused request,
 // 2 on bad usage. Environment: NIRVANA_ADMIN_TOKEN (required), NIRVANA_URL (default ws://127.0.0.1:7878/ws).
@@ -15,45 +16,77 @@ const USAGE = `usage:
 
 class Usage extends Error {}
 
-function main(argv: string[]): Promise<number> {
-  const { positionals, values } = parseArgs({
+const parse = (argv: string[]) =>
+  parseArgs({
     args: argv,
     allowPositionals: true,
     strict: false,
     options: {
-      title: { type: "string" }, prompt: { type: "string" }, repo: { type: "string" }, "base-ref": { type: "string" },
-      tag: { type: "string", multiple: true }, runner: { type: "string", multiple: true }, id: { type: "string" },
-      status: { type: "string" }, limit: { type: "string" }, host: { type: "string" }, slots: { type: "string" },
-      session: { type: "string" }, follow: { type: "boolean" }, after: { type: "string" },
+      title: { type: "string" },
+      prompt: { type: "string" },
+      repo: { type: "string" },
+      "base-ref": { type: "string" },
+      tag: { type: "string", multiple: true },
+      runner: { type: "string", multiple: true },
+      id: { type: "string" },
+      status: { type: "string" },
+      limit: { type: "string" },
+      host: { type: "string" },
+      slots: { type: "string" },
+      session: { type: "string" },
+      follow: { type: "boolean" },
+      after: { type: "string" },
     },
   });
-  return run(positionals, values as Record<string, any>);
+/** What `parseArgs` yields for these options (non-strict: a bare `--opt` is `true`). */
+type Values = ReturnType<typeof parse>["values"];
+
+function main(argv: string[]): Promise<number> {
+  const { positionals, values } = parse(argv);
+  return run(positionals, values);
 }
 
-const int = (v: unknown, name: string): number | undefined => {
+const int = (v: Json | undefined, name: string): number | undefined => {
   if (v === undefined) return undefined;
   const n = Number(v);
   if (!Number.isInteger(n)) throw new Usage(`${name} must be an integer`);
   return n;
 };
-const opt = <T>(o: Record<string, T | undefined>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
-const out = (o: unknown) => console.log(JSON.stringify(o));
+const opt = (o: { [k: string]: Json | undefined }) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+const out = (o: { [k: string]: Json | undefined }) => console.log(JSON.stringify(o));
 
-async function run(pos: string[], v: Record<string, any>): Promise<number> {
+async function run(pos: string[], v: Values): Promise<number> {
   let after = 0;
   const [cmd, sub, arg] = pos;
   const token = process.env.NIRVANA_ADMIN_TOKEN;
   if (!token) throw new Usage("NIRVANA_ADMIN_TOKEN is required");
-  let frame: { t: string; [k: string]: unknown };
+  let frame: AdminRequest;
   if (cmd === "task" && sub === "create") {
     if (!v.title || !v.prompt || !v.repo) throw new Usage("task create needs --title, --prompt and --repo");
-    frame = { t: "task.create", ...opt({ id: v.id, title: v.title, prompt: v.prompt, repo: v.repo, base_ref: v["base-ref"], runner: v.runner?.[0], required_tags: v.tag }) };
+    frame = {
+      t: "task.create",
+      ...opt({
+        id: v.id,
+        title: v.title,
+        prompt: v.prompt,
+        repo: v.repo,
+        base_ref: v["base-ref"],
+        runner: v.runner?.[0],
+        required_tags: v.tag,
+      }),
+    };
   } else if (cmd === "task" && (sub === "get" || sub === "cancel") && arg) {
     frame = { t: `task.${sub}`, task_id: arg };
   } else if (cmd === "task" && sub === "list") {
     frame = { t: "task.list", ...opt({ status: v.status, limit: int(v.limit, "--limit") }) };
   } else if (cmd === "worker" && sub === "add") {
-    frame = { t: "worker.add", ...opt({ host: v.host }), tags: v.tag ?? [], runners: v.runner ?? ["claude"], capacity: { slots: int(v.slots, "--slots") ?? 1 } };
+    frame = {
+      t: "worker.add",
+      ...opt({ host: v.host }),
+      tags: v.tag ?? [],
+      runners: v.runner ?? ["claude"],
+      capacity: { slots: int(v.slots, "--slots") ?? 1 },
+    };
   } else if (cmd === "transcript" && (sub || v.session) && pos.length <= 2) {
     const target = v.session ? { session_id: v.session } : { task_id: sub };
     after = int(v.after, "--after") ?? 0;
@@ -67,7 +100,12 @@ async function run(pos: string[], v: Record<string, any>): Promise<number> {
     if (frame.t === "transcript.read") {
       // Pages follow the session the first reply resolved to, not the task id.
       let first = true;
-      for await (const page of transcriptPages(c, "session_id" in frame ? { session_id: frame.session_id as string } : { task_id: frame.task_id as string }, after, 1000)) {
+      for await (const page of transcriptPages(
+        c,
+        "session_id" in frame ? { session_id: frame.session_id } : { task_id: frame.task_id },
+        after,
+        1000,
+      )) {
         const { t: _t, rid: _rid, ...rest } = page;
         out(first ? rest : { ok: page.ok, events: page.events });
         if (!page.ok) return 1;
@@ -77,10 +115,10 @@ async function run(pos: string[], v: Record<string, any>): Promise<number> {
     }
     if (frame.t === "task.list") {
       // Follow `next` so no task is unreachable; one output line with every task.
-      const all: unknown[] = [];
+      const all: Json[] = [];
       let r = await c.request(frame);
       while (r.ok) {
-        all.push(...(r.tasks as unknown[]));
+        if (Array.isArray(r.tasks)) all.push(...r.tasks);
         if (!r.next) break;
         r = await c.request({ ...frame, after: r.next });
       }
@@ -102,7 +140,7 @@ async function run(pos: string[], v: Record<string, any>): Promise<number> {
 }
 
 /** Print the transcript as it is written: one JSON line per event, then a final line when the session ends. */
-async function follow(token: string, frame: { t: string; [k: string]: unknown }): Promise<number> {
+async function follow(token: string, frame: AdminRequest): Promise<number> {
   const c = await AdminClient.connect(process.env.NIRVANA_URL || "ws://127.0.0.1:7878/ws", token);
   const ended = new Promise<void>((resolve) => {
     c.onFrame((f) => {

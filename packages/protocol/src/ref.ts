@@ -1,3 +1,5 @@
+import type { Json } from "./json.ts";
+
 /**
  * Git ref-format rules, ported to TypeScript (see `git check-ref-format`). Differentially tested against the
  * real command. Only the rules git applies to a full ref name are implemented; `validateBaseRef` adds nirvana's
@@ -6,18 +8,17 @@
 export function checkRefFormat(name: string): boolean {
   if (name === "" || name === "@") return false;
   // Control characters (incl. space and DEL) and the characters git reserves for revision syntax and globbing.
-  if (/[\x00-\x20\x7f~^:?*[\\]/.test(name)) return false;
+  if (/[~^:?*[\\]/u.test(name)) return false;
+  for (const ch of name) if (ch <= " " || ch === "\x7f") return false;
   if (name.includes("..") || name.includes("@{") || name.includes("//")) return false;
   if (name.endsWith("/") || name.endsWith(".")) return false;
   // Every component: non-empty, no leading `.`, no `.lock` suffix.
   return name.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
 }
 
-export type BaseRef =
-  | { ok: true; kind: "sha" | "ref" | "name"; value: string }
-  | { ok: false; reason: string };
+export type BaseRef = { ok: true; kind: "sha" | "ref" | "name"; value: string } | { ok: false; reason: string };
 
-const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
 /** Refs the workspace machinery owns or that never name a branch tip: never a base. */
 function reserved(full: string): string | null {
@@ -33,7 +34,7 @@ function reserved(full: string): string | null {
  * lowercase commit id. Rejects everything else, in particular revision expressions (`main~1`, `main^`, `@{u}`)
  * that a workspace driver would otherwise evaluate, and the reserved refs.
  */
-export function validateBaseRef(input: unknown): BaseRef {
+export function validateBaseRef(input: Json | undefined): BaseRef {
   if (typeof input !== "string" || input === "") return { ok: false, reason: "base ref must be a non-empty string" };
   if (SHA.test(input)) return { ok: true, kind: "sha", value: input };
   if (input.startsWith("-")) return { ok: false, reason: "base ref must not start with '-'" };

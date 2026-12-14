@@ -2,6 +2,7 @@ import { and, asc, count, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-
 import { leases, sessions, tasks, workers } from "@nirvana/db";
 import { assertUuidV7, newId, validateBaseRef } from "@nirvana/protocol";
 import { holder } from "./holder.ts";
+import { must } from "./must.ts";
 import { IMMEDIATE, readClock, type Clock, type Db, type Fail, type Ok } from "./types.ts";
 
 type Task = typeof tasks.$inferSelect;
@@ -36,14 +37,14 @@ export function createTask(db: Db, a: CreateTaskInput): Ok<{ id: string }> | Fai
     };
     const existing = tx.select().from(tasks).where(eq(tasks.id, id)).get();
     if (existing) {
-      const same = (Object.keys(row) as (keyof typeof row)[]).every(
-        (k) => JSON.stringify(existing[k]) === JSON.stringify(row[k]),
-      );
+      const same = (Object.keys(row) as (keyof typeof row)[]).every((k) => JSON.stringify(existing[k]) === JSON.stringify(row[k]));
       return same
         ? { ok: true, replay: true, id }
         : ({ ok: false, reason: "conflict", detail: "id exists with a different payload" } as Fail);
     }
-    tx.insert(tasks).values({ ...row, createdAt: now, updatedAt: now }).run();
+    tx.insert(tasks)
+      .values({ ...row, createdAt: now, updatedAt: now })
+      .run();
     return { ok: true, id };
   }, IMMEDIATE);
 }
@@ -51,24 +52,22 @@ export function createTask(db: Db, a: CreateTaskInput): Ok<{ id: string }> | Fai
 /** The task, its active lease (if any) and its lease history, oldest first. */
 export function getTask(db: Db, id: string): { task: Task; activeLease: Lease | null; leases: Lease[] } | null {
   // One deferred read transaction: both reads see the same snapshot (WAL), so status and leases agree.
-  return db.transaction((tx) => {
-    const task = tx.select().from(tasks).where(eq(tasks.id, id)).get();
-    if (!task) return null;
-    const history = tx.select().from(leases).where(eq(leases.taskId, id)).orderBy(asc(leases.createdAt), asc(leases.id)).all();
-    return { task, activeLease: history.find((l) => l.releasedAt === null) ?? null, leases: history };
-  }, { behavior: "deferred" });
+  return db.transaction(
+    (tx) => {
+      const task = tx.select().from(tasks).where(eq(tasks.id, id)).get();
+      if (!task) return null;
+      const history = tx.select().from(leases).where(eq(leases.taskId, id)).orderBy(asc(leases.createdAt), asc(leases.id)).all();
+      return { task, activeLease: history.find((l) => l.releasedAt === null) ?? null, leases: history };
+    },
+    { behavior: "deferred" },
+  );
 }
 
 /** Keyset pagination on (created_at, id), oldest first. `after` is the last row of the previous page. */
-export function listTasks(
-  db: Db,
-  a: { status?: Task["status"]; limit: number; after?: { createdAt: number; id: string } },
-): Task[] {
+export function listTasks(db: Db, a: { status?: Task["status"]; limit: number; after?: { createdAt: number; id: string } }): Task[] {
   const where = and(
     a.status ? eq(tasks.status, a.status) : undefined,
-    a.after
-      ? or(gt(tasks.createdAt, a.after.createdAt), and(eq(tasks.createdAt, a.after.createdAt), gt(tasks.id, a.after.id)))
-      : undefined,
+    a.after ? or(gt(tasks.createdAt, a.after.createdAt), and(eq(tasks.createdAt, a.after.createdAt), gt(tasks.id, a.after.id))) : undefined,
   );
   return db.select().from(tasks).where(where).orderBy(asc(tasks.createdAt), asc(tasks.id)).limit(a.limit).all();
 }
@@ -105,11 +104,14 @@ export function claim(
     // `any` still needs a worker that can run something.
     const runs = t.runner === "any" ? w.runners.some((r) => r === "claude" || r === "pi") : w.runners.includes(t.runner);
     if (!runs) return { ok: false, reason: "worker_mismatch", detail: `runner ${t.runner}` } as Fail;
-    const used = tx
-      .select({ n: count() })
-      .from(leases)
-      .where(and(eq(leases.workerId, w.id), isNull(leases.releasedAt)))
-      .get()!.n;
+    const used = must(
+      tx
+        .select({ n: count() })
+        .from(leases)
+        .where(and(eq(leases.workerId, w.id), isNull(leases.releasedAt)))
+        .get(),
+      "lease count row",
+    ).n;
     if (used >= w.capacity.slots) return { ok: false, reason: "no_capacity" } as Fail;
     const leaseId = newId();
     const expiresAt = now + a.ttlMs;
@@ -188,7 +190,7 @@ export function sweep(db: Db, a: { now?: Clock; maxAttempts?: number }): { reque
       .where(and(isNull(leases.releasedAt), lte(leases.expiresAt, now)))
       .all();
     for (const l of dead) {
-      const t = tx.select().from(tasks).where(eq(tasks.id, l.taskId)).get()!;
+      const t = must(tx.select().from(tasks).where(eq(tasks.id, l.taskId)).get(), "task of an expired lease");
       tx.update(leases).set({ releasedAt: now, releaseReason: "expired" }).where(eq(leases.id, l.id)).run();
       tx.update(sessions)
         .set({ status: "interrupted" })

@@ -8,6 +8,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWorktreeDriver, run, safeEnv, type Workspace, type WorkspaceDriver } from "@nirvana/workspace";
 import type { AgentEventEnvelope, ResultEnvelope } from "../../src/types.ts";
+import { must } from "../helpers.ts";
 
 export const INTEGRATION = process.env.NIRVANA_INTEGRATION === "1";
 /** Several minutes: real models, plus a deliberate 8-25s sleep in the kill tests. */
@@ -47,13 +48,21 @@ export interface Sandbox {
 export async function makeSandbox(prefix: string): Promise<Sandbox> {
   const root = await mkdtemp(join(tmpdir(), `${prefix}-`));
   const repo = join(root, "repo");
-  const env = safeEnv({ GIT_AUTHOR_NAME: "it", GIT_AUTHOR_EMAIL: "it@example.invalid", GIT_COMMITTER_NAME: "it", GIT_COMMITTER_EMAIL: "it@example.invalid" });
+  const env = safeEnv({
+    GIT_AUTHOR_NAME: "it",
+    GIT_AUTHOR_EMAIL: "it@example.invalid",
+    GIT_COMMITTER_NAME: "it",
+    GIT_COMMITTER_EMAIL: "it@example.invalid",
+  });
   for (const argv of [["git", "init", "-q", "-b", "main", repo]]) {
     const r = await run(argv, root, env);
     if (r.code !== 0) throw new Error(`${argv.join(" ")} failed: ${r.stderr}`);
   }
   await Bun.write(join(repo, "README.md"), "# integration\n");
-  for (const argv of [["git", "add", "."], ["git", "commit", "-qm", "init"]]) {
+  for (const argv of [
+    ["git", "add", "."],
+    ["git", "commit", "-qm", "init"],
+  ]) {
     const r = await run(argv, repo, env);
     if (r.code !== 0) throw new Error(`${argv.join(" ")} failed: ${r.stderr}`);
   }
@@ -68,8 +77,20 @@ export async function makeSandbox(prefix: string): Promise<Sandbox> {
     async cleanup() {
       const known = new Set<number>();
       for (const p of tracked) for (const d of await descendantsOf(p.pid)) known.add(d);
-      for (const p of tracked) { try { p.kill("SIGKILL"); } catch { /* gone */ } }
-      for (const o of await liveProcs(root, known)) { try { process.kill(o.pid, "SIGKILL"); } catch { /* gone */ } }
+      for (const p of tracked) {
+        try {
+          p.kill("SIGKILL");
+        } catch {
+          /* gone */
+        }
+      }
+      for (const o of await liveProcs(root, known)) {
+        try {
+          process.kill(o.pid, "SIGKILL");
+        } catch {
+          /* gone */
+        }
+      }
       await rm(root, { recursive: true, force: true });
     },
   };
@@ -79,19 +100,21 @@ export async function makeSandbox(prefix: string): Promise<Sandbox> {
 export async function liveProcs(dir: string, known: Set<number>) {
   const found: { pid: number; cmd: string }[] = [];
   for (const p of await readdir("/proc")) {
-    if (!/^\d+$/.test(p) || +p === process.pid) continue;
+    if (!/^\d+$/u.test(p) || +p === process.pid) continue;
     try {
       let inside = known.has(+p);
       if (!inside) {
         const cwd = await readlink(`/proc/${p}/cwd`);
-        inside = cwd === dir || cwd.startsWith(dir + "/");
+        inside = cwd === dir || cwd.startsWith(`${dir}/`);
       }
       if (!inside) continue;
       const stat = await readFile(`/proc/${p}/stat`, "utf8");
       if (stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) === "Z") continue; // zombie: already dead
-      const cmd = (await readFile(`/proc/${p}/cmdline`, "utf8")).replace(/\0/g, " ").trim();
+      const cmd = (await readFile(`/proc/${p}/cmdline`, "utf8")).replace(/\0/gu, " ").trim();
       found.push({ pid: +p, cmd: cmd.slice(0, 100) });
-    } catch { /* gone or not ours */ }
+    } catch {
+      /* gone or not ours */
+    }
   }
   return found;
 }
@@ -100,16 +123,22 @@ export async function liveProcs(dir: string, known: Set<number>) {
 export async function descendantsOf(root: number): Promise<Set<number>> {
   const parent = new Map<number, number>();
   for (const p of await readdir("/proc")) {
-    if (!/^\d+$/.test(p)) continue;
+    if (!/^\d+$/u.test(p)) continue;
     try {
       const stat = await readFile(`/proc/${p}/stat`, "utf8");
-      parent.set(+p, +stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]!);
-    } catch { /* gone */ }
+      parent.set(+p, +must(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1], `the parent pid in /proc/${p}/stat`));
+    } catch {
+      /* gone */
+    }
   }
   const out = new Set([root]);
-  for (let grew = true; grew; ) {
+  for (let grew = true; grew;) {
     grew = false;
-    for (const [pid, ppid] of parent) if (out.has(ppid) && !out.has(pid)) { out.add(pid); grew = true; }
+    for (const [pid, ppid] of parent)
+      if (out.has(ppid) && !out.has(pid)) {
+        out.add(pid);
+        grew = true;
+      }
   }
   return out;
 }
@@ -121,17 +150,34 @@ export async function descendantsOf(root: number): Promise<Set<number>> {
 export async function reapAndVerify(dir: string, known: Set<number>) {
   await Bun.sleep(1500);
   const left = await liveProcs(dir, known);
-  for (const o of left) { try { process.kill(o.pid, "SIGKILL"); } catch { /* gone */ } }
+  for (const o of left) {
+    try {
+      process.kill(o.pid, "SIGKILL");
+    } catch {
+      /* gone */
+    }
+  }
   if (left.length) await Bun.sleep(500);
   const survivors = await liveProcs(dir, known);
   return { orphaned: left.length > 0, left, survivors };
+}
+
+/** What a child reports about itself besides its envelopes and result. */
+export interface ChildInfo {
+  env?: { hasClaudeToken: boolean };
+}
+
+/** One JSON line of a child's stdout. */
+interface ChildMessage extends ChildInfo {
+  envelope?: AgentEventEnvelope;
+  result?: ResultEnvelope;
 }
 
 export interface ChildOutcome {
   events: AgentEventEnvelope[];
   result?: ResultEnvelope;
   /** Extra JSON messages the child printed (anything that is not an envelope/result). */
-  info: Record<string, unknown>[];
+  info: ChildInfo[];
   killSent: boolean;
   /** The child and its descendants at the moment of the kill. */
   killedTree: Set<number>;
@@ -148,12 +194,15 @@ export interface ChildOutcome {
 export async function runChild(
   sandbox: Sandbox,
   script: string,
-  args: unknown,
+  args: object,
   env: Record<string, string | undefined>,
   opts: { killAfterToolCallMs?: number } = {},
 ): Promise<ChildOutcome> {
   const proc = Bun.spawn([process.execPath, script, Buffer.from(JSON.stringify(args)).toString("base64")], {
-    env: env as Record<string, string>, stdout: "pipe", stderr: "inherit", stdin: "ignore",
+    env: env as Record<string, string>,
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
   });
   sandbox.track(proc);
   const out: ChildOutcome = { events: [], info: [], killSent: false, killedTree: new Set(), exitCode: null, exitSignal: null };
@@ -162,8 +211,13 @@ export async function runChild(
   let buf = "";
   const handleLine = (line: string) => {
     if (!line.trim()) return;
-    let msg: any;
-    try { msg = JSON.parse(line); } catch { console.log("  [child stdout]", line); return; }
+    let msg: ChildMessage;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      console.log("  [child stdout]", line);
+      return;
+    }
     if (msg.envelope) {
       out.events.push(msg.envelope);
       if (opts.killAfterToolCallMs !== undefined && !killScheduled && msg.envelope.event.type === "tool_call") {
@@ -180,7 +234,10 @@ export async function runChild(
   for await (const chunk of proc.stdout) {
     buf += decoder.decode(chunk, { stream: true });
     let i: number;
-    while ((i = buf.indexOf("\n")) >= 0) { handleLine(buf.slice(0, i)); buf = buf.slice(i + 1); }
+    while ((i = buf.indexOf("\n")) >= 0) {
+      handleLine(buf.slice(0, i));
+      buf = buf.slice(i + 1);
+    }
   }
   handleLine(buf);
   out.exitCode = await proc.exited;

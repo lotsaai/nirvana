@@ -105,7 +105,7 @@ async function unlockRegistration(mirror: string, path: string): Promise<void> {
   }
 }
 
-const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
+const SAFE_NAME = /^[A-Za-z0-9._-]+$/u;
 
 export function createWorkspaceManager(opts: WorkspaceManagerOptions): WorkspaceManager {
   const dataDir = resolve(opts.dataDir);
@@ -143,13 +143,13 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
     const handle = reconstructWorkspace({ driver: await driverKind(), root: wsRoot, taskId, repoPath: mirror });
     await unlockRegistration(mirror, path);
     const destroy = () => driver.destroy(handle, { discardChanges: true, deleteBranch: true });
-    let failure: unknown;
+    let destroyFailed = false;
     try {
       await destroy();
-    } catch (e) {
-      failure = e;
+    } catch {
+      destroyFailed = true;
     }
-    if (failure !== undefined || existsSync(path)) {
+    if (destroyFailed || existsSync(path)) {
       await rm(path, { recursive: true, force: true });
       await destroy();
     }
@@ -173,7 +173,9 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
 
     async cleanup({ state, workspace, pgid }) {
       if (!(CLEANABLE_STATES as readonly string[]).includes(state)) {
-        throw new Error(`refusing to clean up workspace ${workspace.taskId}: session state is ${JSON.stringify(state)}, need closed or interrupted`);
+        throw new Error(
+          `refusing to clean up workspace ${workspace.taskId}: session state is ${JSON.stringify(state)}, need closed or interrupted`,
+        );
       }
       if (workspace.path !== ownedPath(workspace.taskId)) {
         throw new Error(`refusing to clean up ${workspace.path}: not the workspace path of task ${workspace.taskId}`);
@@ -183,7 +185,9 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
       if (pgid !== null) {
         const live = liveGroupMembers(pgid);
         if (live.length > 0) {
-          throw new Error(`process group ${pgid} still has live processes (pids ${live.join(", ")}): the session is still running or the pgid was reused; workspace left alone`);
+          throw new Error(
+            `process group ${pgid} still has live processes (pids ${live.join(", ")}): the session is still running or the pgid was reused; workspace left alone`,
+          );
         }
       }
       if (existsSync(workspace.path)) {
@@ -194,4 +198,3 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
     },
   };
 }
-

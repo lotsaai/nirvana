@@ -4,7 +4,9 @@ import { createDb, migrateDb, openSqlite } from "../src/index.ts";
 test("every nirvana table has a single text `id` primary key", () => {
   const sqlite = openSqlite(":memory:");
   migrateDb(createDb(sqlite));
-  const tables = (sqlite.query("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'").all() as { name: string }[])
+  const tables = (
+    sqlite.query("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'").all() as { name: string }[]
+  )
     .map((r) => r.name)
     // `__drizzle_migrations` is Drizzle's own bookkeeping table (serial id, owned by the migrator), not a nirvana
     // table, so the UUID v7 primary-key rule does not apply to it.

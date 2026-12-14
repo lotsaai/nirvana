@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isUuidV7 } from "./ids.ts";
+import type { Json } from "./json.ts";
 import { validateBaseRef } from "./ref.ts";
 
 // Wire frames: JSON text over the WebSocket on /ws, discriminated on `t`. No version negotiation.
@@ -18,9 +19,31 @@ const RUNNER = z.enum(["claude", "pi"]);
 const TASK_RUNNER = z.enum(["claude", "pi", "any"]);
 const TASK_STATUS = z.enum(["queued", "leased", "running", "waiting", "done", "failed", "cancelled"]);
 
+/**
+ * Opaque JSON from the wire: checked iteratively (a deep value cannot overflow the stack) and passed through as the
+ * same object, never rebuilt, so keys like `__proto__` survive untouched.
+ */
+function isJson(value: Json): boolean {
+  const stack: Json[] = [value];
+  while (stack.length) {
+    const v = stack.pop();
+    if (v === null || typeof v === "string" || typeof v === "boolean") continue;
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) return false;
+    } else if (Array.isArray(v)) {
+      for (const item of v) stack.push(item);
+    } else if (typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype) {
+      for (const item of Object.values(v)) stack.push(item);
+    } else return false;
+  }
+  return true;
+}
+// The input is untyped here; isJson is the check that makes the cast true.
+const jsonValue = z.custom<Json>((v) => isJson(v as Json), "must be JSON");
+
 /** True when no string leaf in the value is longer than `max` bytes (iterative, so a deep payload cannot overflow the stack). */
-function stringsFit(value: unknown, max: number): boolean {
-  const stack = [value];
+function stringsFit(value: Json, max: number): boolean {
+  const stack: Json[] = [value];
   while (stack.length) {
     const v = stack.pop();
     if (typeof v === "string") {
@@ -37,20 +60,22 @@ const Event = z
     ts: text(64),
     type: text(64),
     // JSON null (or a missing payload) is not a payload: the column is NOT NULL, so one would wedge the session.
-    payload: z.unknown().refine((v) => v !== null && v !== undefined, "payload must not be null"),
+    payload: jsonValue.refine((v) => v !== null, "payload must not be null"),
   })
   .refine((e) => stringsFit(e.payload, MAX_STRING_BYTES), "a string in the payload exceeds 128 KiB")
   .refine((e) => Buffer.byteLength(JSON.stringify(e) ?? "") <= MAX_EVENT_BYTES, "event exceeds 256 KiB");
 export type EventItem = z.infer<typeof Event>;
 
-export const Workspace = z.looseObject({
-  driver: text(32),
-  path: text(4096),
-  branch: text(512),
-  repoPath: text(4096),
-  baseSha: text(64),
-  baseRef: text(512),
-});
+export const Workspace = z
+  .object({
+    driver: text(32),
+    path: text(4096),
+    branch: text(512),
+    repoPath: text(4096),
+    baseSha: text(64),
+    baseRef: text(512),
+  })
+  .catchall(jsonValue);
 
 // ---- hello (first frame, both roles)
 
@@ -93,7 +118,7 @@ export const WorkerFrame = z.discriminatedUnion("t", [
   }),
   z.strictObject({ t: z.literal("decline"), task_id: id, reason: text(500) }),
 ]);
-export type WorkerFrame = z.infer<typeof WorkerFrame>;
+export type WorkerMessage = z.infer<typeof WorkerFrame>;
 
 // ---- admin -> control plane (after hello)
 
@@ -153,14 +178,14 @@ export const AdminFrame = z.discriminatedUnion("t", [
     })
     .refine(oneTarget, "exactly one of task_id and session_id"),
 ]);
-export type AdminFrame = z.infer<typeof AdminFrame>;
+export type AdminMessage = z.infer<typeof AdminFrame>;
 
 export const WORKER_FRAME_TYPES: ReadonlySet<string> = new Set(WorkerFrame.def.options.map((o) => o.shape.t.value));
 export const ADMIN_FRAME_TYPES: ReadonlySet<string> = new Set(AdminFrame.def.options.map((o) => o.shape.t.value));
 
 // ---- control plane -> client. Clients parse leniently: unknown extra fields pass through.
 
-const TaskSpec = z.looseObject({
+const TaskSpecSchema = z.looseObject({
   id,
   title: z.string(),
   prompt: z.string(),
@@ -168,7 +193,7 @@ const TaskSpec = z.looseObject({
   base_ref: z.string(),
   runner: TASK_RUNNER,
 });
-export type TaskSpec = z.infer<typeof TaskSpec>;
+export type TaskSpec = z.infer<typeof TaskSpecSchema>;
 
 export const ServerFrame = z.discriminatedUnion("t", [
   z.looseObject({
@@ -184,13 +209,13 @@ export const ServerFrame = z.discriminatedUnion("t", [
           task_id: id,
           session_id: id.nullable(),
           expires_at: z.number(),
-          task: TaskSpec,
+          task: TaskSpecSchema,
         }),
       )
       .optional(),
   }),
   z.looseObject({ t: z.literal("hb_ack") }),
-  z.looseObject({ t: z.literal("res"), rid: id, ok: z.boolean(), reason: z.string().optional() }),
+  z.object({ t: z.literal("res"), rid: id, ok: z.boolean(), reason: z.string().optional() }).catchall(jsonValue),
   z.looseObject({ t: z.literal("ack"), session_id: id, seq: z.number().int() }),
   z.looseObject({ t: z.literal("nack"), session_id: id, reason: z.string() }),
   z.looseObject({
@@ -207,12 +232,12 @@ export const ServerFrame = z.discriminatedUnion("t", [
     seq: z.number().int(),
     ts: z.string(),
     type: z.string(),
-    payload: z.unknown(),
+    payload: jsonValue,
   }),
   z.looseObject({ t: z.literal("follow_end"), session_id: id, reason: z.string() }),
   z.looseObject({ t: z.literal("error"), reason: z.string(), detail: z.string().optional(), rid: id.optional() }),
 ]);
-export type ServerFrame = z.infer<typeof ServerFrame>;
+export type ServerMessage = z.infer<typeof ServerFrame>;
 
 /** The terminal item of a session: type `result`, always the last seq. */
 export const ResultPayload = z.looseObject({ status: z.enum(["completed", "failed", "aborted"]) });

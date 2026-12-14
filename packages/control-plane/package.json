@@ -2,6 +2,9 @@
   "name": "@nirvana/control-plane",
   "version": "0.0.0",
   "private": true,
+  "bin": {
+    "nirvana": "./src/cli.ts"
+  },
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -11,8 +14,5 @@
     "@nirvana/db": "workspace:*",
     "@nirvana/protocol": "workspace:*",
     "drizzle-orm": "0.45.4"
-  },
-  "bin": {
-    "nirvana": "./src/cli.ts"
   }
 }
