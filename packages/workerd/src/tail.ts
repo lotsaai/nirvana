@@ -19,6 +19,8 @@ export type TailOptions = {
   maxLineBytes?: number;
   /** Lines enqueued per transaction. */
   linesPerTx?: number;
+  /** `watch` reads at most about this many bytes per pass, then yields to the event loop before the next. */
+  pollBytes?: number;
   log?: (msg: string) => void;
 };
 
@@ -53,6 +55,7 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
   const chunk = deps.chunkBytes ?? 1024 * 1024;
   const maxLine = deps.maxLineBytes ?? 8 * 1024 * 1024;
   const perTx = deps.linesPerTx ?? 500;
+  const pollBytes = deps.pollBytes ?? 1024 * 1024;
   const log = deps.log ?? ((m: string) => console.error(m));
   /**
    * Sessions in the middle of an over-long line: the absolute offset scanned so far for its newline. Only a hint: the
@@ -86,15 +89,22 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
   }
 
   /** Enqueue every complete line currently in the log. Returns the number of events enqueued. */
-  function drain(sessionId: string): number {
+  function drain(sessionId: string, budget = Infinity): number {
+    return pass(sessionId, budget).count;
+  }
+
+  /** `more` is true when the byte budget ran out before the end of the log. */
+  function pass(sessionId: string, budget: number): { count: number; more: boolean } {
     let total = 0;
+    let spent = 0;
     for (;;) {
+      if (spent >= budget) return { count: total, more: true };
       const s = store.get(sessionId);
-      if (!s || FINAL_STATES.includes(s.state) || s.terminalSeq !== null) return total;
+      if (!s || FINAL_STATES.includes(s.state) || s.terminalSeq !== null) return { count: total, more: false };
       const path = join(s.dir, EVENTS_FILE);
       let want = chunk;
       let got = read(path, s.logOffset, want);
-      if (got.bytes.length === 0) return total;
+      if (got.bytes.length === 0) return { count: total, more: false };
       // Grow the window until it holds a newline, the end of the file, or the line limit.
       while (got.bytes.indexOf(10) < 0 && got.bytes.length === want && want < maxLine && s.logOffset + want < got.size) {
         want = Math.min(want * 2, maxLine);
@@ -109,7 +119,7 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
           const r = read(path, pos, chunk);
           if (r.bytes.length === 0) {
             skipScan.set(sessionId, pos);
-            return total;
+            return { count: total, more: false };
           }
           const nl = r.bytes.indexOf(10);
           if (nl >= 0) {
@@ -137,7 +147,7 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
         pos = nl + 1;
       }
       if (lines.length === 0) {
-        if (bytes.length < maxLine) return total; // a partial trailing line waits
+        if (bytes.length < maxLine) return { count: total, more: false }; // a partial trailing line waits
         skipScan.set(sessionId, s.logOffset + bytes.length); // over-long: find its end without moving log_offset
         continue;
       }
@@ -168,6 +178,7 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
       }, IMMEDIATE);
       if (count > 0) outbox.notify(sessionId);
       total += count;
+      spent += consumed;
     }
   }
 
@@ -175,14 +186,24 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
     drain,
     /** Poll `drain` every `intervalMs` until the returned stop function is called. */
     watch(sessionId: string, intervalMs = 50): () => void {
-      const timer = setInterval(() => {
+      let stopped = false;
+      let timer: ReturnType<typeof setTimeout>;
+      const run = () => {
+        let more = false;
         try {
-          drain(sessionId);
+          more = pass(sessionId, pollBytes).more;
         } catch (e) {
           log(`tail ${sessionId}: ${(e as Error).message}`);
         }
-      }, intervalMs);
-      return () => clearInterval(timer);
+        if (stopped) return;
+        // A backlog continues on the next turn of the event loop (heartbeats, acks and renewals run in between).
+        timer = more ? setTimeout(run, 0) : setTimeout(run, intervalMs);
+      };
+      timer = setTimeout(run, intervalMs);
+      return () => {
+        stopped = true;
+        clearTimeout(timer);
+      };
     },
   };
 }

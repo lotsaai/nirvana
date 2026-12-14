@@ -161,3 +161,24 @@ test("a tailed line of type `result` becomes an invalid_line (no content), never
   expect(JSON.stringify(d.sqlite.query("select payload from outbox").all())).not.toContain(secret);
   expect(d.store.get(s.id)).toMatchObject({ terminalSeq: null, state: "running" });
 });
+
+test("watch drains a big backlog across several turns of the event loop instead of starving it", async () => {
+  const { d, s } = setup();
+  const N = 4000;
+  for (let i = 0; i < N; i++) logLine(s.dir, "e", { i, pad: "p".repeat(100) });
+  const tail = createTail({ db: d.db, outbox: d.outbox, store: d.store, pollBytes: 50_000 });
+  const seen = new Set<number>();
+  let spinning = true;
+  const spin = () => {
+    seen.add(d.outbox.count(s.id)); // what the rest of the process (heartbeats, acks) would observe between passes
+    if (spinning) setImmediate(spin);
+  };
+  setImmediate(spin);
+  const stop = tail.watch(s.id, 1);
+  await waitFor(() => d.outbox.count(s.id) === N, "the whole backlog");
+  spinning = false;
+  stop();
+  const partial = [...seen].filter((n) => n > 0 && n < N);
+  expect(partial.length).toBeGreaterThan(2); // the loop ran while the backlog was still being drained
+  expect(d.store.get(s.id)!.lastSeq).toBe(N);
+});
