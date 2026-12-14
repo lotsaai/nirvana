@@ -439,3 +439,31 @@ describe("admin", () => {
     expect(row).toMatchObject({ tags: ["a"], runners: ["pi"], capacity: { slots: 3 }, status: "offline" });
   });
 });
+
+describe("opaque event payloads", () => {
+  /** A claimed, opened session ready for events. */
+  async function openSession() {
+    h = await startHarness();
+    const { worker } = await h.addWorker();
+    const taskId = await h.createTask();
+    const claimed = await worker.claim(taskId);
+    const sid = newId();
+    const lease = claimed.lease_id as string;
+    await worker.open({ task_id: taskId, lease_id: lease, session_id: sid });
+    return { worker, sid, lease };
+  }
+
+  test("a nested own __proto__ key survives ingestion and the transcript read unchanged", async () => {
+    const { worker, sid, lease } = await openSession();
+    const payload = '{"a":{"__proto__":{"x":1},"b":2}}';
+    const ack = worker.next((f) => f.t === "ack" || f.t === "nack", "ack/nack");
+    worker.sendRaw(
+      `{"t":"session_events","session_id":"${sid}","lease_id":"${lease}","events":[{"seq":1,"ts":"t","type":"msg","payload":${payload}}]}`,
+    );
+    expect(await ack).toMatchObject({ t: "ack", seq: 1 });
+    const stored = must(h.db.select().from(events).where(eq(events.sessionId, sid)).get(), "the stored event");
+    expect(JSON.stringify(stored.payload)).toBe(payload);
+    const read = await h.admin.request({ t: "transcript.read", session_id: sid });
+    expect(JSON.stringify(pluck(read.events, "payload")[0])).toBe(payload);
+  });
+});

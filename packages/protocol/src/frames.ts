@@ -19,6 +19,28 @@ const RUNNER = z.enum(["claude", "pi"]);
 const TASK_RUNNER = z.enum(["claude", "pi", "any"]);
 const TASK_STATUS = z.enum(["queued", "leased", "running", "waiting", "done", "failed", "cancelled"]);
 
+/**
+ * Opaque JSON from the wire: checked iteratively (a deep value cannot overflow the stack) and passed through as the
+ * same object, never rebuilt, so keys like `__proto__` survive untouched.
+ */
+function isJson(value: Json): boolean {
+  const stack: Json[] = [value];
+  while (stack.length) {
+    const v = stack.pop();
+    if (v === null || typeof v === "string" || typeof v === "boolean") continue;
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) return false;
+    } else if (Array.isArray(v)) {
+      for (const item of v) stack.push(item);
+    } else if (typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype) {
+      for (const item of Object.values(v)) stack.push(item);
+    } else return false;
+  }
+  return true;
+}
+// The input is untyped here; isJson is the check that makes the cast true.
+const jsonValue = z.custom<Json>((v) => isJson(v as Json), "must be JSON");
+
 /** True when no string leaf in the value is longer than `max` bytes (iterative, so a deep payload cannot overflow the stack). */
 function stringsFit(value: Json, max: number): boolean {
   const stack: Json[] = [value];
@@ -38,7 +60,7 @@ const Event = z
     ts: text(64),
     type: text(64),
     // JSON null (or a missing payload) is not a payload: the column is NOT NULL, so one would wedge the session.
-    payload: z.json().refine((v) => v !== null, "payload must not be null"),
+    payload: jsonValue.refine((v) => v !== null, "payload must not be null"),
   })
   .refine((e) => stringsFit(e.payload, MAX_STRING_BYTES), "a string in the payload exceeds 128 KiB")
   .refine((e) => Buffer.byteLength(JSON.stringify(e) ?? "") <= MAX_EVENT_BYTES, "event exceeds 256 KiB");
@@ -53,7 +75,7 @@ export const Workspace = z
     baseSha: text(64),
     baseRef: text(512),
   })
-  .catchall(z.json());
+  .catchall(jsonValue);
 
 // ---- hello (first frame, both roles)
 
@@ -193,7 +215,7 @@ export const ServerFrame = z.discriminatedUnion("t", [
       .optional(),
   }),
   z.looseObject({ t: z.literal("hb_ack") }),
-  z.object({ t: z.literal("res"), rid: id, ok: z.boolean(), reason: z.string().optional() }).catchall(z.json()),
+  z.object({ t: z.literal("res"), rid: id, ok: z.boolean(), reason: z.string().optional() }).catchall(jsonValue),
   z.looseObject({ t: z.literal("ack"), session_id: id, seq: z.number().int() }),
   z.looseObject({ t: z.literal("nack"), session_id: id, reason: z.string() }),
   z.looseObject({
@@ -210,7 +232,7 @@ export const ServerFrame = z.discriminatedUnion("t", [
     seq: z.number().int(),
     ts: z.string(),
     type: z.string(),
-    payload: z.json(),
+    payload: jsonValue,
   }),
   z.looseObject({ t: z.literal("follow_end"), session_id: id, reason: z.string() }),
   z.looseObject({ t: z.literal("error"), reason: z.string(), detail: z.string().optional(), rid: id.optional() }),
