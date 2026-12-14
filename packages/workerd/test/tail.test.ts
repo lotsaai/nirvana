@@ -1,0 +1,127 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test } from "bun:test";
+import { createTail } from "../src/index.ts";
+import { canary, logLine, logRaw, makeDaemon, waitFor } from "./utils.ts";
+
+const types = (d: ReturnType<typeof makeDaemon>, id: string) =>
+  (d.sqlite.query("select type from outbox where session_id = ? order by seq").all(id) as { type: string }[]).map((r) => r.type);
+const setup = () => {
+  const d = makeDaemon({ cpUrl: "ws://127.0.0.1:1/ws" });
+  return { d, s: d.seed() };
+};
+
+test("lines are enqueued in order and log_offset advances; a partial trailing line waits for its newline", () => {
+  const { d, s } = setup();
+  logLine(s.dir, "a", { n: 1 });
+  logLine(s.dir, "b", { n: 2 }, "2026-02-03T04:05:06.000Z");
+  logRaw(s.dir, '{"type":"c","payload":{"n":');
+  expect(d.tail.drain(s.id)).toBe(2);
+  expect(types(d, s.id)).toEqual(["a", "b"]);
+  const first = Buffer.byteLength(JSON.stringify({ type: "a", payload: { n: 1 } }) + "\n");
+  expect(d.store.get(s.id)!.logOffset).toBeGreaterThan(first);
+  expect(d.tail.drain(s.id)).toBe(0); // still partial
+  logRaw(s.dir, "3}}\n");
+  expect(d.tail.drain(s.id)).toBe(1);
+  expect(types(d, s.id)).toEqual(["a", "b", "c"]);
+  expect((d.sqlite.query("select ts from outbox where seq = 2").get() as { ts: string }).ts).toBe("2026-02-03T04:05:06.000Z");
+  expect(d.store.get(s.id)!.logOffset).toBe(Buffer.byteLength(readFileSync(join(s.dir, "events.jsonl"), "utf8")));
+});
+
+test("a restarted tail resumes from log_offset: every line exactly once", () => {
+  const { d, s } = setup();
+  for (let i = 0; i < 7; i++) logLine(s.dir, "e", { i });
+  d.tail.drain(s.id);
+  for (let i = 7; i < 12; i++) logLine(s.dir, "e", { i });
+  const again = createTail({ db: d.db, outbox: d.outbox, store: d.store }); // a new process: no memory of the first
+  expect(again.drain(s.id)).toBe(5);
+  const payloads = (d.sqlite.query("select payload from outbox order by seq").all() as { payload: string }[]).map((r) => JSON.parse(r.payload).i);
+  expect(payloads).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+});
+
+test("log_offset and the enqueue are one transaction (fault injection: the offset update fails)", () => {
+  const { d, s } = setup();
+  logLine(s.dir, "a");
+  logLine(s.dir, "b");
+  d.sqlite.run("create trigger boom before update of log_offset on sessions begin select raise(abort, 'injected'); end");
+  expect(() => d.tail.drain(s.id)).toThrow(/injected/);
+  expect(types(d, s.id)).toEqual([]);
+  expect(d.store.get(s.id)).toMatchObject({ logOffset: 0, lastSeq: 0 });
+  d.sqlite.run("drop trigger boom");
+  expect(d.tail.drain(s.id)).toBe(2);
+  expect(types(d, s.id)).toEqual(["a", "b"]);
+});
+
+test("a bad line becomes an invalid_line event without its content; CRLF and blank lines are tolerated", () => {
+  const { d, s } = setup();
+  const secret = canary("secret");
+  logRaw(s.dir, `not json ${secret}\n`);
+  logRaw(s.dir, `[1,2]\n\n`);
+  logRaw(s.dir, `{"payload":{}}\n`);
+  logRaw(s.dir, `{"type":"ok","payload":{"a":1}}\r\n`);
+  d.tail.drain(s.id);
+  expect(types(d, s.id)).toEqual(["invalid_line", "invalid_line", "invalid_line", "ok"]);
+  expect(JSON.stringify(d.sqlite.query("select payload from outbox").all())).not.toContain(secret);
+});
+
+test("an event that cannot be queued is reported as invalid_line and the tail goes on", () => {
+  const { d, s } = setup();
+  logRaw(s.dir, `{"type":"${"t".repeat(65)}","payload":{}}\n`); // type too long for the protocol
+  logLine(s.dir, "after");
+  d.tail.drain(s.id);
+  expect(types(d, s.id)).toEqual(["invalid_line", "after"]);
+});
+
+test("a line longer than the limit is skipped with one invalid_line, and reading resumes after its newline", () => {
+  const { d, s } = setup();
+  const tail = createTail({ db: d.db, outbox: d.outbox, store: d.store, chunkBytes: 256, maxLineBytes: 1024 });
+  logLine(s.dir, "before");
+  logRaw(s.dir, `{"type":"huge","payload":"${"x".repeat(5000)}`); // no newline yet: the line is still being written
+  tail.drain(s.id);
+  expect(types(d, s.id)).toEqual(["before", "invalid_line"]);
+  logRaw(s.dir, `${"y".repeat(3000)}"}\n`);
+  logLine(s.dir, "after");
+  tail.drain(s.id);
+  expect(types(d, s.id)).toEqual(["before", "invalid_line", "after"]);
+});
+
+test("a line spanning several read windows is read whole", () => {
+  const { d, s } = setup();
+  const tail = createTail({ db: d.db, outbox: d.outbox, store: d.store, chunkBytes: 64 });
+  logLine(s.dir, "long", { text: "z".repeat(1000) });
+  logLine(s.dir, "next");
+  expect(tail.drain(s.id)).toBe(2);
+  expect(JSON.parse((d.sqlite.query("select payload from outbox where seq = 1").get() as { payload: string }).payload).text).toHaveLength(1000);
+});
+
+test("a canary credential in a tailed event never reaches the outbox", () => {
+  const key = canary("key");
+  const d = makeDaemon({ cpUrl: "ws://127.0.0.1:1/ws", env: { SECRET_ENV: key }, config: { credentialEnv: ["SECRET_ENV"] } });
+  const s = d.seed();
+  logLine(s.dir, "tool_result", { output: `leaked ${key}`, nested: { deep: [key] } });
+  logLine(s.dir, `t-${key}`.slice(0, 64));
+  d.tail.drain(s.id);
+  const all = JSON.stringify(d.sqlite.query("select type, payload from outbox").all());
+  expect(all).not.toContain(key);
+  expect(all).toContain("[redacted]");
+});
+
+test("nothing is tailed for a session that has its result queued, is final, or has no log yet", () => {
+  const { d, s } = setup();
+  expect(d.tail.drain(s.id)).toBe(0); // no events.jsonl
+  logLine(s.dir, "a");
+  d.tail.drain(s.id);
+  d.outbox.enqueueResult(s.id, { status: "completed" });
+  logLine(s.dir, "late");
+  expect(d.tail.drain(s.id)).toBe(0);
+  expect(types(d, s.id)).toEqual(["a", "result"]);
+  expect(d.tail.drain("00000000-0000-7000-8000-000000000000")).toBe(0);
+});
+
+test("watch polls until stopped", async () => {
+  const { d, s } = setup();
+  const stop = d.tail.watch(s.id, 5);
+  logLine(s.dir, "live");
+  await waitFor(() => types(d, s.id).length === 1, "the watcher to enqueue");
+  stop();
+});

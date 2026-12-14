@@ -1,0 +1,166 @@
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { join } from "node:path";
+import { eq } from "drizzle-orm";
+import { IMMEDIATE, type WorkerDb } from "./db.ts";
+import { EnqueueError, type Outbox } from "./outbox.ts";
+import { FINAL_STATES, sessions } from "./schema.ts";
+import type { SessionStore } from "./store.ts";
+
+export const EVENTS_FILE = "events.jsonl";
+
+/**
+ * One line of `events.jsonl`: a JSON object `{ts?, type, payload?}`. `ts` is ISO-8601 (the time of the tail is used
+ * if it is missing or malformed); `type` is 1-64 characters. A line that is not that becomes an `invalid_line` event
+ * (the error and the byte count, never the content), so one bad line cannot wedge a session.
+ */
+export type TailOptions = {
+  chunkBytes?: number;
+  /** A line longer than this is skipped (one `invalid_line` event for it). */
+  maxLineBytes?: number;
+  /** Lines enqueued per transaction. */
+  linesPerTx?: number;
+  log?: (msg: string) => void;
+};
+
+const decoder = new TextDecoder();
+
+type Parsed = { type: string; payload: unknown; ts?: string } | { invalid: string; bytes: number };
+
+function parseLine(bytes: Uint8Array): Parsed {
+  let end = bytes.length;
+  if (end > 0 && bytes[end - 1] === 13) end--; // CRLF
+  const text = decoder.decode(bytes.subarray(0, end));
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return { invalid: "not valid JSON", bytes: bytes.length };
+  }
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return { invalid: "not a JSON object", bytes: bytes.length };
+  const o = v as { type?: unknown; payload?: unknown; ts?: unknown };
+  if (typeof o.type !== "string" || o.type.length < 1 || o.type.length > 64) return { invalid: "type must be 1-64 characters", bytes: bytes.length };
+  const ts = typeof o.ts === "string" && o.ts.length <= 64 && !Number.isNaN(Date.parse(o.ts)) ? o.ts : undefined;
+  return { type: o.type, payload: o.payload, ...(ts === undefined ? {} : { ts }) };
+}
+
+/**
+ * Reads each session's `events.jsonl` from `log_offset` and enqueues every complete line through the outbox boundary,
+ * advancing `log_offset` in the same transaction. A partial trailing line waits for its newline. It never enqueues
+ * for a session that is final or has its result queued.
+ */
+export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionStore } & TailOptions) {
+  const { db, outbox, store } = deps;
+  const chunk = deps.chunkBytes ?? 1024 * 1024;
+  const maxLine = deps.maxLineBytes ?? 8 * 1024 * 1024;
+  const perTx = deps.linesPerTx ?? 500;
+  const log = deps.log ?? ((m: string) => console.error(m));
+  /** Sessions in the middle of skipping an over-long line (in memory: after a restart the rest is read as a line and reported as invalid). */
+  const skipping = new Set<string>();
+
+  /** Read up to `len` bytes at `off`; returns the bytes and the file size. */
+  function read(path: string, off: number, len: number): { bytes: Uint8Array; size: number } {
+    let fd: number;
+    try {
+      fd = openSync(path, "r");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return { bytes: new Uint8Array(0), size: 0 };
+      throw e;
+    }
+    try {
+      const size = fstatSync(fd).size;
+      const n = Math.max(0, Math.min(len, size - off));
+      const buf = new Uint8Array(n);
+      let got = 0;
+      while (got < n) {
+        const r = readSync(fd, buf, got, n - got, off + got);
+        if (r === 0) break;
+        got += r;
+      }
+      return { bytes: buf.subarray(0, got), size };
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /** Enqueue every complete line currently in the log. Returns the number of events enqueued. */
+  function drain(sessionId: string): number {
+    let total = 0;
+    for (;;) {
+      const s = store.get(sessionId);
+      if (!s || FINAL_STATES.includes(s.state) || s.terminalSeq !== null) return total;
+      const path = join(s.dir, EVENTS_FILE);
+      let want = chunk;
+      let got = read(path, s.logOffset, want);
+      if (got.bytes.length === 0) return total;
+      // Grow the window until it holds a newline, the end of the file, or the line limit.
+      while (got.bytes.indexOf(10) < 0 && got.bytes.length === want && want < maxLine && s.logOffset + want < got.size) {
+        want = Math.min(want * 2, maxLine);
+        got = read(path, s.logOffset, want);
+      }
+      const bytes = got.bytes;
+      if (skipping.has(sessionId)) {
+        const nl = bytes.indexOf(10);
+        const used = nl < 0 ? bytes.length : nl + 1;
+        if (nl >= 0) skipping.delete(sessionId);
+        db.update(sessions).set({ logOffset: s.logOffset + used }).where(eq(sessions.id, sessionId)).run();
+        continue;
+      }
+      // Cut the window into complete lines.
+      const lines: Uint8Array[] = [];
+      let pos = 0;
+      while (lines.length < perTx) {
+        const nl = bytes.indexOf(10, pos);
+        if (nl < 0) break;
+        lines.push(bytes.subarray(pos, nl));
+        pos = nl + 1;
+      }
+      const tooLong = lines.length === 0 && bytes.length >= maxLine;
+      if (lines.length === 0 && !tooLong) return total; // a partial trailing line waits
+      const consumed = tooLong ? bytes.length : pos;
+      const count = db.transaction((tx) => {
+        let n = 0;
+        const invalid = (why: string, size: number) => {
+          outbox.enqueueIn(tx, sessionId, "invalid_line", { error: why, bytes: size });
+          n++;
+        };
+        if (tooLong) invalid("line too long", bytes.length);
+        for (const line of lines) {
+          if (line.length === 0) continue;
+          const p = parseLine(line);
+          if ("invalid" in p) {
+            invalid(p.invalid, p.bytes);
+            continue;
+          }
+          try {
+            outbox.enqueueIn(tx, sessionId, p.type, p.payload, p.ts === undefined ? {} : { ts: p.ts });
+            n++;
+          } catch (e) {
+            if (!(e instanceof EnqueueError) || e.code !== "bad_event") throw e;
+            invalid(e.message.slice(0, 200), line.length);
+          }
+        }
+        tx.update(sessions).set({ logOffset: s.logOffset + consumed }).where(eq(sessions.id, sessionId)).run();
+        return n;
+      }, IMMEDIATE);
+      if (tooLong) skipping.add(sessionId);
+      if (count > 0) outbox.notify(sessionId);
+      total += count;
+    }
+  }
+
+  return {
+    drain,
+    /** Poll `drain` every `intervalMs` until the returned stop function is called. */
+    watch(sessionId: string, intervalMs = 50): () => void {
+      const timer = setInterval(() => {
+        try {
+          drain(sessionId);
+        } catch (e) {
+          log(`tail ${sessionId}: ${(e as Error).message}`);
+        }
+      }, intervalMs);
+      return () => clearInterval(timer);
+    },
+  };
+}
+export type Tail = ReturnType<typeof createTail>;

@@ -1,0 +1,530 @@
+import { ServerFrame, isUuidV7, newId } from "@nirvana/protocol";
+import { sessionDir, type Runner, type WorkerdConfig } from "./config.ts";
+import type { Outbox } from "./outbox.ts";
+import { FINAL_STATES, type SessionState } from "./schema.ts";
+import type { SessionRow, SessionStore } from "./store.ts";
+
+type Frame = { t: string } & Record<string, any>;
+
+export type Timing = {
+  backoffMinMs: number;
+  backoffMaxMs: number;
+  /** Connecting and getting `hello_ok` must take less than this. */
+  connectTimeoutMs: number;
+  heartbeatMs: number;
+  /** No frame at all from the server for this long: reconnect. */
+  watchdogMs: number;
+  /** Events outstanding and `acked` not advanced for this long: rewind `sent` to `acked`. */
+  stallMs: number;
+  requestTimeoutMs: number;
+  /** Lease renewal period; default a third of the server's lease TTL. */
+  renewEveryMs: number | null;
+  maxBatchEvents: number;
+  maxBatchBytes: number;
+  maxInFlight: number;
+  /** Do not send while the socket has more than this buffered. */
+  maxBufferedBytes: number;
+};
+export const DEFAULT_TIMING: Timing = {
+  backoffMinMs: 250,
+  backoffMaxMs: 10_000,
+  connectTimeoutMs: 5000,
+  heartbeatMs: 5000,
+  watchdogMs: 15_000,
+  stallMs: 5000,
+  requestTimeoutMs: 10_000,
+  renewEveryMs: null,
+  maxBatchEvents: 100,
+  maxBatchBytes: 512 * 1024,
+  maxInFlight: 500,
+  maxBufferedBytes: 4 * 1024 * 1024,
+};
+
+/** What the supervisor (PR4b) plugs in. */
+export type TransportHooks = {
+  /** A claim or an adoption created a row (state `claimed`): the supervisor takes it from here. */
+  onSession?(row: SessionRow): void;
+  /**
+   * The session lost its lease before it had a result queued. The transport has already set it `interrupted` and
+   * dropped its outbox (one transaction); this is the supervisor's cue to kill the process group. `row` is the
+   * session as it was just before.
+   */
+  onInterrupt?(row: SessionRow, reason: string): void | Promise<void>;
+};
+
+/** The part of the WebSocket API the transport uses (tests wrap it to inject failures). */
+export type SocketLike = {
+  send(data: string): unknown;
+  close(code?: number, reason?: string): void;
+  readonly bufferedAmount: number;
+  onopen: ((ev: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onclose: ((ev: unknown) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+};
+
+export type TransportOptions = {
+  config: WorkerdConfig;
+  store: SessionStore;
+  outbox: Outbox;
+  hooks?: TransportHooks;
+  timing?: Partial<Timing>;
+  now?: () => number;
+  random?: () => number;
+  createSocket?: (url: string) => SocketLike;
+  log?: (msg: string) => void;
+};
+
+/** Sessions the supervisor has prepared far enough for the control plane to hear about. */
+const OPENABLE: readonly SessionState[] = ["spawning", "running", "settled"];
+const LOST = new Set(["stale_lease", "lease_expired"]);
+
+type Pump = { sent: number; acked: number; progressAt: number };
+type Pending = { resolve: (f: Frame) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
+type Conn = {
+  ws: SocketLike;
+  ready: boolean;
+  lastFrameAt: number;
+  pending: Map<string, Pending>;
+  timers: ReturnType<typeof setInterval>[];
+  connectTimer: ReturnType<typeof setTimeout> | null;
+  leaseTtlMs: number;
+  /** Per-connection state: cleared by reconnecting. */
+  pumps: Map<string, Pump>;
+  blocked: Set<string>;
+  opening: Set<string>;
+  reopened: Set<string>;
+};
+
+/**
+ * The daemon's side of the WebSocket: reconnect loop, hello/hello_ok with the server's cursors as truth, offer ->
+ * claim -> journal, lease renewal, session_open before pumping, the outbox pump with batching, an in-flight cap and
+ * the stall rule, and terminal reconciliation. Everything it learns is written to worker.db before it acts on it.
+ */
+export function createTransport(opts: TransportOptions) {
+  const { config, store, outbox } = opts;
+  const t: Timing = { ...DEFAULT_TIMING, ...opts.timing };
+  const now = opts.now ?? Date.now;
+  const random = opts.random ?? Math.random;
+  const log = opts.log ?? ((m: string) => console.error(m));
+  const createSocket = opts.createSocket ?? ((url: string) => new WebSocket(url) as unknown as SocketLike);
+  const hooks = opts.hooks ?? {};
+
+  let stopped = true;
+  let conn: Conn | null = null;
+  let wake: (() => void) | null = null;
+  let loop: Promise<void> = Promise.resolve();
+  let unsubscribe: (() => void) | null = null;
+  /** Task ids with a claim in flight. */
+  const claiming = new Set<string>();
+  /** Terminal sessions that already forced one reconnect to be reconciled (never a reconnect loop). */
+  const reconciled = new Set<string>();
+
+  // ---- sending
+
+  const rawSend = (c: Conn, text: string): boolean => {
+    try {
+      c.ws.send(text);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const send = (c: Conn, frame: object) => rawSend(c, JSON.stringify(frame));
+
+  function request(c: Conn, frame: { t: string } & Record<string, unknown>): Promise<Frame> {
+    const rid = newId();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        c.pending.delete(rid);
+        reject(new Error(`${frame.t} timed out`));
+      }, t.requestTimeoutMs);
+      c.pending.set(rid, { resolve, reject, timer });
+      if (!send(c, { ...frame, rid })) {
+        clearTimeout(timer);
+        c.pending.delete(rid);
+        reject(new Error("socket is closed"));
+      }
+    });
+  }
+
+  // ---- session decisions
+
+  /** The lease is gone. Without a queued result the session is interrupted; with one, the hello cursor decides. */
+  function leaseLost(sessionId: string, reason: string): void {
+    const row = store.get(sessionId);
+    if (!row || FINAL_STATES.includes(row.state)) return;
+    if (row.terminalSeq !== null) {
+      // A stale reply could just mean the result was committed and its ack lost (the lease is released by it). Do not
+      // act on it: stop sending, and reconnect once so the server's cursor settles it (closed, or interrupted).
+      conn?.blocked.add(sessionId);
+      if (!reconciled.has(sessionId)) {
+        reconciled.add(sessionId);
+        conn?.ws.close();
+      }
+      return;
+    }
+    interrupt(row.id, reason);
+  }
+
+  function interrupt(sessionId: string, reason: string): void {
+    const before = outbox.interrupt(sessionId);
+    if (!before) return;
+    conn?.pumps.delete(sessionId);
+    log(`session ${sessionId} interrupted: ${reason}`);
+    try {
+      Promise.resolve(hooks.onInterrupt?.(before, reason)).catch((e) => log(`onInterrupt: ${(e as Error).message}`));
+    } catch (e) {
+      log(`onInterrupt: ${(e as Error).message}`);
+    }
+  }
+
+  const runnerFor = (task: Record<string, unknown>): Runner => {
+    const r = task.runner;
+    return r === "claude" || r === "pi" ? (config.runners.includes(r) ? r : config.runners[0]!) : config.runners[0]!;
+  };
+
+  function journal(lease: { leaseId: string; taskId: string; task: Record<string, unknown>; sessionId?: string | null }): void {
+    const { row, created } = store.journalClaim({
+      leaseId: lease.leaseId,
+      taskId: lease.taskId,
+      task: lease.task,
+      runner: runnerFor(lease.task),
+      sessionId: lease.sessionId ?? null,
+      opened: lease.sessionId != null,
+      dirFor: (id) => sessionDir(config, id),
+    });
+    if (created) {
+      log(`session ${row.id} claimed task ${row.taskId}`);
+      hooks.onSession?.(row);
+    }
+  }
+
+  // ---- offers and claims
+
+  const freeSlots = () => config.slots - store.live().filter((s) => s.state !== "settled").length - claiming.size;
+
+  function onOffer(c: Conn, f: Frame): void {
+    const taskId = f.task_id as string;
+    const decline = (reason: string) => send(c, { t: "decline", task_id: taskId, reason });
+    // A task that already has a local session keeps its workspace here; re-claiming into it is not supported.
+    if (store.forTask(taskId).length > 0) return void decline("workspace retained by an earlier session on this worker");
+    if (claiming.has(taskId)) return;
+    if (f.runner !== "any" && !config.runners.includes(f.runner)) return void decline(`runner ${f.runner} is not offered by this worker`);
+    if (!(f.required_tags as string[]).every((x) => config.tags.includes(x))) return void decline("missing required tags");
+    if (freeSlots() <= 0) return; // the server repeats an unclaimed offer
+    claiming.add(taskId);
+    request(c, { t: "claim", task_id: taskId })
+      .then((r) => {
+        if (!r.ok) return;
+        // Journaled before anything else. A duplicate reply finds the row by its lease id and reuses it.
+        if (!isUuidV7(r.lease_id) || r.task === null || typeof r.task !== "object") return;
+        journal({ leaseId: r.lease_id, taskId, task: r.task });
+      })
+      .catch(() => {}) // the reply was lost: the committed lease is adopted from the next hello_ok
+      .finally(() => {
+        claiming.delete(taskId);
+        if (conn === c) kickAll();
+      });
+  }
+
+  // ---- hello_ok
+
+  function onHelloOk(c: Conn, f: Frame): void {
+    const parsed = ServerFrame.safeParse(f);
+    if (!parsed.success || parsed.data.t !== "hello_ok") return void c.ws.close();
+    const ok = parsed.data;
+    const leases = ok.leases ?? [];
+    const cursors = ok.cursors ?? {};
+    c.leaseTtlMs = ok.lease_ttl_ms ?? 30_000;
+    // 1. adopt every live lease with no local row (a claim reply that never reached us)
+    for (const l of leases) {
+      if (!store.byLease(l.lease_id)) journal({ leaseId: l.lease_id, taskId: l.task_id, task: l.task as Record<string, unknown>, sessionId: l.session_id });
+    }
+    // 2. the server's cursor is the truth: drop acked rows with acked_seq in one transaction; a queued result it
+    //    already holds closes the session. 3. a session whose lease is no longer live and whose result is not in is lost.
+    const live = new Set(leases.map((l) => l.lease_id));
+    for (const s of store.live()) {
+      const cur = cursors[s.id];
+      if (cur !== undefined) {
+        if (!s.opened) store.update(s.id, { opened: true });
+        outbox.ack(s.id, cur);
+      }
+      const after = store.get(s.id)!;
+      if (FINAL_STATES.includes(after.state)) continue;
+      if (!live.has(after.leaseId)) interrupt(after.id, "lease is no longer held");
+    }
+    c.ready = true;
+    if (c.connectTimer) clearTimeout(c.connectTimer);
+    c.connectTimer = null;
+    attempts = 0;
+    const renewEvery = Math.max(20, t.renewEveryMs ?? Math.floor(c.leaseTtlMs / 3));
+    c.timers.push(setInterval(() => renewAll(c), renewEvery));
+    c.timers.push(setInterval(() => housekeeping(c), Math.max(10, Math.floor(t.stallMs / 4))));
+    kickAll();
+  }
+
+  // ---- renewal
+
+  function renewAll(c: Conn): void {
+    if (conn !== c || !c.ready) return;
+    // A session with a queued result no longer renews: the result's own commit releases the lease.
+    for (const s of store.live()) {
+      if (s.terminalSeq !== null) continue;
+      request(c, { t: "lease_renew", task_id: s.taskId, lease_id: s.leaseId })
+        .then((r) => {
+          if (!r.ok && (LOST.has(r.reason) || r.reason === "no_such_task")) leaseLost(s.id, r.reason);
+        })
+        .catch(() => {});
+    }
+  }
+
+  // ---- opening and pumping
+
+  function maybeOpen(c: Conn, s: SessionRow): void {
+    if (s.opened || !OPENABLE.includes(s.state) || c.opening.has(s.id) || c.blocked.has(s.id)) return;
+    c.opening.add(s.id);
+    request(c, {
+      t: "session_open", session_id: s.id, task_id: s.taskId, lease_id: s.leaseId, runner: s.runner, workspace: s.workspace ?? null,
+    })
+      .then((r) => {
+        if (r.ok) return void store.update(s.id, { opened: true });
+        c.blocked.add(s.id);
+        if (LOST.has(r.reason)) leaseLost(s.id, r.reason);
+        else log(`session_open for ${s.id} refused: ${r.reason}`);
+      })
+      .catch(() => {})
+      .finally(() => {
+        c.opening.delete(s.id);
+        if (conn === c) pumpSession(s.id);
+      });
+  }
+
+  function pumpSession(sessionId: string): void {
+    const c = conn;
+    if (!c?.ready || c.blocked.has(sessionId)) return;
+    const s = store.get(sessionId);
+    if (!s || FINAL_STATES.includes(s.state)) return;
+    if (!s.opened) return void maybeOpen(c, s);
+    let p = c.pumps.get(sessionId);
+    if (!p) c.pumps.set(sessionId, (p = { sent: s.ackedSeq, acked: s.ackedSeq, progressAt: now() }));
+    for (;;) {
+      const room = t.maxInFlight - (p.sent - p.acked);
+      if (room <= 0 || c.ws.bufferedAmount > t.maxBufferedBytes) return;
+      const page = outbox.page(sessionId, p.sent, Math.min(t.maxBatchEvents, room));
+      if (page.length === 0) return;
+      const encoded: string[] = [];
+      let bytes = 0;
+      for (const e of page) {
+        const text = JSON.stringify(e);
+        if (encoded.length > 0 && bytes + text.length > t.maxBatchBytes) break; // an event fits one batch by the enqueue bound
+        encoded.push(text);
+        bytes += text.length;
+      }
+      const frame = `{"t":"session_events","session_id":"${sessionId}","lease_id":"${s.leaseId}","events":[${encoded.join(",")}]}`;
+      if (!rawSend(c, frame)) {
+        p.sent = p.acked; // a send that throws rewinds: whatever was lost is sent again
+        return;
+      }
+      if (p.sent === p.acked) p.progressAt = now();
+      p.sent = page[encoded.length - 1]!.seq;
+    }
+  }
+
+  const kickAll = () => {
+    const c = conn;
+    if (!c?.ready) return;
+    for (const s of store.live()) pumpSession(s.id);
+  };
+
+  /** Periodic: the stall rule, and a pump of everything (picks up what a full socket buffer held back). */
+  function housekeeping(c: Conn): void {
+    if (conn !== c || !c.ready) return;
+    for (const [id, p] of c.pumps) {
+      if (p.sent > p.acked && now() - p.progressAt >= t.stallMs) {
+        log(`stall: no ack progress for ${t.stallMs} ms on ${id}, rewind ${p.sent} -> ${p.acked}`);
+        p.sent = p.acked;
+        p.progressAt = now();
+      }
+    }
+    kickAll();
+  }
+
+  // ---- frames
+
+  function onAck(c: Conn, sessionId: string, seq: number): void {
+    const row = outbox.ack(sessionId, seq);
+    const p = c.pumps.get(sessionId);
+    if (row && p && row.ackedSeq > p.acked) {
+      p.acked = row.ackedSeq;
+      p.progressAt = now();
+      if (p.sent < p.acked) p.sent = p.acked;
+    }
+    pumpSession(sessionId);
+  }
+
+  function onNack(c: Conn, sessionId: string, reason: string): void {
+    if (LOST.has(reason)) return void leaseLost(sessionId, reason);
+    const p = c.pumps.get(sessionId);
+    if (p) p.sent = p.acked;
+    if (reason === "no_such_session" && !c.reopened.has(sessionId)) {
+      c.reopened.add(sessionId); // the server lost the session: open it again (once per connection)
+      store.update(sessionId, { opened: false });
+      return void pumpSession(sessionId);
+    }
+    log(`nack ${reason} for ${sessionId}: holding it until the next connection`);
+    c.blocked.add(sessionId);
+  }
+
+  function onFrame(c: Conn, raw: unknown): void {
+    c.lastFrameAt = now();
+    let f: Frame;
+    try {
+      f = JSON.parse(String(raw));
+    } catch {
+      return;
+    }
+    if (f === null || typeof f !== "object" || typeof f.t !== "string") return;
+    if (f.t === "hello_ok") return c.ready ? undefined : onHelloOk(c, f);
+    if (!c.ready) return;
+    switch (f.t) {
+      case "res":
+      case "error": {
+        const p = typeof f.rid === "string" ? c.pending.get(f.rid) : undefined;
+        if (p) {
+          clearTimeout(p.timer);
+          c.pending.delete(f.rid);
+          p.resolve(f.t === "res" ? f : { ...f, ok: false });
+        }
+        return;
+      }
+      case "ack":
+        if (typeof f.session_id === "string" && Number.isInteger(f.seq)) onAck(c, f.session_id, f.seq);
+        return;
+      case "nack":
+        if (typeof f.session_id === "string") onNack(c, f.session_id, String(f.reason));
+        return;
+      case "task_offer":
+        if (isUuidV7(f.task_id) && Array.isArray(f.required_tags)) onOffer(c, f);
+        return;
+      case "cancel": {
+        const s = typeof f.lease_id === "string" ? store.byLease(f.lease_id) : null;
+        if (s) leaseLost(s.id, "cancelled");
+        return;
+      }
+    }
+  }
+
+  // ---- connection loop
+
+  let attempts = 0;
+
+  function connectOnce(): Promise<void> {
+    return new Promise((done) => {
+      let c: Conn;
+      try {
+        const ws = createSocket(config.cpUrl);
+        c = {
+          ws, ready: false, lastFrameAt: now(), pending: new Map(), timers: [], connectTimer: null, leaseTtlMs: 30_000,
+          pumps: new Map(), blocked: new Set(), opening: new Set(), reopened: new Set(),
+        };
+      } catch (e) {
+        log(`connect: ${(e as Error).message}`);
+        return done();
+      }
+      conn = c;
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (c.connectTimer) clearTimeout(c.connectTimer);
+        for (const x of c.timers) clearInterval(x);
+        for (const p of c.pending.values()) {
+          clearTimeout(p.timer);
+          p.reject(new Error("connection closed"));
+        }
+        c.pending.clear();
+        if (conn === c) conn = null;
+        try {
+          c.ws.close();
+        } catch {}
+        done();
+      };
+      c.connectTimer = setTimeout(() => {
+        log("connect timed out");
+        finish();
+      }, t.connectTimeoutMs);
+      c.timers.push(
+        setInterval(() => {
+          if (c.ready) send(c, { t: "heartbeat" });
+          if (now() - c.lastFrameAt > t.watchdogMs) {
+            log(`no frame for ${t.watchdogMs} ms: reconnecting`);
+            finish();
+          }
+        }, Math.max(10, Math.min(t.heartbeatMs, Math.floor(t.watchdogMs / 3)))),
+      );
+      c.ws.onopen = () => {
+        send(c, {
+          t: "hello", role: "worker", token: config.token, tags: config.tags, runners: config.runners,
+          capacity: { slots: config.slots }, version: config.version, sessions: store.live().slice(0, 1000).map((s) => s.id),
+        });
+      };
+      c.ws.onmessage = (ev) => {
+        try {
+          onFrame(c, ev.data);
+        } catch (e) {
+          log(`frame handler: ${(e as Error).message}`);
+        }
+      };
+      c.ws.onclose = finish;
+      c.ws.onerror = () => {}; // an error is always followed by close
+    });
+  }
+
+  const sleep = (ms: number) =>
+    new Promise<void>((r) => {
+      const timer = setTimeout(r, ms);
+      wake = () => (clearTimeout(timer), r());
+    });
+
+  async function run(): Promise<void> {
+    while (!stopped) {
+      await connectOnce();
+      if (stopped) return;
+      const base = Math.min(t.backoffMaxMs, t.backoffMinMs * 2 ** Math.min(attempts, 20));
+      attempts++;
+      await sleep(Math.round(base * (0.5 + random() / 2)));
+    }
+  }
+
+  return {
+    start(): void {
+      if (!stopped) return;
+      stopped = false;
+      unsubscribe = outbox.onEnqueue((id) => pumpSession(id));
+      loop = run();
+    },
+    async stop(): Promise<void> {
+      stopped = true;
+      unsubscribe?.();
+      wake?.();
+      const c = conn;
+      if (c) {
+        try {
+          c.ws.close();
+        } catch {}
+      }
+      await Promise.race([loop, new Promise((r) => setTimeout(r, 1000))]);
+    },
+    /** Something changed for a session (its state, workspace or a new event): open it if needed and send what is queued. */
+    kick(sessionId?: string): void {
+      if (sessionId === undefined) kickAll();
+      else pumpSession(sessionId);
+    },
+    /** True between a processed `hello_ok` and the connection's end. */
+    isReady: () => conn?.ready === true,
+    /** Close the current socket (the loop reconnects). */
+    reconnect: () => void conn?.ws.close(),
+  };
+}
+export type Transport = ReturnType<typeof createTransport>;
