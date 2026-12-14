@@ -19,7 +19,12 @@ export type RaceReport = {
  * N child processes, one connection each, claim the same R tasks in lockstep rounds. The start offset is
  * max(1500 ms, N * 150 ms) so slow process boots cannot miss the barrier (a late child only lowers contention).
  */
-export async function runClaimRace(o: { procs: number; rounds: number; stepMs: number; mode: "immediate" | "deferred" }): Promise<RaceReport> {
+export async function runClaimRace(o: {
+  procs: number;
+  rounds: number;
+  stepMs: number;
+  mode: "immediate" | "deferred";
+}): Promise<RaceReport> {
   const { db, path } = fileDb();
   const created = Date.now();
   const workerIds = Array.from({ length: o.procs }, () => addWorker(db, { capacity: { slots: 1_000_000 } }));
@@ -33,7 +38,11 @@ export async function runClaimRace(o: { procs: number; rounds: number; stepMs: n
     }),
   );
   const outs = await Promise.all(
-    children.map(async (p) => ({ out: await new Response(p.stdout).text(), err: await new Response(p.stderr).text(), code: await p.exited })),
+    children.map(async (p) => ({
+      out: await new Response(p.stdout).text(),
+      err: await new Response(p.stderr).text(),
+      code: await p.exited,
+    })),
   );
   const wallMs = Math.round(performance.now() - started);
   const reports = outs.map((x) => {

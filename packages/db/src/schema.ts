@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import type { Json } from "@nirvana/protocol";
 
 // control.db. Every primary key is a UUID v7 (`newId()` from @nirvana/protocol). Times are epoch milliseconds.
 // Lease ids are compared for equality only; there is no fencing number anywhere.
@@ -13,14 +14,22 @@ const list = (values: readonly string[]) => sql.raw(values.map((v) => `'${v}'`).
 export const workers = sqliteTable("workers", {
   id: text().primaryKey(),
   host: text().notNull(),
-  tags: text({ mode: "json" }).$type<string[]>().notNull().default(sql`'[]'`),
-  runners: text({ mode: "json" }).$type<string[]>().notNull().default(sql`'[]'`),
+  tags: text({ mode: "json" })
+    .$type<string[]>()
+    .notNull()
+    .default(sql`'[]'`),
+  runners: text({ mode: "json" })
+    .$type<string[]>()
+    .notNull()
+    .default(sql`'[]'`),
   capacity: text({ mode: "json" }).$type<{ slots: number }>().notNull(),
   version: text().notNull().default(""),
   /** sha256 of the worker's token; the token itself is never stored. */
   tokenHash: text(),
   lastSeenAt: integer(),
-  status: text({ enum: ["online", "offline"] }).notNull().default("offline"),
+  status: text({ enum: ["online", "offline"] })
+    .notNull()
+    .default("offline"),
 });
 
 export const tasks = sqliteTable(
@@ -31,18 +40,20 @@ export const tasks = sqliteTable(
     prompt: text().notNull(),
     repo: text().notNull(),
     baseRef: text().notNull(),
-    requiredTags: text({ mode: "json" }).$type<string[]>().notNull().default(sql`'[]'`),
-    runner: text({ enum: ["claude", "pi", "any"] }).notNull().default("any"),
+    requiredTags: text({ mode: "json" })
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'`),
+    runner: text({ enum: ["claude", "pi", "any"] })
+      .notNull()
+      .default("any"),
     limits: text({ mode: "json" }).$type<Record<string, number>>(),
     status: text({ enum: TASK_STATUS }).notNull().default("queued"),
     attempts: integer().notNull().default(0),
     createdAt: integer().notNull(),
     updatedAt: integer().notNull(),
   },
-  (t) => [
-    check("tasks_status_ck", sql`${t.status} IN (${list(TASK_STATUS)})`),
-    index("tasks_status_created").on(t.status, t.createdAt),
-  ],
+  (t) => [check("tasks_status_ck", sql`${t.status} IN (${list(TASK_STATUS)})`), index("tasks_status_created").on(t.status, t.createdAt)],
 );
 
 export const leases = sqliteTable(
@@ -59,16 +70,20 @@ export const leases = sqliteTable(
     expiresAt: integer().notNull(),
     releasedAt: integer(),
     releaseReason: text({ enum: RELEASE_REASON }),
-    placementReason: text({ mode: "json" }).$type<unknown>(),
+    placementReason: text({ mode: "json" }).$type<Json>(),
     createdAt: integer().notNull(),
   },
   (t) => [
     check("leases_release_ck", sql`(${t.releasedAt} IS NULL) = (${t.releaseReason} IS NULL)`),
     check("leases_reason_ck", sql`${t.releaseReason} IS NULL OR ${t.releaseReason} IN (${list(RELEASE_REASON)})`),
     // At most one active (unreleased) lease per task, enforced by the database.
-    uniqueIndex("leases_one_active").on(t.taskId).where(sql`${t.releasedAt} IS NULL`),
+    uniqueIndex("leases_one_active")
+      .on(t.taskId)
+      .where(sql`${t.releasedAt} IS NULL`),
     index("leases_task").on(t.taskId),
-    index("leases_expiry").on(t.expiresAt).where(sql`${t.releasedAt} IS NULL`),
+    index("leases_expiry")
+      .on(t.expiresAt)
+      .where(sql`${t.releasedAt} IS NULL`),
   ],
 );
 
@@ -92,8 +107,8 @@ export const sessions = sqliteTable(
     lastEventSeq: integer().notNull().default(0),
     lastActivityAt: integer().notNull(),
     /** {driver, path, branch, repoPath, baseSha, baseRef}; null when preparation failed permanently. */
-    workspace: text({ mode: "json" }).$type<unknown>(),
-    result: text({ mode: "json" }).$type<unknown>(),
+    workspace: text({ mode: "json" }).$type<Json>(),
+    result: text({ mode: "json" }).$type<Json>(),
     createdAt: integer().notNull(),
   },
   (t) => [
@@ -114,7 +129,7 @@ export const events = sqliteTable(
     seq: integer().notNull(),
     type: text().notNull(),
     ts: text().notNull(),
-    payload: text({ mode: "json" }).notNull().$type<unknown>(),
+    payload: text({ mode: "json" }).notNull().$type<Json>(),
   },
   (t) => [uniqueIndex("events_session_seq").on(t.sessionId, t.seq)],
 );

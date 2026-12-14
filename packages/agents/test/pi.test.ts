@@ -5,17 +5,39 @@ import { dirname, join } from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { Workspace } from "@nirvana/workspace";
 import { PiAdapter } from "../src/pi.ts";
-import type { AgentEvent, AgentEventEnvelope, AgentRun, ResultEnvelope, SessionSpec } from "../src/types.ts";
+import type { AgentEvent, AgentEventEnvelope, AgentRun, ResultEnvelope, ResumeHandle, SessionSpec } from "../src/types.ts";
+import { eventOf, lastEvent, must } from "./helpers.ts";
 
 // pi-ai is not a direct dependency of this package; resolve it relative to pi-coding-agent, which is.
 const piCodingAgent = Bun.resolveSync("@earendil-works/pi-coding-agent", import.meta.dir);
-const piAi: any = await import(Bun.resolveSync("@earendil-works/pi-ai", dirname(piCodingAgent)));
+// Its types are not resolvable from here either, so this describes the part of its faux provider these tests use.
+type ProviderConfig = Parameters<ModelRuntime["registerProvider"]>[1];
+type PiModel = NonNullable<ConstructorParameters<typeof PiAdapter>[0]>["model"];
+interface FauxBlock {
+  readonly type: string;
+}
+interface FauxMessage {
+  readonly role: string;
+}
+type FauxStep = FauxMessage | ((ctx: { messages: FauxMessage[] }) => FauxMessage);
+interface FauxCore {
+  api: string;
+  streamSimple: ProviderConfig["streamSimple"];
+  models: { id: string; name?: string; cost: NonNullable<ProviderConfig["models"]>[number]["cost"] }[];
+  setResponses(steps: FauxStep[]): void;
+}
+interface PiAiFaux {
+  createFauxCore(options: { provider: string; models: { id: string }[] }): FauxCore;
+  fauxAssistantMessage(content: string | FauxBlock[], options?: { stopReason?: "error"; errorMessage?: string }): FauxMessage;
+  fauxToolCall(name: string, args: { [k: string]: string | string[] }, options?: { id?: string }): FauxBlock;
+}
+const piAi: PiAiFaux = await import(Bun.resolveSync("@earendil-works/pi-ai", dirname(piCodingAgent)));
 const { createFauxCore, fauxAssistantMessage, fauxToolCall } = piAi;
 
 interface Env {
   root: string;
   ws: Workspace;
-  core: any;
+  core: FauxCore;
   rt: ModelRuntime;
   adapter: PiAdapter;
   newAdapter(): PiAdapter;
@@ -43,19 +65,26 @@ async function setup(): Promise<Env> {
     modelsPath: null,
     modelsStorePath: join(root, "models-store.json"),
     refreshOnCreate: false,
-  } as any);
+  });
   rt.registerProvider("faux", {
     api: core.api,
     apiKey: "x",
     baseUrl: "http://faux.invalid",
     streamSimple: core.streamSimple,
-    models: core.models.map((m: any) => ({ id: m.id, name: m.name ?? m.id, reasoning: false, input: ["text"], contextWindow: 100000, maxTokens: 4096, cost: m.cost })),
-  } as any);
+    models: core.models.map((m) => ({
+      id: m.id,
+      name: m.name ?? m.id,
+      reasoning: false,
+      input: ["text"],
+      contextWindow: 100000,
+      maxTokens: 4096,
+      cost: m.cost,
+    })),
+  });
   const model = rt.getPhysicalModel("faux", "m1");
   if (!model) throw new Error("faux model not registered");
   const agentDir = join(root, "agent");
-  const newAdapter = () =>
-    new PiAdapter({ sessionDir: join(root, "sessions"), agentDir, modelRuntime: rt, model: model as any });
+  const newAdapter = () => new PiAdapter({ sessionDir: join(root, "sessions"), agentDir, modelRuntime: rt, model: model as PiModel });
   return { root, ws, core, rt, adapter: newAdapter(), newAdapter };
 }
 
@@ -82,9 +111,8 @@ function expectWellFormed(evs: AgentEventEnvelope[], result: ResultEnvelope) {
     expect(new Date(e.ts).toISOString()).toBe(e.ts);
   });
   expect(evs.filter((e) => e.event.type === "settled")).toHaveLength(1);
-  const last = evs[evs.length - 1]!.event;
-  expect(last.type).toBe("settled");
-  expect((last as any).status).toBe(result.status);
+  expect(lastEvent(evs).type).toBe("settled");
+  expect(eventOf(evs, "settled").status).toBe(result.status);
 }
 
 beforeEach(() => {
@@ -94,7 +122,7 @@ beforeEach(() => {
 afterEach(() => {
   if (savedToken === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
   else process.env.CLAUDE_CODE_OAUTH_TOKEN = savedToken;
-  while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true });
+  while (roots.length) rmSync(must(roots.pop(), "a temp root"), { recursive: true, force: true });
 });
 
 describe("PiAdapter (faux model)", () => {
@@ -120,9 +148,9 @@ describe("PiAdapter (faux model)", () => {
     // usage is summed from the faux model's usage reports
     const usage = ofType(evs, "usage");
     expect(usage.length).toBe(1);
-    expect(result.usage.outputTokens).toBe(usage[0]!.outputTokens);
+    expect(result.usage.outputTokens).toBe(must(usage[0], "a usage event").outputTokens);
     expect(result.usage.outputTokens).toBeGreaterThan(0);
-    expect(result.usage.inputTokens).toBe(usage[0]!.inputTokens);
+    expect(result.usage.inputTokens).toBe(must(usage[0], "a usage event").inputTokens);
   });
 
   test("tool call and result; usage summed across turns", async () => {
@@ -139,12 +167,14 @@ describe("PiAdapter (faux model)", () => {
     const calls = ofType(evs, "tool_call");
     const results = ofType(evs, "tool_result");
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.name).toBe("bash");
-    expect((calls[0]!.input as any).command).toContain("echo hello");
+    const call = must(calls[0], "a tool_call");
+    const res = must(results[0], "a tool_result");
+    expect(call.name).toBe("bash");
+    expect(call.input).toMatchObject({ command: expect.stringContaining("echo hello") });
     expect(results).toHaveLength(1);
-    expect(results[0]!.callId).toBe(calls[0]!.callId);
-    expect(results[0]!.isError).toBe(false);
-    expect(results[0]!.output).toContain("hello");
+    expect(res.callId).toBe(call.callId);
+    expect(res.isError).toBe(false);
+    expect(res.output).toContain("hello");
     expect(readFileSync(join(t.ws.path, "out.txt"), "utf8")).toBe("hello\n");
     expect(types(evs).indexOf("tool_call")).toBeLessThan(types(evs).indexOf("tool_result"));
 
@@ -160,7 +190,7 @@ describe("PiAdapter (faux model)", () => {
     expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("SECRETPROBE");
     t.core.setResponses([
       fauxAssistantMessage([
-        fauxToolCall("bash", { command: 'echo "T=${CLAUDE_CODE_OAUTH_TOKEN:-unset} X=${NIRVANA_EXTRA:-unset}"; env' }),
+        fauxToolCall("bash", { command: `echo "T=\${CLAUDE_CODE_OAUTH_TOKEN:-unset} X=\${NIRVANA_EXTRA:-unset}"; env` }),
       ]),
       fauxAssistantMessage("checked"),
     ]);
@@ -169,7 +199,7 @@ describe("PiAdapter (faux model)", () => {
     const result = await run.result();
 
     expect(result.status).toBe("completed");
-    const out = ofType(evs, "tool_result")[0]!.output;
+    const out = must(ofType(evs, "tool_result")[0], "a tool_result").output;
     expect(out).toContain("T=unset");
     expect(out).toContain("X=from-spec"); // spec.env does reach the command
     expect(out).not.toContain("SECRETPROBE");
@@ -200,7 +230,7 @@ describe("PiAdapter (faux model)", () => {
     const result = await run.result();
     expectWellFormed(evs, result);
     expect(result.status).toBe("failed");
-    expect(ofType(evs, "error")[0]!.message).toContain("nope/missing");
+    expect(must(ofType(evs, "error")[0], "an error event").message).toContain("nope/missing");
   });
 
   test("spec.model selects a registered model", async () => {
@@ -210,15 +240,12 @@ describe("PiAdapter (faux model)", () => {
     const run = adapter.start(spec({ model: "faux/m1" }), t.ws);
     const evs = await collect(run);
     expect((await run.result()).status).toBe("completed");
-    expect((evs[0]!.event as any).model).toBe("faux/m1");
+    expect(eventOf(evs, "session_started").model).toBe("faux/m1");
   });
 
   test("abort mid-run settles aborted; abort is idempotent; steer rejects after settle", async () => {
     const t = await setup();
-    t.core.setResponses([
-      fauxAssistantMessage([fauxToolCall("bash", { command: "sleep 30" })]),
-      fauxAssistantMessage("never reached"),
-    ]);
+    t.core.setResponses([fauxAssistantMessage([fauxToolCall("bash", { command: "sleep 30" })]), fauxAssistantMessage("never reached")]);
     const run = t.adapter.start(spec(), t.ws);
     const started = Date.now();
     let toolStarted!: () => void;
@@ -255,7 +282,7 @@ describe("PiAdapter (faux model)", () => {
     const seen: string[] = [];
     t.core.setResponses([
       fauxAssistantMessage([fauxToolCall("bash", { command: "sleep 1" })]),
-      (ctx: any) => {
+      (ctx) => {
         seen.push(JSON.stringify(ctx.messages));
         return fauxAssistantMessage("steered");
       },
@@ -295,7 +322,7 @@ describe("PiAdapter (faux model)", () => {
     // the right one continues
     let sawAnswer = "";
     t.core.setResponses([
-      (ctx: any) => {
+      (ctx) => {
         sawAnswer = JSON.stringify(ctx.messages);
         return fauxAssistantMessage("using pg");
       },
@@ -351,7 +378,7 @@ describe("PiAdapter (faux model)", () => {
 
     let seen = "";
     t.core.setResponses([
-      (ctx: any) => {
+      (ctx) => {
         seen = JSON.stringify(ctx.messages);
         return fauxAssistantMessage("second part");
       },
@@ -383,7 +410,7 @@ describe("PiAdapter (faux model)", () => {
     })();
     let seen = "";
     t.core.setResponses([
-      (ctx: any) => {
+      (ctx) => {
         seen = JSON.stringify(ctx.messages);
         return fauxAssistantMessage("resumed");
       },
@@ -414,9 +441,15 @@ describe("PiAdapter (faux model)", () => {
 }\n`,
       );
       t.core.setResponses([fauxAssistantMessage([fauxToolCall("ext_probe", {})]), fauxAssistantMessage("ok")]);
-      const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt, model: t.rt.getPhysicalModel("faux", "m1") as any, ...(loadExtensions === undefined ? {} : { loadExtensions }) });
+      const adapter = new PiAdapter({
+        sessionDir: join(t.root, "sessions"),
+        agentDir: join(t.root, "agent"),
+        modelRuntime: t.rt,
+        model: t.rt.getPhysicalModel("faux", "m1") as PiModel,
+        ...(loadExtensions === undefined ? {} : { loadExtensions }),
+      });
       const run = adapter.start(spec(), t.ws);
-      return ofType(await collect(run), "tool_result")[0]!;
+      return must(ofType(await collect(run), "tool_result")[0], "a tool_result");
     };
     const dflt = await mk();
     expect(dflt.isError).toBe(false);
@@ -440,23 +473,33 @@ describe("PiAdapter (faux model)", () => {
   test("extension lifecycle: session_start runs before the prompt on start and on resume", async () => {
     const t = await setup();
     writeExt(t.root, lifecycleExt(""));
-    const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt, model: t.rt.getPhysicalModel("faux", "m1") as any });
+    const adapter = new PiAdapter({
+      sessionDir: join(t.root, "sessions"),
+      agentDir: join(t.root, "agent"),
+      modelRuntime: t.rt,
+      model: t.rt.getPhysicalModel("faux", "m1") as PiModel,
+    });
     t.core.setResponses([fauxAssistantMessage([fauxToolCall("needs_start", {})]), fauxAssistantMessage("ok")]);
     const run = adapter.start(spec(), t.ws);
-    const out = ofType(await collect(run), "tool_result")[0]!;
+    const out = must(ofType(await collect(run), "tool_result")[0], "a tool_result");
     expect(out.output).toBe("STARTED");
     const first = await run.result();
     expect(first.status).toBe("completed");
 
     t.core.setResponses([fauxAssistantMessage([fauxToolCall("needs_start", {})]), fauxAssistantMessage("ok2")]);
     const run2 = adapter.resume(first.handle, spec(), t.ws, { prompt: "again" });
-    expect(ofType(await collect(run2), "tool_result")[0]!.output).toBe("STARTED");
+    expect(must(ofType(await collect(run2), "tool_result")[0], "a tool_result").output).toBe("STARTED");
   });
 
   test("extension lifecycle: a throwing session_start handler fails the run with its message", async () => {
     const t = await setup();
     writeExt(t.root, lifecycleExt(`throw new Error("EXT-BOOM");`));
-    const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt, model: t.rt.getPhysicalModel("faux", "m1") as any });
+    const adapter = new PiAdapter({
+      sessionDir: join(t.root, "sessions"),
+      agentDir: join(t.root, "agent"),
+      modelRuntime: t.rt,
+      model: t.rt.getPhysicalModel("faux", "m1") as PiModel,
+    });
     t.core.setResponses([fauxAssistantMessage("should not run")]);
     const run = adapter.start(spec(), t.ws);
     const evs = await collect(run);
@@ -469,7 +512,12 @@ describe("PiAdapter (faux model)", () => {
   test("extension that fails to load fails the run", async () => {
     const t = await setup();
     writeExt(t.root, `export default function (pi: any) { throw new Error("LOAD-BOOM"); }\n`);
-    const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt, model: t.rt.getPhysicalModel("faux", "m1") as any });
+    const adapter = new PiAdapter({
+      sessionDir: join(t.root, "sessions"),
+      agentDir: join(t.root, "agent"),
+      modelRuntime: t.rt,
+      model: t.rt.getPhysicalModel("faux", "m1") as PiModel,
+    });
     const run = adapter.start(spec(), t.ws);
     await collect(run);
     const r = await run.result();
@@ -479,9 +527,7 @@ describe("PiAdapter (faux model)", () => {
 
   test("question is published only after ask_owner's result is persisted", async () => {
     const t = await setup();
-    t.core.setResponses([
-      fauxAssistantMessage([fauxToolCall("ask_owner", { text: "Which db?" }, { id: "q-9" })]),
-    ]);
+    t.core.setResponses([fauxAssistantMessage([fauxToolCall("ask_owner", { text: "Which db?" }, { id: "q-9" })])]);
     const run = t.adapter.start(spec(), t.ws);
     let fileAtQuestion = "";
     let sessionFile = "";
@@ -491,8 +537,15 @@ describe("PiAdapter (faux model)", () => {
     });
     expect((await run.result()).status).toBe("waiting");
     expect(ofType(evs, "question").length).toBe(1);
-    const persisted = fileAtQuestion.split("\n").filter(Boolean).map((l) => JSON.parse(l));
-    expect(persisted.some((en) => en.message?.role === "toolResult" && en.message.toolName === "ask_owner" && en.message.details?.questionId === "q-9")).toBe(true);
+    const persisted = fileAtQuestion
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    expect(
+      persisted.some(
+        (en) => en.message?.role === "toolResult" && en.message.toolName === "ask_owner" && en.message.details?.questionId === "q-9",
+      ),
+    ).toBe(true);
   });
 
   test("machine setup: agentDir settings apply and retries are not disabled", async () => {
@@ -527,8 +580,12 @@ describe("PiAdapter (faux model)", () => {
     expect(ofType(evs, "question").map((q) => q.questionId)).toEqual(["q-a"]);
     expect(waiting.question?.questionId).toBe("q-a");
     const results = ofType(evs, "tool_result");
-    expect(results.find((r) => r.callId === "q-b")!.isError).toBe(true);
-    expect(results.find((r) => r.callId === "q-b")!.output).toContain("one question at a time");
+    const qb = must(
+      results.find((r) => r.callId === "q-b"),
+      "the q-b result",
+    );
+    expect(qb.isError).toBe(true);
+    expect(qb.output).toContain("one question at a time");
 
     // the unpublished id is refused; the published one is accepted, from a brand-new adapter
     const wrong = t.newAdapter().resume(waiting.handle, spec(), t.ws, { answer: { questionId: "q-b", text: "x" } });
@@ -548,7 +605,7 @@ describe("PiAdapter (faux model)", () => {
     const h = (await first.result()).handle;
     const before = readFileSync(h.sessionFile as string, "utf8");
 
-    const fail = async (handle: any, ws = t.ws) => {
+    const fail = async (handle: ResumeHandle, ws = t.ws) => {
       const r = t.newAdapter().resume(handle, spec(), ws, { prompt: "go" });
       await collect(r);
       return r.result();
@@ -581,14 +638,14 @@ describe("PiAdapter (faux model)", () => {
     ]);
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
-    (t.rt as any).hasConfiguredAuth = () => false;
-    (t.rt as any).checkAuth = async () => {
+    t.rt.hasConfiguredAuth = () => false;
+    t.rt.checkAuth = async () => {
       await gate;
-      return "key";
+      return { type: "api_key" };
     };
     const run = t.adapter.start(spec(), t.ws);
     const it = run.events[Symbol.asyncIterator]();
-    expect((await it.next()).value.event.type).toBe("session_started");
+    expect((await it.next()).value?.event.type).toBe("session_started");
     await run.abort(); // must settle while auth is still stuck
     const result = await run.result();
     expect(result.status).toBe("aborted");
@@ -613,7 +670,10 @@ describe("model runtime paths", () => {
       expect(await adapter.modelRuntime()).toBe(fake);
       expect(await adapter.modelRuntime()).toBe(fake);
       expect(spy).toHaveBeenCalledTimes(1);
-      expect(spy.mock.calls[0]![0]).toEqual({ authPath: join(dir, "auth.json"), modelsPath: join(dir, "models.json") });
+      expect(must(spy.mock.calls[0], "a create call")[0]).toEqual({
+        authPath: join(dir, "auth.json"),
+        modelsPath: join(dir, "models.json"),
+      });
     } finally {
       spy.mockRestore();
     }

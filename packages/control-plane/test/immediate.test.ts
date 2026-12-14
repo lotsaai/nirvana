@@ -43,7 +43,7 @@ test("the real claim takes the write lock up front, even when it would only read
   holderConn.run("BEGIN IMMEDIATE");
   try {
     const busyDb = createDb(openSqlite(path, { busyTimeoutMs: 0 }));
-    expect(() => claim(busyDb, { taskId: t, workerId: w, ttlMs: 1, now: at(0) })).toThrow(/database is locked/);
+    expect(() => claim(busyDb, { taskId: t, workerId: w, ttlMs: 1, now: at(0) })).toThrow(/database is locked/u);
   } finally {
     holderConn.run("ROLLBACK");
   }

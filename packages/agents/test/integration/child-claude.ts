@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import type { Workspace } from "@nirvana/workspace";
 import { createClaudeAdapter } from "../../src/claude.ts";
 import type { ResumeHandle } from "../../src/types.ts";
+import { must } from "../helpers.ts";
 import { decodeArgs } from "./helpers.ts";
 
 interface ChildArgs {
@@ -15,10 +16,18 @@ interface ChildArgs {
   handleFile: string;
 }
 
-const args = decodeArgs<ChildArgs>(process.argv[2]!);
-const adapter = createClaudeAdapter({ model: args.model, stderr: (d) => { if (process.env.NIRVANA_IT_STDERR) process.stderr.write(`[claude stderr] ${d}`); } });
+const args = decodeArgs<ChildArgs>(must(process.argv[2], "the encoded args argument"));
+const adapter = createClaudeAdapter({
+  model: args.model,
+  stderr: (d) => {
+    if (process.env.NIRVANA_IT_STDERR) process.stderr.write(`[claude stderr] ${d}`);
+  },
+});
 const spec = { taskId: args.ws.taskId, prompt: args.prompt };
-const r = args.mode === "resume" ? adapter.resume(args.handle!, spec, args.ws, { prompt: args.prompt }) : adapter.start(spec, args.ws);
+const r =
+  args.mode === "resume"
+    ? adapter.resume(must(args.handle, "a resume handle"), spec, args.ws, { prompt: args.prompt })
+    : adapter.start(spec, args.ws);
 for await (const e of r.events) {
   if (e.event.type === "session_started") await writeFile(args.handleFile, JSON.stringify(e.event.handle));
   console.log(JSON.stringify({ envelope: e }));

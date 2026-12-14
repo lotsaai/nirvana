@@ -8,7 +8,7 @@ import { readdirSync, readFileSync } from "node:fs";
 export function liveGroupMembers(pgid: number): number[] {
   const members: number[] = [];
   for (const entry of readdirSync("/proc")) {
-    if (!/^\d+$/.test(entry)) continue;
+    if (!/^\d+$/u.test(entry)) continue;
     let stat: string;
     try {
       stat = readFileSync(`/proc/${entry}/stat`, "utf8");
@@ -45,7 +45,11 @@ const killGroup = (pgid: number) => {
   }
 };
 
-const ownGroup = () => Number(readFileSync("/proc/self/stat", "utf8").split(") ")[1]!.split(" ")[2]);
+const ownGroup = () => {
+  const afterComm = readFileSync("/proc/self/stat", "utf8").split(") ")[1];
+  if (afterComm === undefined) throw new Error("unparseable /proc/self/stat");
+  return Number(afterComm.split(" ")[2]);
+};
 
 /**
  * SIGKILL a session's whole process group and wait until no live process has that group id. Call it before a

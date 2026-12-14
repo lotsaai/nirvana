@@ -1,12 +1,20 @@
 import { describe, expect, test } from "bun:test";
+import type { Json } from "../src/index.ts";
 import {
-  ADMIN_FRAME_TYPES, AdminFrame, HelloFrame, MAX_BATCH_EVENTS, MAX_STRING_BYTES, ServerFrame, WORKER_FRAME_TYPES,
-  WorkerFrame, newId,
+  ADMIN_FRAME_TYPES,
+  AdminFrame,
+  HelloFrame,
+  MAX_BATCH_EVENTS,
+  MAX_STRING_BYTES,
+  ServerFrame,
+  WORKER_FRAME_TYPES,
+  WorkerFrame,
+  newId,
 } from "../src/index.ts";
 
-const ev = (seq: number, payload: unknown = { i: seq }) => ({ seq, ts: "t", type: "msg", payload });
-const ok = (schema: { safeParse(v: unknown): { success: boolean } }, v: unknown) => expect(schema.safeParse(v).success).toBe(true);
-const bad = (schema: { safeParse(v: unknown): { success: boolean } }, v: unknown) => expect(schema.safeParse(v).success).toBe(false);
+const ev = (seq: number, payload: Json = { i: seq }) => ({ seq, ts: "t", type: "msg", payload });
+const ok = (schema: { safeParse(v: Json): { success: boolean } }, v: Json) => expect(schema.safeParse(v).success).toBe(true);
+const bad = (schema: { safeParse(v: Json): { success: boolean } }, v: Json) => expect(schema.safeParse(v).success).toBe(false);
 
 describe("hello", () => {
   test("admin and worker forms", () => {
@@ -31,7 +39,12 @@ describe("worker frames", () => {
     ok(WorkerFrame, { t: "decline", task_id: T, reason: "workspace retained" });
     ok(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1), ev(2)] });
     ok(WorkerFrame, {
-      t: "session_open", rid: newId(), session_id: S, task_id: T, lease_id: L, runner: "pi",
+      t: "session_open",
+      rid: newId(),
+      session_id: S,
+      task_id: T,
+      lease_id: L,
+      runner: "pi",
       workspace: { driver: "jj", path: "/p", branch: "agent/x", repoPath: "/r", baseSha: "a".repeat(40), baseRef: "main", hubPath: "/h" },
     });
     ok(WorkerFrame, { t: "session_open", rid: newId(), session_id: S, task_id: T, lease_id: L, runner: "pi", workspace: null });
@@ -44,9 +57,17 @@ describe("worker frames", () => {
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [] });
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(0)] });
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [{ ...ev(1), seq: 1.5 }] });
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [{ seq: 1, ts: "t", type: "" , payload: 1 }] });
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [{ seq: 1, ts: "t", type: "", payload: 1 }] });
     bad(WorkerFrame, { t: "session_open", rid: newId(), session_id: S, task_id: T, lease_id: L, runner: "any", workspace: null });
-    bad(WorkerFrame, { t: "session_open", rid: newId(), session_id: S, task_id: T, lease_id: L, runner: "pi", workspace: { driver: "jj" } });
+    bad(WorkerFrame, {
+      t: "session_open",
+      rid: newId(),
+      session_id: S,
+      task_id: T,
+      lease_id: L,
+      runner: "pi",
+      workspace: { driver: "jj" },
+    });
   });
   test("ids must be lowercase UUID v7", () => {
     const v4 = crypto.randomUUID();
@@ -62,10 +83,10 @@ describe("worker frames", () => {
     ok(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: many.slice(0, MAX_BATCH_EVENTS) });
     const atCap = "x".repeat(MAX_STRING_BYTES);
     ok(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: atCap })] });
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: atCap + "x" })] });
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { deep: [{ s: atCap + "x" }] })] });
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: `${atCap}x` })] });
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { deep: [{ s: `${atCap}x` }] })] });
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { a: atCap, b: atCap, c: "y" })] }); // 256 KiB+
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { [atCap + "k"]: 1 })] }); // key too
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { [`${atCap}k`]: 1 })] }); // key too
     // multi-byte: 128 KiB limit is in bytes, not code units
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: "é".repeat(MAX_STRING_BYTES / 2 + 1) })] });
   });
@@ -75,7 +96,17 @@ describe("admin frames", () => {
   const T = newId();
   test("valid", () => {
     ok(AdminFrame, { t: "task.create", rid: newId(), title: "t", prompt: "p", repo: "/r" });
-    ok(AdminFrame, { t: "task.create", rid: newId(), id: newId(), title: "t", prompt: "p", repo: "/r", base_ref: "refs/heads/dev", required_tags: ["a"], runner: "any" });
+    ok(AdminFrame, {
+      t: "task.create",
+      rid: newId(),
+      id: newId(),
+      title: "t",
+      prompt: "p",
+      repo: "/r",
+      base_ref: "refs/heads/dev",
+      required_tags: ["a"],
+      runner: "any",
+    });
     ok(AdminFrame, { t: "task.get", rid: newId(), task_id: T });
     ok(AdminFrame, { t: "task.list", rid: newId(), status: "queued", limit: 10 });
     ok(AdminFrame, { t: "task.cancel", rid: newId(), task_id: T });

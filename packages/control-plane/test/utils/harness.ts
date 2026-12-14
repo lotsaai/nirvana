@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openControlDb } from "@nirvana/db";
+import type { Json } from "@nirvana/protocol";
 import { AdminClient } from "../../src/client.ts";
 import { createControlServer, type ServerOptions } from "../../src/server.ts";
 import { FakeWorker, type FakeWorkerOptions } from "./fake-worker.ts";
@@ -18,10 +19,21 @@ export async function startHarness(o: Partial<Omit<ServerOptions, "db">> & { dbP
   const admin = await AdminClient.connect(server.url, adminToken);
   clients.push(admin);
   return {
-    dir, db, sqlite, server, admin, adminToken, url: server.url,
+    dir,
+    db,
+    sqlite,
+    server,
+    admin,
+    adminToken,
+    url: server.url,
     /** Register a worker through the admin path and connect it. */
     async addWorker(w: Partial<Omit<FakeWorkerOptions, "token">> & { tags?: string[] } = {}) {
-      const r = await admin.request({ t: "worker.add", tags: w.tags ?? [], runners: w.runners ?? ["claude"], capacity: { slots: w.slots ?? 1 } });
+      const r = await admin.request({
+        t: "worker.add",
+        tags: w.tags ?? [],
+        runners: w.runners ?? ["claude"],
+        capacity: { slots: w.slots ?? 1 },
+      });
       if (!r.ok) throw new Error(`worker.add failed: ${r.reason}`);
       const worker_id = r.worker_id as string;
       const token = r.token as string;
@@ -33,7 +45,7 @@ export async function startHarness(o: Partial<Omit<ServerOptions, "db">> & { dbP
       clients.push(c);
       return c;
     },
-    async createTask(extra: Record<string, unknown> = {}) {
+    async createTask(extra: { [k: string]: Json | undefined } = {}) {
       const r = await admin.request({ t: "task.create", title: "t", prompt: "do it", repo: "/repo", ...extra });
       if (!r.ok) throw new Error(`task.create failed: ${r.reason} ${r.detail}`);
       return r.id as string;

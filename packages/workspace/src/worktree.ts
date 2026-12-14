@@ -13,6 +13,7 @@ import {
   refSha,
   withRepoLock,
 } from "./common.ts";
+import { withWorktreeLock } from "./lock.ts";
 import type { CreateWorkspaceOptions, ExecOptions, DestroyWorkspaceOptions, Workspace, WorkspaceDriver } from "./types.ts";
 
 export { assertTaskId };
@@ -46,7 +47,7 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
       await mkdir(root, { recursive: true });
       // -b fails if the branch already exists, which is what we want: never silently reuse old work. Git removes
       // what it half-created itself, and a failed add never touches a pre-existing branch, so nothing to roll back.
-      await gitChecked(["worktree", "add", "-b", branch, path, baseSha], repo);
+      await withWorktreeLock(root, repo, () => gitChecked(["worktree", "add", "-b", branch, path, baseSha], repo));
       return { driver: "worktree", taskId, path, branch, repoPath: repo, baseSha };
     },
 
@@ -58,9 +59,10 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
       if (present && !dopts.discardChanges) {
         await assertWorktreeClean(ws.taskId, ws.path);
         // Removing the worktree drops its HEAD and reflog. Commits only reachable from there would be orphaned.
-        const reachable = (await refSha(ws.repoPath, branchRef)) !== undefined
-          ? await git(["merge-base", "--is-ancestor", "HEAD", branchRef], ws.path)
-          : undefined;
+        const reachable =
+          (await refSha(ws.repoPath, branchRef)) !== undefined
+            ? await git(["merge-base", "--is-ancestor", "HEAD", branchRef], ws.path)
+            : undefined;
         if (reachable?.timedOut) throw new Error("git merge-base --is-ancestor timed out");
         if (!reachable || reachable.code === 1) {
           throw new Error(
@@ -82,11 +84,13 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
 
         if (present) {
           await opts.beforeRemove?.(ws);
-          await gitChecked(["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path], ws.repoPath);
+          await withWorktreeLock(root, ws.repoPath, () =>
+            gitChecked(["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path], ws.repoPath),
+          );
         }
-        await gitChecked(["worktree", "prune"], ws.repoPath);
+        await withWorktreeLock(root, ws.repoPath, () => gitChecked(["worktree", "prune"], ws.repoPath));
         if (dopts.deleteBranch && (await refSha(ws.repoPath, branchRef)) !== undefined) {
-          await gitChecked(["branch", "-D", "--", ws.branch], ws.repoPath);
+          await withWorktreeLock(root, ws.repoPath, () => gitChecked(["branch", "-D", "--", ws.branch], ws.repoPath));
         }
       };
       if (dopts.deleteBranch) await withRepoLock(ws.repoPath, finish);

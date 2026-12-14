@@ -10,12 +10,7 @@ import { git, gitChecked, LISTING } from "./git.ts";
  * the daemon's own namespace (a branch named `agent` upstream would make every `agent/<task-id>` uncreatable) and
  * a forced fetch must never touch them. `refs/jj/*` is not matched either, so prune leaves the jj driver's refs alone.
  */
-export const MIRROR_REFSPECS = [
-  "+refs/heads/*:refs/heads/*",
-  "^refs/heads/agent",
-  "^refs/heads/agent/*",
-  "+refs/tags/*:refs/tags/*",
-];
+export const MIRROR_REFSPECS = ["+refs/heads/*:refs/heads/*", "^refs/heads/agent", "^refs/heads/agent/*", "+refs/tags/*:refs/tags/*"];
 
 /**
  * A local path becomes absolute (against the daemon's working directory): git resolves a relative remote url against
@@ -33,7 +28,7 @@ export const mirrorPath = (root: string, repo: string): string =>
   join(resolve(root), "mirrors", `${createHash("sha256").update(normalizeRepo(repo)).digest("hex").slice(0, 16)}.git`);
 
 function assertRepo(repo: string): void {
-  if (repo === "" || repo.startsWith("-") || /[\0\n]/.test(repo)) throw new Error(`invalid repository: ${JSON.stringify(repo)}`);
+  if (repo === "" || repo.startsWith("-") || /[\0\n]/u.test(repo)) throw new Error(`invalid repository: ${JSON.stringify(repo)}`);
 }
 
 const initializing = new Map<string, Promise<void>>();
@@ -88,7 +83,8 @@ async function refCommit(mirror: string, full: string): Promise<string | null> {
   // `show-ref --verify` is an exact lookup: unlike `rev-parse <name>` it never falls back to another spelling.
   const exact = await git(["show-ref", "--verify", "--", full], mirror);
   if (exact.code !== 0) return null;
-  const object = exact.stdout.trim().split(" ")[0]!;
+  const object = exact.stdout.trim().split(" ")[0];
+  if (object === undefined) throw new Error("unreachable: split returned no elements");
   const peeled = await git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${object}^{commit}`], mirror);
   if (peeled.code !== 0) throw new Error(`${full} does not point at a commit`);
   return peeled.stdout.trim();
@@ -132,9 +128,10 @@ export async function resolveBase(mirror: string, baseRef: string): Promise<Reso
     const commit = await refCommit(mirror, full);
     if (commit) found.push({ ref: full, commit });
   }
-  if (found.length === 0) throw new Error(`base ref ${JSON.stringify(baseRef)} not found in the mirror`);
+  const [first] = found;
+  if (first === undefined) throw new Error(`base ref ${JSON.stringify(baseRef)} not found in the mirror`);
   if (found.length > 1 && new Set(found.map((f) => f.commit)).size > 1) {
     throw new Error(`base ref ${JSON.stringify(baseRef)} is ambiguous (${found.map((f) => f.ref).join(", ")}); use the full ref`);
   }
-  return found[0]!;
+  return first;
 }

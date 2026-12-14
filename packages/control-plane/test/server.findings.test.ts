@@ -1,6 +1,7 @@
+import { must, pluck, stringField } from "./helpers.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { events, sessions, tasks, workers } from "@nirvana/db";
-import { newId } from "@nirvana/protocol";
+import { newId, type ServerMessage } from "@nirvana/protocol";
 import { eq } from "drizzle-orm";
 import { AdminClient } from "../src/index.ts";
 import { FakeWorker, declineOffers, startHarness, type Harness } from "./utils/index.ts";
@@ -14,7 +15,14 @@ function clock(start = 1_000_000) {
   let t = start;
   return Object.assign(() => t, { advance: (ms: number) => void (t += ms) });
 }
-const stored = (sid: string) => h.db.select().from(events).where(eq(events.sessionId, sid)).all().map((e) => e.seq).sort((a, b) => a - b);
+const stored = (sid: string) =>
+  h.db
+    .select()
+    .from(events)
+    .where(eq(events.sessionId, sid))
+    .all()
+    .map((e) => e.seq)
+    .sort((a, b) => a - b);
 const ev = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => ({ seq: a + i }));
 const waitFor = async (what: string, ok: () => boolean) => {
   const end = Date.now() + 10_000;
@@ -46,8 +54,8 @@ describe("#5 one terminal item per session", () => {
     ]);
     expect(ack).toMatchObject({ t: "ack", seq: 3 });
     expect(stored(sid)).toEqual([1, 2, 3]);
-    expect(h.db.select().from(tasks).where(eq(tasks.id, taskId)).get()!.status).toBe("done");
-    expect(h.db.select().from(sessions).where(eq(sessions.id, sid)).get()!.status).toBe("completed");
+    expect(must(h.db.select().from(tasks).where(eq(tasks.id, taskId)).get(), "the database row").status).toBe("done");
+    expect(must(h.db.select().from(sessions).where(eq(sessions.id, sid)).get(), "the database row").status).toBe("completed");
   });
 
   test("an invalid terminal payload is nacked bad_terminal and nothing from the batch is committed", async () => {
@@ -55,7 +63,7 @@ describe("#5 one terminal item per session", () => {
     const nack = await worker.events(sid, lease, [...ev(1, 2), { seq: 3, type: "result", payload: { status: "banana" } }]);
     expect(nack).toMatchObject({ t: "nack", reason: "bad_terminal" });
     expect(stored(sid)).toEqual([]);
-    expect(h.db.select().from(tasks).where(eq(tasks.id, taskId)).get()!.status).toBe("running");
+    expect(must(h.db.select().from(tasks).where(eq(tasks.id, taskId)).get(), "the database row").status).toBe("running");
   });
 });
 
@@ -75,14 +83,14 @@ describe("#8 session liveness", () => {
     const now = clock();
     const { worker, lease, sid } = await running({ now, leaseTtlMs: 1000 });
     await worker.events(sid, lease, ev(1, 3));
-    const ended = new Promise<any>((r) => h.admin.onFrame((f) => f.t === "follow_end" && r(f)));
+    const ended = new Promise<ServerMessage>((r) => h.admin.onFrame((f) => f.t === "follow_end" && r(f)));
     await h.admin.request({ t: "transcript.follow", session_id: sid, after_seq: 3 });
     now.advance(1000);
     h.server.tick();
     expect(await ended).toMatchObject({ reason: "interrupted" });
     const r = await h.admin.request({ t: "transcript.read", session_id: sid });
     expect(r).toMatchObject({ status: "interrupted" });
-    expect((r.events as any[]).map((e) => e.seq)).toEqual([1, 2, 3]);
+    expect(pluck(r.events, "seq")).toEqual([1, 2, 3]);
   });
 });
 
@@ -102,10 +110,10 @@ describe("#10 worker scoping and presence", () => {
     const { worker: first, worker_id, token } = await h.addWorker();
     const second = h.track(await FakeWorker.connect(h.url, { token }));
     await first.whenClosed();
-    expect(first.closed!.code).toBe(4409);
+    expect(must(first.closed, "first.closed").code).toBe(4409);
     // Wait until the server has processed the old socket's close (admin + second remain), then look at presence.
     await waitFor("server processed the old close", () => h.server.connections() === 2);
-    const row = () => h.db.select().from(workers).where(eq(workers.id, worker_id)).get()!;
+    const row = () => must(h.db.select().from(workers).where(eq(workers.id, worker_id)).get(), "the database row");
     expect(row().status).toBe("online");
     expect(h.server.isOnline(worker_id)).toBe(true);
     expect(await second.claim(await h.createTask())).toMatchObject({ ok: true });
@@ -122,13 +130,22 @@ describe("#1 hello_ok.leases", () => {
     worker.send({ t: "claim", rid: newId(), task_id: taskId });
     worker.close();
     await worker.whenClosed();
-    await waitFor("claim committed", () => h.db.select().from(tasks).where(eq(tasks.id, taskId)).get()!.status === "leased");
+    await waitFor(
+      "claim committed",
+      () => must(h.db.select().from(tasks).where(eq(tasks.id, taskId)).get(), "the database row").status === "leased",
+    );
     const back = h.track(await FakeWorker.connect(h.url, { token }));
     expect(back.helloOk.leases).toHaveLength(1);
-    expect(back.helloOk.leases![0]).toMatchObject({ task_id: taskId, session_id: null, task: { id: taskId, prompt: "the spec" } });
-    expect(back.helloOk.leases![0]!.expires_at).toBe(now() + 1000);
+    const leases = back.helloOk.leases;
+    const lease = must(Array.isArray(leases) ? leases[0] : undefined, "the hello lease");
+    expect(lease).toMatchObject({
+      task_id: taskId,
+      session_id: null,
+      task: { id: taskId, prompt: "the spec" },
+      expires_at: now() + 1000,
+    });
     // the claim replays to the same lease
-    expect(await back.claim(taskId)).toMatchObject({ ok: true, replay: true, lease_id: back.helloOk.leases![0]!.lease_id });
+    expect(await back.claim(taskId)).toMatchObject({ ok: true, replay: true, lease_id: stringField(lease, "lease_id") });
     // and an expired lease is not listed
     back.close();
     await back.whenClosed();
@@ -167,7 +184,7 @@ describe("#11 declines", () => {
     expect(worker.inbox.filter((f) => f.t === "task_offer" && f.task_id === t1)).toEqual([]);
     const g = await h.admin.request({ t: "task.get", task_id: t1 });
     expect(g.declines).toEqual([{ worker_id, reason: "workspace retained" }]);
-    expect((g.task as any).status).toBe("queued");
+    expect(stringField(g.task, "status")).toBe("queued");
     // another worker is offered it; the decline is per pair
     const other = await h.addWorker({});
     expect((await other.worker.next((f) => f.t === "task_offer" && f.task_id === t1)).task_id).toBe(t1);
@@ -217,9 +234,9 @@ describe("#14 transcript by task", () => {
 
     const byTask = await h.admin.request({ t: "transcript.read", task_id: taskId });
     expect(byTask.session_id).toBe(s2);
-    expect((byTask.events as any[]).map((e) => e.seq)).toEqual([1, 2]);
+    expect(pluck(byTask.events, "seq")).toEqual([1, 2]);
     const old = await h.admin.request({ t: "transcript.read", session_id: s1, after_seq: 3 });
-    expect((old.events as any[]).map((e) => e.seq)).toEqual([4, 5]);
+    expect(pluck(old.events, "seq")).toEqual([4, 5]);
 
     // a follower of the new session that saw seq 1 resumes from there; it sees 2, then the live 3..4, once each
     const got: number[] = [];
