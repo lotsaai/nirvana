@@ -29,7 +29,7 @@ function liveSessionProcesses(row: SessionRow): number[] {
 }
 
 /**
- * `workerd cleanup <task-id>`: remove the workspace of one task whose local session is final (`closed` or
+ * `workspaced cleanup <task-id>`: remove the workspace of one task whose local session is final (`closed` or
  * `interrupted`). Everything else is `WorkspaceManager.cleanup`: group check, checkpoint, allowlisted build output,
  * strict destroy, after a read-only check that no process of the session is alive. The `agent/<task-id>` branch stays in the mirror (it is the task's output). Safe to repeat: a
  * workspace that is already gone is a no-op. Throws an Error with a message fit for the operator on every refusal.

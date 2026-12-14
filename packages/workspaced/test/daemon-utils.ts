@@ -8,7 +8,7 @@ import {
   readChildIdentity,
   type DaemonOptions,
   type SupervisorOptions,
-  type WorkerdConfig,
+  type WorkspacedConfig,
 } from "../src/index.ts";
 import type { FakeConfig } from "./fake-adapter.ts";
 import { FAST, testConfig } from "./utils.ts";
@@ -58,7 +58,7 @@ export function fakeWorkspaces(root: string) {
 export type BootOptions = {
   cpUrl: string;
   dir: string;
-  config?: Partial<WorkerdConfig>;
+  config?: Partial<WorkspacedConfig>;
   env?: Record<string, string>;
   workspaces?: DaemonOptions["workspaces"];
   faults?: SupervisorOptions["faults"];

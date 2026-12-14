@@ -14,7 +14,7 @@ import {
   type SessionRow,
   type Timing,
   type TransportHooks,
-  type WorkerdConfig,
+  type WorkspacedConfig,
 } from "../src/index.ts";
 import { must } from "../src/must.ts";
 
@@ -31,7 +31,7 @@ export async function waitFor<T>(fn: () => T | Promise<T>, what: string, timeout
 
 export const canary = (label: string) => `${label}-${crypto.randomUUID()}${crypto.randomUUID()}`.replaceAll("-", "");
 
-export function testConfig(over: Partial<WorkerdConfig> & { dataDir: string; cpUrl: string }): WorkerdConfig {
+export function testConfig(over: Partial<WorkspacedConfig> & { dataDir: string; cpUrl: string }): WorkspacedConfig {
   return {
     name: "w1",
     token: canary("tok"),
@@ -59,14 +59,14 @@ export const FAST: Partial<Timing> = {
 export function makeDaemon(o: {
   cpUrl: string;
   dir?: string;
-  config?: Partial<WorkerdConfig>;
+  config?: Partial<WorkspacedConfig>;
   env?: Record<string, string>;
   timing?: Partial<Timing>;
   hooks?: TransportHooks;
   createSocket?: Parameters<typeof createTransport>[0]["createSocket"];
   logs?: string[];
 }) {
-  const dir = o.dir ?? mkdtempSync(join(tmpdir(), "nirvana-workerd-"));
+  const dir = o.dir ?? mkdtempSync(join(tmpdir(), "nirvana-workspaced-"));
   const config = testConfig({ dataDir: dir, cpUrl: o.cpUrl, ...o.config });
   mkdirSync(join(dir, `worker-${config.name}`), { recursive: true });
   const { sqlite, db } = openWorkerDb(join(dir, `worker-${config.name}`, "worker.db"), { migrate: true });

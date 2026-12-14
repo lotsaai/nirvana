@@ -1,6 +1,6 @@
-# @nirvana/workerd
+# @nirvana/workspaced
 
-The worker daemon (design `docs/design/v0.md`, sections 3 and 7). So far it holds the workspace side only:
+The worker daemon, `workspaced` (design `docs/design/v0.md`, sections 3 and 7). So far it holds the workspace side only:
 
 - `createWorkspaceManager({ dataDir })`: `create` (mirror, fetch, resolve the base to a commit id, driver `create`;
   `recover: true` first removes what a create that died before saving its handle left), `checkpoint`, and `cleanup`
@@ -13,7 +13,7 @@ The worker daemon (design `docs/design/v0.md`, sections 3 and 7). So far it hold
 
 The transport side (worker.db, `src/schema.ts`; migration generated with `bun run db:generate`, never stacked):
 
-- `loadConfig`: environment-only configuration (worker name, token, control-plane URL, data dir, slots, tags, runners,
+- `loadConfig`: environment-only configuration (worker name, token, control plane URL, data dir, slots, tags, runners,
   credential variable names for redaction).
 - `createSessionStore`: the `sessions` table; `journalClaim` writes a claim reply (or an adopted lease) as `claimed`
   under UNIQUE(lease_id), so a duplicate reply reuses the row.
@@ -27,7 +27,7 @@ The transport side (worker.db, `src/schema.ts`; migration generated with `bun ru
   pumping, batches (100 events / 512 KiB, 500 in flight), the stall rule, terminal reconciliation. The supervisor plugs in
   through `hooks.onSession` / `hooks.onInterrupt` and moves a session's state with `store.update` + `transport.kick`.
 
-The daemon (`bun run workerd`; environment as in `loadConfig`; add the variable that holds the agent's credential, e.g.
+The daemon (`bun run workspaced`; environment as in `loadConfig`; add the variable that holds the agent's credential, e.g.
 `CLAUDE_CODE_OAUTH_TOKEN`, to `NIRVANA_CREDENTIAL_ENV` so the session child gets it):
 
 - `createSupervisor`: claimed -> preparing (workspace) -> spawning -> running -> settled; the recovery table at start; the
@@ -36,14 +36,14 @@ The daemon (`bun run workerd`; environment as in `loadConfig`; add the variable 
 - `session-child.ts <dir>`: one per session, detached. Publishes its identity by `link()`, appends `events.jsonl`,
   writes `result.json`; its environment is PATH, HOME and the credential variables, never the worker token. An adapter
   run that settles `waiting` becomes a `failed` result (answers are M4).
-- `workerd cleanup <task-id>` (`bun run workerd cleanup <task-id>`): removes one finished task's workspace through
+- `workspaced cleanup <task-id>` (`bun run workspaced cleanup <task-id>`): removes one finished task's workspace through
   `WorkspaceManager.cleanup` (checkpoint, allowlisted build output, strict destroy). It reads `NIRVANA_WORKER_NAME` and
   `NIRVANA_DATA_DIR` (the token is not needed) and exits 0 when the workspace is gone (also when it already was), 1 when
   it refuses (session not `closed`/`interrupted`, live process group, unknown task, uncommitted work or an ignored
   `.env` in the workspace), 2 on bad usage. Only that task's workspace is touched; the `agent/<task-id>` branch stays in
   the mirror.
 - `NIRVANA_TEST_ADAPTER=<module>#<export>` runs a fake adapter in every child (tests only). `bun run test:m3` runs the M3
-  check 20 times in a row (`bun packages/workerd/test/repeat.ts <N> <file>` for another count).
+  check 20 times in a row (`bun packages/workspaced/test/repeat.ts <N> <file>` for another count).
 
 `test/stack.ts` starts the control plane, a daemon and the CLI as subprocesses on a temp directory; the end-to-end test
 (`e2e.test.ts`), the cleanup tests, `e2e.integration.test.ts` (real agents, `NIRVANA_INTEGRATION=1`) and `bun run demo`

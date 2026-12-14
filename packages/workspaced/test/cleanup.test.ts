@@ -10,7 +10,7 @@ import { must } from "../src/must.ts";
 import { git, isolateHome, makeUpstream, noJj, type Upstream } from "./helpers.ts";
 import { FAKE_ADAPTER_MODULE, startStack } from "./stack.ts";
 
-// `workerd cleanup <task-id>` against a real daemon data directory: task A finishes, task B hangs (its session stays running).
+// `workspaced cleanup <task-id>` against a real daemon data directory: task A finishes, task B hangs (its session stays running).
 
 setDefaultTimeout(60_000);
 const cleanup: (() => void | Promise<void>)[] = [];

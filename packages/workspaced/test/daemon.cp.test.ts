@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, te
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startHarness, type Harness } from "@nirvana/control-plane/test-utils";
+import { startHarness, type Harness } from "@nirvana/nirvanad/test-utils";
 import { createWorkspaceManager, mirrorPath, workerDir } from "../src/index.ts";
 import { boot, prompt, reapAndRemove, type Booted, type BootOptions } from "./daemon-utils.ts";
 import { git, isolateHome, makeUpstream, noGit, noJj, type Upstream } from "./helpers.ts";

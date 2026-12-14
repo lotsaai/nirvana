@@ -6,13 +6,13 @@ import { must } from "../src/must.ts";
 import { reapAndRemove } from "./daemon-utils.ts";
 import { waitFor } from "./utils.ts";
 
-// A whole nirvana on temp directories, as separate processes: the control plane (`main.ts`), one daemon (`workerd`)
+// A whole nirvana on temp directories, as separate processes: nirvanad (`main.ts`), one daemon (`workspaced`)
 // and the `nirvana` CLI, talking over loopback. Used by the end-to-end test and by `bun run demo`.
 
 const ROOT = join(import.meta.dir, "../../..");
-const CP_MAIN = join(ROOT, "packages/control-plane/src/main.ts");
-const CLI = join(ROOT, "packages/control-plane/src/cli.ts");
-const WORKERD = join(ROOT, "packages/workerd/src/main.ts");
+const CP_MAIN = join(ROOT, "packages/nirvanad/src/main.ts");
+const CLI = join(ROOT, "packages/nirvanad/src/cli.ts");
+const WORKSPACED = join(ROOT, "packages/workspaced/src/main.ts");
 export const FAKE_ADAPTER_MODULE = `${join(import.meta.dir, "fake-adapter.ts")}#default`;
 export const WORKER_NAME = "w1";
 
@@ -85,7 +85,7 @@ export async function startStack(o: StackOptions) {
     env: { ...base, NIRVANA_ADMIN_TOKEN: adminToken, NIRVANA_DATA_DIR: dataDir, NIRVANA_PORT: "0" },
     stdin: "ignore",
     stdout: "pipe",
-    stderr: Bun.file(join(o.dir, "control-plane.err")),
+    stderr: Bun.file(join(o.dir, "nirvanad.err")),
   });
   let daemon: ReturnType<typeof Bun.spawn> | undefined;
   const stop = async () => {
@@ -100,9 +100,7 @@ export async function startStack(o: StackOptions) {
     rmSync(o.dir, { recursive: true, force: true });
   };
   try {
-    const url = await controlPlaneUrl(cp.stdout, cp.exited, o.startupMs ?? 20_000, () =>
-      readFileSync(join(o.dir, "control-plane.err"), "utf8"),
-    );
+    const url = await controlPlaneUrl(cp.stdout, cp.exited, o.startupMs ?? 20_000, () => readFileSync(join(o.dir, "nirvanad.err"), "utf8"));
 
     const cli = (args: string[]) => exec([process.execPath, CLI, ...args], { ...base, NIRVANA_URL: url, NIRVANA_ADMIN_TOKEN: adminToken });
     const json = async (args: string[]): Promise<Line> => {
@@ -118,7 +116,7 @@ export async function startStack(o: StackOptions) {
       NIRVANA_WORKER_NAME: WORKER_NAME,
       NIRVANA_DATA_DIR: dataDir,
     };
-    daemon = Bun.spawn([process.execPath, WORKERD], {
+    daemon = Bun.spawn([process.execPath, WORKSPACED], {
       env: {
         ...workerEnv,
         NIRVANA_WORKER_TOKEN: added.token as string,
@@ -199,8 +197,8 @@ export async function startStack(o: StackOptions) {
       },
       /** The daemon's mirror directory root: `agent/<task-id>` lives in the bare repository below it. */
       mirrorsDir: join(dataDir, `worker-${WORKER_NAME}`, "mirrors"),
-      /** `workerd cleanup <task-id>` against this daemon's data directory. */
-      cleanup: (taskId: string): Promise<Run> => exec([process.execPath, WORKERD, "cleanup", taskId], workerEnv),
+      /** `workspaced cleanup <task-id>` against this daemon's data directory. */
+      cleanup: (taskId: string): Promise<Run> => exec([process.execPath, WORKSPACED, "cleanup", taskId], workerEnv),
       daemonLog,
       stop,
     };

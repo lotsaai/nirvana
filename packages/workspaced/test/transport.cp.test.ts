@@ -1,10 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { startHarness, type Harness } from "@nirvana/control-plane/test-utils";
+import { startHarness, type Harness } from "@nirvana/nirvanad/test-utils";
 import { MAX_STRING_BYTES, type Json } from "@nirvana/protocol";
 import { canary, logLine, makeDaemon, waitFor, type Daemon } from "./utils.ts";
 import { must } from "../src/must.ts";
 
-// The daemon's transport against the real control-plane server from PR2 (real WebSocket on loopback, real control.db).
+// The daemon's transport against the real nirvanad server from PR2 (real WebSocket on loopback, real control.db).
 
 const cleanup: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -51,7 +51,7 @@ test("offer -> claim -> open -> tailed events -> result: the transcript is reada
   // the supervisor's part (PR4b): workspace ready, child running
   d.setRunning(row.id);
   await waitFor(() => must(d.store.get(row.id), "the session").opened, "session_open");
-  expect(must(cpSession(h, row.id), "the control-plane session").status).toBe("running");
+  expect(must(cpSession(h, row.id), "the nirvanad session").status).toBe("running");
   expect(cpTask(h, taskId)).toBe("running");
 
   for (let i = 1; i <= 120; i++) logLine(row.dir, "assistant_text", { i });
@@ -62,7 +62,7 @@ test("offer -> claim -> open -> tailed events -> result: the transcript is reada
   d.outbox.enqueueResult(row.id, { status: "completed", summary: "done" });
   await waitFor(() => must(d.store.get(row.id), "the session").state === "closed", "the session to close");
   expect(cpTask(h, taskId)).toBe("done");
-  expect(must(cpSession(h, row.id), "the control-plane session").status).toBe("completed");
+  expect(must(cpSession(h, row.id), "the nirvanad session").status).toBe("completed");
   const events = await transcript(h, row.id);
   expect(events).toHaveLength(121);
   expect(events.at(-1)).toMatchObject({ seq: 121, type: "result", payload: { status: "completed" } });
@@ -170,7 +170,7 @@ test("#7 an admin cancel interrupts the running session: outbox dropped and the 
   await waitFor(() => must(d.store.get(row.id), "the session").state === "interrupted", "interrupted");
   expect(hooked).toEqual([[row.id, "cancelled"]]);
   expect(d.outbox.count(row.id)).toBe(0);
-  expect(must(cpSession(h, row.id), "the control-plane session").status).toBe("aborted");
+  expect(must(cpSession(h, row.id), "the nirvanad session").status).toBe("aborted");
 });
 
 test("#7 a swept lease: the next write is rejected and the session is interrupted (the stale-writer cut-off)", async () => {
@@ -186,7 +186,7 @@ test("#7 a swept lease: the next write is rejected and the session is interrupte
   t += 10_000; // the lease expires on the server's clock; the sweeper releases it and the session
   h.server.tick();
   expect(cpTask(h, taskId)).toBe("queued");
-  expect(must(cpSession(h, row.id), "the control-plane session").status).toBe("interrupted");
+  expect(must(cpSession(h, row.id), "the nirvanad session").status).toBe("interrupted");
   // the daemon only finds out through a rejected write
   logLine(row.dir, "late", {});
   d.tail.drain(row.id);

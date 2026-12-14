@@ -24,8 +24,8 @@ const missing = {
   pi: existsSync(piLogin) ? undefined : `log in with the Pi CLI (${piLogin} is missing)`,
 };
 if (INTEGRATION) {
-  for (const [runner, why] of Object.entries(missing)) if (why) console.warn(`workerd ${runner} end-to-end skipped: ${why}`);
-  if (noJj) console.warn(`workerd real-agent end-to-end skipped: ${noJj}`);
+  for (const [runner, why] of Object.entries(missing)) if (why) console.warn(`workspaced ${runner} end-to-end skipped: ${why}`);
+  if (noJj) console.warn(`workspaced real-agent end-to-end skipped: ${noJj}`);
 }
 
 const cleanup: (() => void | Promise<void>)[] = [];

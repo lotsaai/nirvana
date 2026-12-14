@@ -1,4 +1,4 @@
-// `bun run demo`: a control plane and a daemon on temp directories with the fake adapter; a task goes in through the
+// `bun run demo`: nirvanad and a daemon (`workspaced`) on temp directories with the fake adapter; a task goes in through the
 // `nirvana` CLI, the transcript and the resulting branch come out, then everything is stopped and removed.
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,7 +23,7 @@ try {
     testAdapter: FAKE_ADAPTER_MODULE,
     home: process.env.HOME,
   });
-  console.log(`control plane ${stack.url}, worker ${WORKER_NAME} (fake adapter, temp dirs)`);
+  console.log(`nirvanad ${stack.url}, worker ${WORKER_NAME} (fake adapter, temp dirs)`);
   const taskId = await stack.createTask({
     title: "demo",
     repo: upstream.bare,

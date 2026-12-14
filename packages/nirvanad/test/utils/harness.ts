@@ -9,7 +9,7 @@ import { FakeWorker, type FakeWorkerOptions } from "./fake-worker.ts";
 
 export const randomToken = () => crypto.randomUUID() + crypto.randomUUID();
 
-/** A control plane on a free loopback port with a temp control.db, an admin client, and helpers to add workers. */
+/** nirvanad (the control plane) on a free loopback port with a temp control.db, an admin client, and helpers to add workers. */
 export async function startHarness(o: Partial<Omit<ServerOptions, "db">> & { dbPath?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "nirvana-srv-"));
   const { sqlite, db } = openControlDb(o.dbPath ?? join(dir, "control.db"), { migrate: true });
