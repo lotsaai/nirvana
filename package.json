@@ -11,7 +11,8 @@
     "test:integration": "NIRVANA_INTEGRATION=1 bun test packages/agents/test/integration",
     "db:generate": "bun run --cwd packages/db generate && bun run --cwd packages/workerd generate",
     "serve": "bun packages/control-plane/src/main.ts",
-    "nirvana": "bun packages/control-plane/src/cli.ts"
+    "nirvana": "bun packages/control-plane/src/cli.ts",
+    "workerd": "bun packages/workerd/src/main.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",

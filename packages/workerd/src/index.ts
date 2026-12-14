@@ -18,3 +18,7 @@ export {
   type WorkspaceManager,
   type WorkspaceManagerOptions,
 } from "./workspaces.ts";
+export { CHILD_PID_FILE, RESULT_FILE, SPEC_FILE, isUsableIdentity, leaderStatus, readChildIdentity, readProcStat, type ChildIdentity } from "./identity.ts";
+export { QUESTION_SUMMARY, publishIdentity, runChild, toResult, writeFileAtomic, type AdapterChoice, type ChildSpec } from "./session-child.ts";
+export { DEFAULT_SUPERVISOR_TIMING, createSupervisor, type FaultPoint, type Faults, type Supervisor, type SupervisorOptions, type SupervisorTiming } from "./supervisor.ts";
+export { acquireDataLock, createDaemon, type Daemon, type DaemonOptions } from "./daemon.ts";
