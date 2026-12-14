@@ -24,8 +24,20 @@ The transport side (worker.db, `src/schema.ts`; migration generated with `bun ru
   complete line and advances `log_offset` in the same transaction; a partial last line waits.
 - `createTransport`: reconnect loop, hello/hello_ok (the server's cursors are the truth), offer -> claim -> journal,
   adoption from `hello_ok.leases`, decline of a task with a retained local session, lease renewal, `session_open` before
-  pumping, batches (100 events / 512 KiB, 500 in flight), the stall rule, terminal reconciliation. The supervisor (next PR)
-  plugs in through `hooks.onSession` / `hooks.onInterrupt` and moves a session's state with `store.update` + `transport.kick`.
+  pumping, batches (100 events / 512 KiB, 500 in flight), the stall rule, terminal reconciliation. The supervisor plugs in
+  through `hooks.onSession` / `hooks.onInterrupt` and moves a session's state with `store.update` + `transport.kick`.
+
+The daemon (`bun run workerd`; environment as in `loadConfig`; add the variable that holds the agent's credential, e.g.
+`CLAUDE_CODE_OAUTH_TOKEN`, to `NIRVANA_CREDENTIAL_ENV` so the session child gets it):
+
+- `createSupervisor`: claimed -> preparing (workspace) -> spawning -> running -> settled; the recovery table at start; the
+  settle path (drain, result.json, quiesce the group, checkpoint, queue the result in one transaction); a lost lease
+  kills the identified group.
+- `session-child.ts <dir>`: one per session, detached. Publishes its identity by `link()`, appends `events.jsonl`,
+  writes `result.json`; its environment is PATH, HOME and the credential variables, never the worker token. An adapter
+  run that settles `waiting` becomes a `failed` result (answers are M4).
+- `NIRVANA_TEST_ADAPTER=<module>#<export>` runs a fake adapter in every child (tests only). `bun run test:m3` runs the M3
+  check 20 times in a row (`bun packages/workerd/test/repeat.ts <N> <file>` for another count).
 
 Tests need real git (and jj for the jj driver) and skip with a warning without them. They are offline: upstreams are
 local bare repositories and nothing is pushed anywhere.
