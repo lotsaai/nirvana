@@ -1,6 +1,6 @@
 import { eq, ne, and, notInArray, asc } from "drizzle-orm";
 import { newId } from "@nirvana/protocol";
-import { IMMEDIATE, type WorkerDb } from "./db.ts";
+import { IMMEDIATE, type WorkerDb, type WorkerTx } from "./db.ts";
 import { FINAL_STATES, sessions, type SessionState } from "./schema.ts";
 import type { Runner } from "./config.ts";
 
@@ -53,6 +53,13 @@ export function createSessionStore(db: WorkerDb, now: Clock = Date.now) {
           .get();
         return { row, created: true };
       }, IMMEDIATE);
+    },
+    /**
+     * The session's process group is known to be quiescent: forget it, so nothing ever signals the number again
+     * (and `cleanup` no longer sees a group). Works in any state, a final one included, inside `tx` if given.
+     */
+    clearGroup(id: string, tx?: WorkerTx): void {
+      (tx ?? db).update(sessions).set({ pgid: null, updatedAt: now() }).where(eq(sessions.id, id)).run();
     },
     /** Change columns of a non-final session (never resurrects a `closed`/`interrupted` one). */
     update(id: string, patch: Partial<Omit<typeof sessions.$inferInsert, "id" | "leaseId" | "createdAt">>): SessionRow | null {

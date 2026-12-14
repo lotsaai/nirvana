@@ -52,6 +52,7 @@
       "name": "@nirvana/workerd",
       "version": "0.0.0",
       "dependencies": {
+        "@nirvana/agents": "workspace:*",
         "@nirvana/db": "workspace:*",
         "@nirvana/protocol": "workspace:*",
         "@nirvana/workspace": "workspace:*",
