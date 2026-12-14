@@ -28,7 +28,7 @@ export type DaemonOptions = {
 
 /**
  * The daemon's parts wired together: worker.db (this process is its one migrator), the session store, the `enqueue`
- * boundary, the log tail, the supervisor and the control-plane transport. `start` recovers every local session
+ * boundary, the log tail, the supervisor and the nirvanad transport. `start` recovers every local session
  * before it connects; `stop` leaves the children running.
  */
 export function createDaemon(o: DaemonOptions) {

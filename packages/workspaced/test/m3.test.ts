@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Json } from "@nirvana/protocol";
 import { openControlDb } from "@nirvana/db";
-import { AdminClient, createControlServer } from "@nirvana/control-plane";
+import { AdminClient, createControlServer } from "@nirvana/nirvanad";
 import { prompt, reapAndRemove, sessionDirs } from "./daemon-utils.ts";
 import { isolateHome, makeUpstream, noGit, type Upstream } from "./helpers.ts";
 import { waitFor } from "./utils.ts";

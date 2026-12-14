@@ -7,12 +7,12 @@ import { jjUnsupportedReason, probeTools, run, runChecked, safeEnv } from "@nirv
 const tools = await probeTools();
 export const noGit = tools.git === null ? "git is missing" : undefined;
 export const noJj = noGit ?? jjUnsupportedReason(tools);
-if (noGit) console.warn(`workerd git tests skipped: ${noGit}`);
-else if (noJj) console.warn(`workerd jj tests skipped: ${noJj}`);
+if (noGit) console.warn(`workspaced git tests skipped: ${noGit}`);
+else if (noJj) console.warn(`workspaced jj tests skipped: ${noJj}`);
 
 /** Isolate the process from the developer's git/jj configuration: HOME is an empty directory. */
 export async function isolateHome(): Promise<{ dir: string; restore: () => Promise<void> }> {
-  const dir = await mkdtemp(join(tmpdir(), "nirvana-workerd-test-"));
+  const dir = await mkdtemp(join(tmpdir(), "nirvana-workspaced-test-"));
   await mkdir(join(dir, "home"), { recursive: true });
   const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
   process.env.HOME = join(dir, "home");

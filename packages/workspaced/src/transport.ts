@@ -271,7 +271,7 @@ export function createTransport(opts: TransportOptions) {
     for (const l of leases) {
       if (store.byLease(l.lease_id)) continue;
       if (l.session_id !== null) {
-        log(`lease ${l.lease_id} has a control-plane session this worker has no record of: not adopting it`);
+        log(`lease ${l.lease_id} has a nirvanad session this worker has no record of: not adopting it`);
         continue;
       }
       journal({ leaseId: l.lease_id, taskId: l.task_id, task: l.task });

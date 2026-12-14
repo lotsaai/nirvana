@@ -1,5 +1,5 @@
 {
-  "name": "@nirvana/workerd",
+  "name": "@nirvana/workspaced",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -17,7 +17,7 @@
     "drizzle-orm": "0.45.4"
   },
   "devDependencies": {
-    "@nirvana/control-plane": "workspace:*",
+    "@nirvana/nirvanad": "workspace:*",
     "drizzle-kit": "0.31.11"
   }
 }

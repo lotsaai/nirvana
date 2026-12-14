@@ -1,10 +1,10 @@
 export {}; // a module, so top-level await type-checks
-// Run a test file N times in a row and report: `bun packages/workerd/test/repeat.ts <N> <test file>` (the `test:m3` script).
+// Run a test file N times in a row and report: `bun packages/workspaced/test/repeat.ts <N> <test file>` (the `test:m3` script).
 // Exit code 0 only if every run passed.
 const n = Number(process.argv[2]);
 const file = process.argv[3];
 if (!Number.isInteger(n) || n < 1 || !file) {
-  console.error("usage: bun packages/workerd/test/repeat.ts <N> <test file>");
+  console.error("usage: bun packages/workspaced/test/repeat.ts <N> <test file>");
   process.exit(2);
 }
 let passed = 0;

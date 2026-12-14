@@ -33,7 +33,7 @@ const csv = (s: string | undefined): string[] =>
     .map((x) => x.trim())
     .filter((x) => x !== "");
 
-/** Where a worker's data lives: all that the commands that never connect (`workerd cleanup`) need. */
+/** Where a worker's data lives: all that the commands that never connect (`workspaced cleanup`) need. */
 export type WorkerLocation = Pick<WorkerdConfig, "name" | "dataDir">;
 
 /** NIRVANA_WORKER_NAME (required) and NIRVANA_DATA_DIR (default ./.data), validated as the daemon does. */

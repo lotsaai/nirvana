@@ -66,7 +66,7 @@ export function makeDaemon(o: {
   createSocket?: Parameters<typeof createTransport>[0]["createSocket"];
   logs?: string[];
 }) {
-  const dir = o.dir ?? mkdtempSync(join(tmpdir(), "nirvana-workerd-"));
+  const dir = o.dir ?? mkdtempSync(join(tmpdir(), "nirvana-workspaced-"));
   const config = testConfig({ dataDir: dir, cpUrl: o.cpUrl, ...o.config });
   mkdirSync(join(dir, `worker-${config.name}`), { recursive: true });
   const { sqlite, db } = openWorkerDb(join(dir, `worker-${config.name}`, "worker.db"), { migrate: true });

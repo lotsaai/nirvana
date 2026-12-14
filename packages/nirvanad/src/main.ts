@@ -4,7 +4,7 @@ import { openControlDb } from "@nirvana/db";
 import { MAX_TOKEN_CHARS } from "@nirvana/protocol";
 import { createControlServer } from "./server.ts";
 
-// The control plane process: migrate control.db, listen on 127.0.0.1, sweep. Configuration is environment only:
+// nirvanad, the control plane process: migrate control.db, listen on 127.0.0.1, sweep. Configuration is environment only:
 //   NIRVANA_ADMIN_TOKEN   required; the admin token (never logged)
 //   NIRVANA_DATA_DIR      default ./.data (control.db lives here)
 //   NIRVANA_PORT          default 7878; 0 picks a free port
