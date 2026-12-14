@@ -54,8 +54,14 @@
       "name": "@nirvana/workerd",
       "version": "0.0.0",
       "dependencies": {
+        "@nirvana/db": "workspace:*",
         "@nirvana/protocol": "workspace:*",
         "@nirvana/workspace": "workspace:*",
+        "drizzle-orm": "0.45.4",
+      },
+      "devDependencies": {
+        "@nirvana/control-plane": "workspace:*",
+        "drizzle-kit": "0.31.11",
       },
     },
     "packages/workspace": {

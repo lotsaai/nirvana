@@ -6,8 +6,17 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "scripts": {
+    "generate": "drizzle-kit generate --name init"
+  },
   "dependencies": {
+    "@nirvana/db": "workspace:*",
     "@nirvana/protocol": "workspace:*",
-    "@nirvana/workspace": "workspace:*"
+    "@nirvana/workspace": "workspace:*",
+    "drizzle-orm": "0.45.4"
+  },
+  "devDependencies": {
+    "@nirvana/control-plane": "workspace:*",
+    "drizzle-kit": "0.31.11"
   }
 }
