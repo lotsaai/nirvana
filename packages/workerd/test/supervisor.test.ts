@@ -267,7 +267,8 @@ describe("#3 the group is quiescent before any result is queued", () => {
   test("a group the quiesce routine refuses (init's, ours) is never signalled and counts as not quiescent", async () => {
     const s = setup();
     const d = s.boot({ workspaces: s.workspaces });
-    for (const bad of [0, 1, -5, process.pid]) {
+    const ourGroup = readProcStat(process.pid)!.pgrp; // not process.pid: the test runner need not lead its group
+    for (const bad of [0, 1, -5, ourGroup]) {
       // the identity file itself is refused for these values; the routine refuses them too
       await expect(quiesceGroup(bad)).rejects.toThrow(/refusing/);
     }
