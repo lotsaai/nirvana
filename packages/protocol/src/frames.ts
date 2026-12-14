@@ -93,7 +93,7 @@ export const WorkerFrame = z.discriminatedUnion("t", [
   }),
   z.strictObject({ t: z.literal("decline"), task_id: id, reason: text(500) }),
 ]);
-export type WorkerFrame = z.infer<typeof WorkerFrame>;
+export type WorkerMessage = z.infer<typeof WorkerFrame>;
 
 // ---- admin -> control plane (after hello)
 
@@ -153,14 +153,14 @@ export const AdminFrame = z.discriminatedUnion("t", [
     })
     .refine(oneTarget, "exactly one of task_id and session_id"),
 ]);
-export type AdminFrame = z.infer<typeof AdminFrame>;
+export type AdminMessage = z.infer<typeof AdminFrame>;
 
 export const WORKER_FRAME_TYPES: ReadonlySet<string> = new Set(WorkerFrame.def.options.map((o) => o.shape.t.value));
 export const ADMIN_FRAME_TYPES: ReadonlySet<string> = new Set(AdminFrame.def.options.map((o) => o.shape.t.value));
 
 // ---- control plane -> client. Clients parse leniently: unknown extra fields pass through.
 
-const TaskSpec = z.looseObject({
+const TaskSpecSchema = z.looseObject({
   id,
   title: z.string(),
   prompt: z.string(),
@@ -168,7 +168,7 @@ const TaskSpec = z.looseObject({
   base_ref: z.string(),
   runner: TASK_RUNNER,
 });
-export type TaskSpec = z.infer<typeof TaskSpec>;
+export type TaskSpec = z.infer<typeof TaskSpecSchema>;
 
 export const ServerFrame = z.discriminatedUnion("t", [
   z.looseObject({
@@ -184,7 +184,7 @@ export const ServerFrame = z.discriminatedUnion("t", [
           task_id: id,
           session_id: id.nullable(),
           expires_at: z.number(),
-          task: TaskSpec,
+          task: TaskSpecSchema,
         }),
       )
       .optional(),
@@ -212,7 +212,7 @@ export const ServerFrame = z.discriminatedUnion("t", [
   z.looseObject({ t: z.literal("follow_end"), session_id: id, reason: z.string() }),
   z.looseObject({ t: z.literal("error"), reason: z.string(), detail: z.string().optional(), rid: id.optional() }),
 ]);
-export type ServerFrame = z.infer<typeof ServerFrame>;
+export type ServerMessage = z.infer<typeof ServerFrame>;
 
 /** The terminal item of a session: type `result`, always the last seq. */
 export const ResultPayload = z.looseObject({ status: z.enum(["completed", "failed", "aborted"]) });

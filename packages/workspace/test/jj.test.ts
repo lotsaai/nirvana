@@ -209,7 +209,10 @@ describe.skipIf(!!unsupported)("jj driver: hub initialization is serialized (tri
     await rm(hub, { recursive: true, force: true });
     await mkdir(`${hub}.lock`);
     let done = false;
-    const pending = probeDriver.create(`${probeDriver.id}-held`).then((w) => ((done = true), w));
+    const pending = probeDriver.create(`${probeDriver.id}-held`).then((w) => {
+      done = true;
+      return w;
+    });
     await Bun.sleep(400);
     expect(done).toBe(false); // still waiting on the lock
     expect(existsSync(hub)).toBe(false);

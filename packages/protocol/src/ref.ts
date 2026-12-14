@@ -6,7 +6,8 @@
 export function checkRefFormat(name: string): boolean {
   if (name === "" || name === "@") return false;
   // Control characters (incl. space and DEL) and the characters git reserves for revision syntax and globbing.
-  if (/[\x00-\x20\x7f~^:?*[\\]/u.test(name)) return false;
+  if (/[~^:?*[\\]/u.test(name)) return false;
+  for (const ch of name) if (ch <= " " || ch === "\x7f") return false;
   if (name.includes("..") || name.includes("@{") || name.includes("//")) return false;
   if (name.endsWith("/") || name.endsWith(".")) return false;
   // Every component: non-empty, no leading `.`, no `.lock` suffix.

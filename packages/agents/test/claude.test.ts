@@ -251,7 +251,10 @@ describe("claude adapter", () => {
       let h: any;
       const adapter = createClaudeAdapter({
         oauthToken: () => undefined,
-        queryFn: (args) => ((h = args.options.hooks!.PreToolUse![0]!.hooks[0]!), (async function* () {})()),
+        queryFn: (args) => {
+          h = args.options.hooks!.PreToolUse![0]!.hooks[0]!;
+          return (async function* () {})();
+        },
       });
       const run = answer ? adapter.resume({ agent: "claude", sessionId: "s", cwd: dir }, spec, ws, { answer }) : adapter.start(spec, ws);
       return run.result().then(() =>

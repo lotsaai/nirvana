@@ -34,7 +34,15 @@ test("the clock is read once per op", () => {
   const w = addWorker(db);
   const t = addTask(db);
   let reads = 0;
-  const c = claim(db, { taskId: t, workerId: w, ttlMs: 1000, now: () => (reads++, 7) });
+  const c = claim(db, {
+    taskId: t,
+    workerId: w,
+    ttlMs: 1000,
+    now: () => {
+      reads++;
+      return 7;
+    },
+  });
   expect(reads).toBe(1);
   expect(c).toMatchObject({ ok: true, expiresAt: 1007 });
 });

@@ -1,7 +1,7 @@
-import { ServerFrame, newId } from "@nirvana/protocol";
+import { ServerFrame, newId, type ServerMessage } from "@nirvana/protocol";
 
 type Res = { t: "res"; rid: string; ok: boolean; reason?: string; [k: string]: unknown };
-type Listener = (f: ServerFrame) => void;
+type Listener = (f: ServerMessage) => void;
 
 /** A thin admin client: one authenticated socket, request/response by `rid`, plus pushed `event` and `follow_end` frames. */
 export class AdminClient {

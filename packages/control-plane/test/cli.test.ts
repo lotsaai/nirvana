@@ -30,7 +30,10 @@ async function startMain(env: Record<string, string> = {}, dir = mkdtempSync(joi
   };
   let seen!: () => void;
   const listening = new Promise<void>((r) => (seen = r));
-  const outDone = drain(proc.stdout, (t) => ((out += t), /listening ws:\/\/\S+\n/u.test(out) && seen()));
+  const outDone = drain(proc.stdout, (t) => {
+    out += t;
+    return /listening ws:\/\/\S+\n/u.test(out) && seen();
+  });
   const errDone = drain(proc.stderr, (t) => (err += t));
   void proc.exited.then(() => seen());
   await listening;

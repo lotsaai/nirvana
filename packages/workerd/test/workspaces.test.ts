@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { reconstructWorkspace, type JjWorkspace, type Workspace } from "@nirvana/workspace";
-import { createWorkspaceManager, liveGroupMembers, mirrorPath, type WorkspaceManager } from "../src/index.ts";
+import { createWorkspaceManager, liveGroupMembers, mirrorPath } from "../src/index.ts";
 import { git, isolateHome, makeUpstream, noGit, noJj, refs, until, type Upstream } from "./helpers.ts";
 
 setDefaultTimeout(60_000);

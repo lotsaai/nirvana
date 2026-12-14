@@ -167,7 +167,7 @@ describe("PiAdapter (faux model)", () => {
     expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("SECRETPROBE");
     t.core.setResponses([
       fauxAssistantMessage([
-        fauxToolCall("bash", { command: 'echo "T=${CLAUDE_CODE_OAUTH_TOKEN:-unset} X=${NIRVANA_EXTRA:-unset}"; env' }),
+        fauxToolCall("bash", { command: `echo "T=\${CLAUDE_CODE_OAUTH_TOKEN:-unset} X=\${NIRVANA_EXTRA:-unset}"; env` }),
       ]),
       fauxAssistantMessage("checked"),
     ]);

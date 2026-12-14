@@ -1,7 +1,7 @@
-import type { ServerFrame } from "@nirvana/protocol";
+import type { ServerMessage } from "@nirvana/protocol";
 import { newId } from "@nirvana/protocol";
 
-type Frame = ServerFrame & Record<string, any>;
+type Frame = ServerMessage & Record<string, any>;
 export type Res = Frame & { t: "res"; ok: boolean };
 
 export type FakeWorkerOptions = {
@@ -88,7 +88,13 @@ export class FakeWorker {
         () => reject(new Error(`timed out waiting for ${what}; inbox: ${JSON.stringify(this.inbox).slice(0, 500)}`)),
         this.o.timeoutMs ?? 10_000,
       );
-      this.waiters.push({ pred, resolve: (f) => (clearTimeout(timer), resolve(f)) });
+      this.waiters.push({
+        pred,
+        resolve: (f) => {
+          clearTimeout(timer);
+          resolve(f);
+        },
+      });
     });
   }
   nextOfType = (t: string) => this.next((f) => f.t === t, t);

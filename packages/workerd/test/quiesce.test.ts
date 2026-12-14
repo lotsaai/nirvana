@@ -9,7 +9,7 @@ import { until } from "./helpers.ts";
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
-    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.startsWith("Z") ? false : true;
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.startsWith("Z") === false;
   } catch {
     return false;
   }

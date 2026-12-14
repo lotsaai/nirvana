@@ -21,7 +21,7 @@ export type FailReason =
 
 /** Expected outcomes are values, never exceptions. */
 export type Fail = { ok: false; reason: FailReason; detail?: string };
-export type Ok<T = {}> = { ok: true; replay?: boolean } & T;
+export type Ok<T extends object = object> = { ok: true; replay?: boolean } & T;
 
 /**
  * Time source for an op. Ops read it once, inside the transaction after BEGIN IMMEDIATE has taken the write lock,

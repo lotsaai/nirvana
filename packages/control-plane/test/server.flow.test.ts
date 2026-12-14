@@ -32,7 +32,7 @@ describe("claim", () => {
       const taskId = await h.createTask();
       const results = await Promise.all(ws.map((w) => w.claim(taskId)));
       expect(results.filter((r) => r.ok)).toHaveLength(1);
-      expect(results.filter((r) => !r.ok).map((r) => r.reason)).toEqual(Array(7).fill("not_queued"));
+      expect(results.filter((r) => !r.ok).map((r) => r.reason)).toEqual(Array.from({ length: 7 }, () => "not_queued"));
       expect(h.db.select().from(leases).where(eq(leases.taskId, taskId)).all()).toHaveLength(1);
       const win = results.find((r) => r.ok)!;
       expect(win.task).toMatchObject({ id: taskId, prompt: "do it", repo: "/repo", base_ref: "main" });

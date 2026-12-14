@@ -139,7 +139,7 @@ export function createControlServer(opts: ServerOptions) {
     const set = followers.get(sessionId);
     if (!set?.size) return;
     const session = getSession(db, sessionId);
-    for (const f of [...set]) {
+    for (const f of Array.from(set)) {
       for (;;) {
         const rows = readTranscript(db, { sessionId, afterSeq: f.sent, limit: 200 });
         for (const e of rows) {
@@ -497,7 +497,7 @@ export function createControlServer(opts: ServerOptions) {
         const c = ws.data;
         clearTimeout(c.authTimer);
         conns.delete(c);
-        for (const f of [...c.followers]) drop(f);
+        for (const f of Array.from(c.followers)) drop(f);
         // Only the current socket of a worker changes its presence; a superseded socket's close is ignored.
         if (c.role === "worker" && current.get(c.workerId!) === c) {
           current.delete(c.workerId!);
