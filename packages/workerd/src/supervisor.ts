@@ -217,7 +217,13 @@ export function createSupervisor(o: SupervisorOptions) {
           recover: row.state === "preparing" && (attempt > 0 || recovered.has(row.id)),
         });
         await fault("prepared", row.id);
-        store.update(row.id, { workspace: { ...workspace, baseRef: base.ref ?? base.commit }, state: "spawning" });
+        const made = { ...workspace, baseRef: base.ref ?? base.commit };
+        if (!store.update(row.id, { workspace: made, state: "spawning" })) {
+          // the lease was lost while the workspace was being made: the row is final, but the workspace is on disk
+          // and the explicit cleanup can only find it through the row
+          store.recordWorkspace(row.id, made);
+          return;
+        }
         kick(row.id);
         return;
       } catch (e) {
