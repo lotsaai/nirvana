@@ -215,7 +215,7 @@ describe("claude adapter", () => {
       ws,
     );
     await collect(run);
-    expect(fake.calls[0]!.options.env!.NIRVANA_SESSION_ID).toBe("session-abc");
+    expect(fake.calls[0]?.options.env?.NIRVANA_SESSION_ID).toBe("session-abc");
   });
 
   test("the first prompt is delivered as a user message on the input stream", async () => {

@@ -1,6 +1,6 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentAdapter, AgentEventEnvelope, AgentRun, ResultEnvelope, SessionSpec } from "@nirvana/agents";
+import type { AgentAdapter, AgentEvent, AgentEventEnvelope, AgentRun, ResultEnvelope, SessionSpec } from "@nirvana/agents";
 import type { Workspace } from "@nirvana/workspace";
 
 /**
@@ -40,7 +40,11 @@ export default function create(spec: SessionSpec): AgentAdapter {
     start(s: SessionSpec, ws: Workspace): AgentRun {
       let resolveResult!: (r: ResultEnvelope) => void;
       const done = new Promise<ResultEnvelope>((r) => (resolveResult = r));
-      const ev = (i: number, event: Record<string, unknown>): AgentEventEnvelope => ({ seq: i, ts: new Date().toISOString(), event: event as never });
+      const ev = (i: number, event: AgentEvent & { i?: number; pid?: number }): AgentEventEnvelope => ({
+        seq: i,
+        ts: new Date().toISOString(),
+        event,
+      });
       async function* events(): AsyncGenerator<AgentEventEnvelope> {
         if (cfg.startsLog) appendFileSync(cfg.startsLog, `${process.pid}\n`);
         let n = 0;
@@ -75,11 +79,26 @@ export default function create(spec: SessionSpec): AgentAdapter {
         if (cfg.mode === "ask") {
           yield ev(++n, { type: "question", questionId: "q1", text: "which one?" });
           yield ev(++n, { type: "settled", status: "waiting" });
-          resolveResult({ agent: "claude", taskId: s.taskId, status: "waiting", summary: "waiting", usage, handle, question: { questionId: "q1", text: "which one?" } });
+          resolveResult({
+            agent: "claude",
+            taskId: s.taskId,
+            status: "waiting",
+            summary: "waiting",
+            usage,
+            handle,
+            question: { questionId: "q1", text: "which one?" },
+          });
           return;
         }
         yield ev(++n, { type: "settled", status: "completed", summary: "done" });
-        resolveResult({ agent: "claude", taskId: s.taskId, status: "completed", summary: cfg.echoEnv ? `done ${echoes}` : "done", usage, handle });
+        resolveResult({
+          agent: "claude",
+          taskId: s.taskId,
+          status: "completed",
+          summary: cfg.echoEnv ? `done ${echoes}` : "done",
+          usage,
+          handle,
+        });
       }
       return { events: events(), steer: async () => {}, abort: async () => {}, result: () => done };
     },

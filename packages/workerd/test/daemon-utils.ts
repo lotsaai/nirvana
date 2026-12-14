@@ -1,7 +1,15 @@
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Workspace } from "@nirvana/workspace";
-import { createDaemon, leaderStatus, quiesceGroup, readChildIdentity, type DaemonOptions, type SupervisorOptions, type WorkerdConfig } from "../src/index.ts";
+import {
+  createDaemon,
+  leaderStatus,
+  quiesceGroup,
+  readChildIdentity,
+  type DaemonOptions,
+  type SupervisorOptions,
+  type WorkerdConfig,
+} from "../src/index.ts";
 import type { FakeConfig } from "./fake-adapter.ts";
 import { FAST, testConfig } from "./utils.ts";
 import type { Timing } from "../src/index.ts";
@@ -26,7 +34,14 @@ export function fakeWorkspaces(root: string) {
       }
       const path = join(root, "ws", i.taskId);
       mkdirSync(path, { recursive: true });
-      const workspace: Workspace = { driver: "worktree", taskId: i.taskId, path, branch: `agent/${i.taskId}`, repoPath: i.repo, baseSha: "a".repeat(40) };
+      const workspace: Workspace = {
+        driver: "worktree",
+        taskId: i.taskId,
+        path,
+        branch: `agent/${i.taskId}`,
+        repoPath: i.repo,
+        baseSha: "a".repeat(40),
+      };
       return { workspace, base: { commit: "a".repeat(40), ref: i.baseRef } };
     },
     async checkpoint(ws: Workspace) {
@@ -70,7 +85,8 @@ export function boot(o: BootOptions) {
     log: (m) => void logs.push(m),
   });
   return {
-    ...daemon, logs,
+    ...daemon,
+    logs,
     /** Stop everything in this process without any cleanup of the sessions (children keep running, drivers stay frozen). */
     async crash() {
       await daemon.transport.stop();

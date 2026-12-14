@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Json } from "@nirvana/protocol";
 
 export const CHILD_PID_FILE = "child.pid";
 export const RESULT_FILE = "result.json";
@@ -33,19 +34,24 @@ export function readProcStat(pid: number): ProcStat | null {
  * An identity is usable only if it can never name "every process" or init's group, and the child leads its own group
  * (pid == pgid): the reuse argument in `leaderStatus` depends on that.
  */
-export function isUsableIdentity(x: unknown): x is ChildIdentity {
-  if (x === null || typeof x !== "object") return false;
-  const { pid, pgid, pid_start } = x as Record<string, unknown>;
+export function isUsableIdentity(x: Json): x is ChildIdentity {
+  if (x === null || typeof x !== "object" || Array.isArray(x)) return false;
+  const { pid, pgid, pid_start } = x;
   return (
-    Number.isSafeInteger(pid) && Number.isSafeInteger(pgid) && Number.isSafeInteger(pid_start) &&
-    (pid as number) > 1 && pid === pgid && (pid_start as number) > 0
+    typeof pid === "number" &&
+    typeof pid_start === "number" &&
+    Number.isSafeInteger(pid) &&
+    Number.isSafeInteger(pid_start) &&
+    pid > 1 &&
+    pid === pgid &&
+    pid_start > 0
   );
 }
 
 /** The published identity of the session in `dir`, or null if none is published (the file appears whole, by `link()`). */
 export function readChildIdentity(dir: string): ChildIdentity | null {
   try {
-    const v = JSON.parse(readFileSync(join(dir, CHILD_PID_FILE), "utf8"));
+    const v: Json = JSON.parse(readFileSync(join(dir, CHILD_PID_FILE), "utf8"));
     return isUsableIdentity(v) ? { pid: v.pid, pgid: v.pgid, pid_start: v.pid_start } : null;
   } catch {
     return null;

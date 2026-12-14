@@ -13,7 +13,8 @@ try {
   process.exit(1);
 }
 const fake = process.env.NIRVANA_TEST_ADAPTER;
-const adapter = fake ? { module: fake.split("#")[0]!, export: fake.split("#")[1] || "default" } : undefined;
+const [fakeModule, fakeExport] = fake?.split("#") ?? [];
+const adapter = fakeModule ? { module: fakeModule, export: fakeExport || "default" } : undefined;
 if (adapter) console.error("NIRVANA_TEST_ADAPTER is set: sessions run a test adapter, not Claude or Pi");
 
 let release: () => void;

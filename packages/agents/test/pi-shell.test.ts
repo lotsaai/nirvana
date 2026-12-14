@@ -8,17 +8,23 @@ import { createPiBashTool } from "../src/pi.ts";
 // /proc) and never signal a process group.
 
 const dirs: string[] = [];
-afterEach(() => void dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
-const tmp = () => (dirs.push(mkdtempSync(join(tmpdir(), "pi-shell-"))), dirs.at(-1)!);
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+const tmp = () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-shell-"));
+  dirs.push(dir);
+  return dir;
+};
 const isAlive = (pid: number) => {
   try {
-    return !readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.startsWith("Z");
+    return !(readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1] ?? "").startsWith("Z");
   } catch {
     return false;
   }
 };
 const until = async (fn: () => boolean) => {
-  for (const end = Date.now() + 10_000; !fn(); ) {
+  for (const end = Date.now() + 10_000; !fn();) {
     if (Date.now() > end) throw new Error("timed out");
     await Bun.sleep(5);
   }
@@ -42,7 +48,7 @@ test("output, exit codes and the allowlisted environment still work", async () =
 test("a timeout kills the command's whole tree and reports it", async () => {
   const cwd = tmp();
   const pidFile = join(cwd, "pid");
-  await expect(run(cwd, `sleep 600 & echo $! > ${pidFile}; wait`, 1)).rejects.toThrow(/timed out after 1 seconds/);
+  await expect(run(cwd, `sleep 600 & echo $! > ${pidFile}; wait`, 1)).rejects.toThrow(/timed out after 1 seconds/u);
   const pid = Number(readFileSync(pidFile, "utf8").trim());
   await until(() => !isAlive(pid));
 });
@@ -52,16 +58,25 @@ test("an abort kills the command's whole tree and reports it; this process's gro
   const pidFile = join(cwd, "pid");
   const ac = new AbortController();
   const p = run(cwd, `sleep 600 & echo $! > ${pidFile}; wait`, undefined, ac.signal);
-  const outcome = p.then(() => new Error("resolved"), (e: Error) => e);
+  const outcome = p.then(
+    () => new Error("resolved"),
+    (e: Error) => e,
+  );
   await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "");
   ac.abort();
-  expect((await outcome).message).toMatch(/Command aborted/);
+  expect((await outcome).message).toMatch(/Command aborted/u);
   await until(() => !isAlive(Number(readFileSync(pidFile, "utf8").trim())));
   expect(isAlive(process.pid)).toBe(true);
 });
 
 test("spec.env reaches the bash tool's commands (the daemon puts its per-session marker there)", async () => {
   const cwd = tmp();
-  const r = await createPiBashTool(cwd, { NIRVANA_SESSION_ID: "session-abc" }).execute("c", { command: "echo [$NIRVANA_SESSION_ID]" } as never, undefined, undefined, undefined as never);
+  const r = await createPiBashTool(cwd, { NIRVANA_SESSION_ID: "session-abc" }).execute(
+    "c",
+    { command: "echo [$NIRVANA_SESSION_ID]" } as never,
+    undefined,
+    undefined,
+    undefined as never,
+  );
   expect((r.content[0] as { text: string }).text).toContain("[session-abc]");
 });

@@ -1,3 +1,4 @@
+import { must } from "../src/must.ts";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +9,7 @@ import { alive, gone, waitFor } from "./utils.ts";
 // The environment marker plus a /proc sweep: processes that left the session's process group (a setsid'd tool command,
 // a double-forked orphan) are still found and killed by the session's quiesce.
 
-const cleanup: (() => unknown)[] = [];
+const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const f of cleanup.splice(0).reverse()) await f();
 });
@@ -25,8 +26,11 @@ async function sessionWithEscapees(id: string) {
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const prefix = join(dir, "p");
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "marker-child.ts"), prefix], {
-    stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true,
-    env: { PATH: process.env.PATH!, HOME: process.env.HOME!, [SESSION_ENV]: id },
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "ignore",
+    detached: true,
+    env: { PATH: must(process.env.PATH, "process.env.PATH"), HOME: must(process.env.HOME, "process.env.HOME"), [SESSION_ENV]: id },
   });
   killLater(child.pid);
   await waitFor(() => existsSync(`${prefix}.ready`), "the escapees to start");
@@ -37,7 +41,13 @@ async function sessionWithEscapees(id: string) {
   return { child, setsid, orphan };
 }
 const sleeperWith = (value: string) => {
-  const p = Bun.spawn(["sleep", "300"], { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true, env: { PATH: process.env.PATH!, [SESSION_ENV]: value } });
+  const p = Bun.spawn(["sleep", "300"], {
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "ignore",
+    detached: true,
+    env: { PATH: must(process.env.PATH, "process.env.PATH"), [SESSION_ENV]: value },
+  });
   killLater(p.pid);
   return p.pid;
 };
@@ -45,8 +55,8 @@ const sleeperWith = (value: string) => {
 test("the escapees really are outside the session's group (the reason the sweep exists): the group kill alone leaves them", async () => {
   const id = crypto.randomUUID();
   const s = await sessionWithEscapees(id);
-  expect(readProcStat(s.setsid)!.pgrp).not.toBe(s.child.pid);
-  expect(readProcStat(s.orphan)!.pgrp).not.toBe(s.child.pid);
+  expect(must(readProcStat(s.setsid), "readProcStat(s.setsid)").pgrp).not.toBe(s.child.pid);
+  expect(must(readProcStat(s.orphan), "readProcStat(s.orphan)").pgrp).not.toBe(s.child.pid);
   expect((await quiesceGroup(s.child.pid)).quiescent).toBe(true); // the group itself is empty ...
   expect(alive(s.setsid)).toBe(true); // ... and they are still running
   expect(alive(s.orphan)).toBe(true);
@@ -92,7 +102,9 @@ test("a process that cannot be killed is reported, not quiescent, within the bou
 });
 
 test("a refused group (init's, ours) is refused before anything is signalled", async () => {
-  await expect(quiesceSession({ pgid: 1, sessionId: "x" })).rejects.toThrow(/refusing/);
-  await expect(quiesceSession({ pgid: readProcStat(process.pid)!.pgrp, sessionId: "x" })).rejects.toThrow(/refusing/);
+  await expect(quiesceSession({ pgid: 1, sessionId: "x" })).rejects.toThrow(/refusing/u);
+  await expect(quiesceSession({ pgid: must(readProcStat(process.pid), "readProcStat(process.pid)").pgrp, sessionId: "x" })).rejects.toThrow(
+    /refusing/u,
+  );
   expect(markedMembers("x")).toEqual([]); // the listing never contains pid 1 or this process
 });

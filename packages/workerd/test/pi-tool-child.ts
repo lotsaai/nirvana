@@ -6,6 +6,12 @@ import { createPiBashTool } from "@nirvana/agents";
 // usage: pi-tool-child.ts <workdir> <pidfile> <donefile>
 const [cwd, pidFile, doneFile] = process.argv.slice(2) as [string, string, string];
 const tool = createPiBashTool(cwd, {});
-const r = await tool.execute("call-1", { command: `sleep 600 > /dev/null 2>&1 & echo $! > ${pidFile}; echo started` } as never, undefined, undefined, undefined as never);
+const r = await tool.execute(
+  "call-1",
+  { command: `sleep 600 > /dev/null 2>&1 & echo $! > ${pidFile}; echo started` } as never,
+  undefined,
+  undefined,
+  undefined as never,
+);
 writeFileSync(doneFile, JSON.stringify(r.content));
 await new Promise(() => {});

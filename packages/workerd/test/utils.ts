@@ -134,7 +134,7 @@ export const logRaw = (dir: string, text: string) => appendFileSync(join(dir, "e
 
 const isDead = (pid: number) => {
   try {
-    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.startsWith("Z");
+    return must(readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1], "value").startsWith("Z");
   } catch {
     return true;
   }

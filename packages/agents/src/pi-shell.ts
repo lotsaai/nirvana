@@ -19,7 +19,7 @@ import { getShellConfig, SHELL_COMMAND_ENV_VAR, type BashOperations } from "@ear
 export function descendantsOf(root: number): number[] {
   const parent = new Map<number, number[]>();
   for (const e of readdirSync("/proc")) {
-    if (!/^\d+$/.test(e)) continue;
+    if (!/^\d+$/u.test(e)) continue;
     let stat: string;
     try {
       stat = readFileSync(`/proc/${e}/stat`, "utf8");
@@ -33,7 +33,12 @@ export function descendantsOf(root: number): number[] {
   }
   const out: number[] = [];
   const todo = [root];
-  while (todo.length) for (const c of parent.get(todo.pop()!) ?? []) (out.push(c), todo.push(c));
+  for (let next = todo.pop(); next !== undefined; next = todo.pop()) {
+    for (const c of parent.get(next) ?? []) {
+      out.push(c);
+      todo.push(c);
+    }
+  }
   return out;
 }
 
@@ -101,8 +106,9 @@ export function createGroupBoundBashOperations(shellPath?: string): BashOperatio
         let exitInfo: [number | null, NodeJS.Signals | null] | null = null;
         const armIdle = () => {
           if (!exitInfo) return;
+          const [code, sig] = exitInfo;
           clearTimeout(idle);
-          idle = setTimeout(() => exited(...exitInfo!), IDLE_MS);
+          idle = setTimeout(() => exited(code, sig), IDLE_MS);
         };
         const data = (d: Buffer) => {
           onData(d);

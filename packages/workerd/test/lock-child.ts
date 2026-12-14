@@ -1,7 +1,8 @@
+import { must } from "../src/must.ts";
 import { acquireDataLock } from "../src/daemon.ts";
 
 // usage: lock-child.ts <dir> [--spawn-child]. Prints WON (and stays alive) or LOST (and exits).
-const dir = process.argv[2]!;
+const dir = must(process.argv[2], "process.argv[2]");
 try {
   acquireDataLock(dir);
 } catch {

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { secretsOf, workerDbPath, workerDir, type WorkerdConfig } from "./config.ts";
 import { readProcStat } from "./identity.ts";
 import { openWorkerDb } from "./db.ts";
+import { must } from "./must.ts";
 import { createOutbox } from "./outbox.ts";
 import { createRedactor } from "./redact.ts";
 import { createSessionStore } from "./store.ts";
@@ -43,11 +44,23 @@ export function createDaemon(o: DaemonOptions) {
   // the transport and the supervisor need each other: the supervisor only calls `kick` after start
   let kick: (id?: string) => void = () => {};
   const supervisor = createSupervisor({
-    config, store, outbox, tail, workspaces, kick: (id) => kick(id), credentialSource: env, log,
-    ...(o.adapter ? { adapter: o.adapter } : {}), ...o.supervisor,
+    config,
+    store,
+    outbox,
+    tail,
+    workspaces,
+    kick: (id) => kick(id),
+    credentialSource: env,
+    log,
+    ...(o.adapter ? { adapter: o.adapter } : {}),
+    ...o.supervisor,
   });
   const transport = createTransport({
-    config, store, outbox, log, ...o.transport,
+    config,
+    store,
+    outbox,
+    log,
+    ...o.transport,
     hooks: {
       onSession: (row) => supervisor.adopt(row),
       onInterrupt: (row) => supervisor.release(row),
@@ -56,7 +69,14 @@ export function createDaemon(o: DaemonOptions) {
   });
   kick = (id) => transport.kick(id);
   return {
-    config, db, sqlite, store, outbox, tail, supervisor, transport,
+    config,
+    db,
+    sqlite,
+    store,
+    outbox,
+    tail,
+    supervisor,
+    transport,
     /** Recover the local sessions, then connect. */
     async start(): Promise<void> {
       await supervisor.recover();
@@ -95,7 +115,7 @@ export function acquireDataLock(dir: string): () => void {
   const fd = openSync(path, constants.O_RDWR | constants.O_CREAT, 0o600);
   const { flock, __errno_location } = (libc ??= loadLibc());
   if (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
-    const errno = read.i32(__errno_location()!);
+    const errno = read.i32(must(__errno_location(), "errno location"));
     closeSync(fd);
     if (errno === EWOULDBLOCK) throw new Error(`another daemon already uses ${dir}`);
     throw new Error(`cannot lock ${path} (errno ${errno})`);

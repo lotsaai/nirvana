@@ -1,6 +1,6 @@
 import { closeSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ResultPayload } from "@nirvana/protocol";
+import { ResultPayload, type Json } from "@nirvana/protocol";
 import { safeEnv, type Workspace } from "@nirvana/workspace";
 import type { WorkerdConfig } from "./config.ts";
 import type { WorkerTx } from "./db.ts";
@@ -11,6 +11,7 @@ import { SESSION_ENV, markedProcesses, quiesceSession, type QuiesceResult } from
 import { QUESTION_SUMMARY, writeFileAtomic, type AdapterChoice, type ChildSpec } from "./session-child.ts";
 import { isFinal, type SessionRow, type SessionStore } from "./store.ts";
 import type { Tail } from "./tail.ts";
+import { must } from "./must.ts";
 import type { WorkspaceManager } from "./workspaces.ts";
 
 export type SupervisorTiming = {
@@ -26,8 +27,16 @@ export const DEFAULT_SUPERVISOR_TIMING: SupervisorTiming = { pollMs: 20, retryMs
 
 /** Where tests stop a session (return a promise that never settles to freeze it, throw to fail the step). */
 export type FaultPoint =
-  | "claimed" | "preparing" | "prepared" | "spawning" | "spawned" | "running"
-  | "settle:start" | "settle:drained" | "settle:quiesced" | "settle:checkpointed";
+  | "claimed"
+  | "preparing"
+  | "prepared"
+  | "spawning"
+  | "spawned"
+  | "running"
+  | "settle:start"
+  | "settle:drained"
+  | "settle:quiesced"
+  | "settle:checkpointed";
 export type Faults = {
   at?: (point: FaultPoint, sessionId: string) => void | Promise<void>;
   /** Runs inside the transaction that queues the result (a throw rolls all of it back). */
@@ -55,7 +64,27 @@ export type SupervisorOptions = {
 
 const DEFAULT_CHILD = join(import.meta.dir, "session-child.ts");
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const msg = (e: Error) => e.message;
+
+/** A string field of the task spec as the control plane sent it (the row holds it as JSON). */
+const taskString = (task: object, key: string): string | undefined => {
+  const v = Object.getOwnPropertyDescriptor(task, key)?.value;
+  return typeof v === "string" ? v : undefined;
+};
+
+/** The workspace handle stored in the row (JSON), checked field by field. */
+function workspaceOf(w: { [key: string]: Json } | null): Workspace | null {
+  if (w === null) return null;
+  const str = (k: string): string => {
+    const v = w[k];
+    if (typeof v !== "string") throw new Error(`the stored workspace has no ${k}`);
+    return v;
+  };
+  const base = { taskId: str("taskId"), path: str("path"), branch: str("branch"), repoPath: str("repoPath"), baseSha: str("baseSha") };
+  return w.driver === "jj"
+    ? { driver: "jj", ...base, hubPath: str("hubPath"), workspaceName: str("workspaceName") }
+    : { driver: "worktree", ...base };
+}
 
 type Failed = { status: "failed"; summary: string };
 const failed = (summary: string): Failed => ({ status: "failed", summary });
@@ -93,7 +122,8 @@ export function createSupervisor(o: SupervisorOptions) {
 
   /** The child's identity as far as it is known: the recorded one, else the published file. */
   const identityOf = (row: SessionRow): { id: ChildIdentity } | null => {
-    if (row.pid !== null && row.pgid !== null && row.pidStart !== null) return { id: { pid: row.pid, pgid: row.pgid, pid_start: row.pidStart } };
+    if (row.pid !== null && row.pgid !== null && row.pidStart !== null)
+      return { id: { pid: row.pid, pgid: row.pgid, pid_start: row.pidStart } };
     const f = readChildIdentity(row.dir);
     return f ? { id: f } : null;
   };
@@ -113,7 +143,7 @@ export function createSupervisor(o: SupervisorOptions) {
       const r = await quiesce({ pgid, sessionId: row.id }, { timeoutMs: t.quiesceTimeoutMs });
       return r.quiescent ? null : { remaining: r.remaining };
     } catch (e) {
-      log(`session ${row.id}: ${msg(e)}`); // e.g. a refused pgid
+      log(`session ${row.id}: ${msg(e as Error)}`); // e.g. a refused pgid
       return { remaining: [] };
     }
   }
@@ -165,7 +195,7 @@ export function createSupervisor(o: SupervisorOptions) {
         }
       } catch (e) {
         if (stopped) return;
-        log(`session ${id}: ${msg(e)}; trying again`);
+        log(`session ${id}: ${msg(e as Error)}; trying again`);
         await sleep(t.retryMs);
       }
     }
@@ -173,14 +203,17 @@ export function createSupervisor(o: SupervisorOptions) {
 
   async function prepare(row: SessionRow): Promise<void> {
     await fault("preparing", row.id);
-    const task = row.task as { repo?: unknown; base_ref?: unknown };
+    const repo = taskString(row.task, "repo");
+    const baseRef = taskString(row.task, "base_ref");
     let lastError = "";
     for (let attempt = 0; attempt < t.prepareAttempts; attempt++) {
       if (stopped || !open(row.id)) return;
       try {
         // A row already `preparing` at recovery (or a second attempt) may have left a half-made workspace behind.
         const { workspace, base } = await o.workspaces.create({
-          taskId: row.taskId, repo: String(task.repo), baseRef: typeof task.base_ref === "string" ? task.base_ref : "main",
+          taskId: row.taskId,
+          repo: repo ?? "",
+          baseRef: baseRef ?? "main",
           recover: row.state === "preparing" && (attempt > 0 || recovered.has(row.id)),
         });
         await fault("prepared", row.id);
@@ -188,7 +221,7 @@ export function createSupervisor(o: SupervisorOptions) {
         kick(row.id);
         return;
       } catch (e) {
-        lastError = msg(e);
+        lastError = msg(e as Error);
         log(`session ${row.id}: preparing the workspace failed (attempt ${attempt + 1}): ${lastError}`);
       }
     }
@@ -198,12 +231,11 @@ export function createSupervisor(o: SupervisorOptions) {
 
   function writeSpec(row: SessionRow): void {
     const choice: AdapterChoice = o.adapter ?? { kind: row.runner };
-    const task = row.task as { prompt?: unknown };
     const spec: ChildSpec = {
       adapter: choice,
       // spec.env reaches the agent's tool commands (the adapters build their environment from it): the marker must too
-      spec: { taskId: row.taskId, prompt: String(task.prompt ?? ""), env: { [SESSION_ENV]: row.id } },
-      workspace: row.workspace as unknown as Workspace,
+      spec: { taskId: row.taskId, prompt: taskString(row.task, "prompt") ?? "", env: { [SESSION_ENV]: row.id } },
+      workspace: must(workspaceOf(row.workspace), "the session workspace"),
     };
     writeFileAtomic(join(row.dir, SPEC_FILE), JSON.stringify(spec));
   }
@@ -232,13 +264,18 @@ export function createSupervisor(o: SupervisorOptions) {
         const out = openSync(join(row.dir, "child.log"), "a", 0o600);
         try {
           proc = Bun.spawn([process.execPath, o.childScript ?? DEFAULT_CHILD, row.dir], {
-            cwd: row.dir, env: childEnv(row.id), stdin: "ignore", stdout: out, stderr: out, detached: true,
+            cwd: row.dir,
+            env: childEnv(row.id),
+            stdin: "ignore",
+            stdout: out,
+            stderr: out,
+            detached: true,
           });
         } finally {
           closeSync(out);
         }
       } catch (e) {
-        return void (await settle(row, failed(`could not start the session child: ${msg(e)}`)));
+        return void (await settle(row, failed(`could not start the session child: ${msg(e as Error)}`)));
       }
       proc.unref();
       await fault("spawned", row.id);
@@ -289,26 +326,22 @@ export function createSupervisor(o: SupervisorOptions) {
 
   // ---- the settle path
 
-  function readResult(dir: string): Record<string, unknown> {
+  function readResult(dir: string): { [key: string]: Json } {
     let text: string;
     try {
       text = readFileSync(join(dir, RESULT_FILE), "utf8");
     } catch {
       return failed("session child exited without a result");
     }
-    let v: unknown;
+    let v: Json;
     try {
       v = JSON.parse(text);
     } catch {
       return failed("session child left an unreadable result");
     }
-    const p = ResultPayload.safeParse(v);
-    if (!p.success) {
-      return (v as { status?: unknown } | null)?.status === "waiting"
-        ? { ...(v as object), status: "failed", summary: QUESTION_SUMMARY }
-        : failed("session child left an unusable result");
-    }
-    return v as Record<string, unknown>;
+    if (v === null || typeof v !== "object" || Array.isArray(v)) return failed("session child left an unusable result");
+    if (ResultPayload.safeParse(v).success) return v;
+    return v.status === "waiting" ? { ...v, status: "failed", summary: QUESTION_SUMMARY } : failed("session child left an unusable result");
   }
 
   /**
@@ -326,7 +359,7 @@ export function createSupervisor(o: SupervisorOptions) {
       } catch (e) {
         if (e instanceof EnqueueError && (e.code === "closed" || e.code === "no_such_session")) return; // interrupted meanwhile
         if (stopped) return;
-        log(`session ${row.id}: settling failed: ${msg(e)}; trying again`);
+        log(`session ${row.id}: settling failed: ${msg(e as Error)}; trying again`);
         await sleep(t.retryMs);
         row = open(row.id);
       }
@@ -338,21 +371,24 @@ export function createSupervisor(o: SupervisorOptions) {
     await fault("settle:start", id);
     await tail.drainAll(id); // bounded passes with a yield between them: a large backlog must not stall the event loop
     await fault("settle:drained", id);
-    let result: Record<string, unknown> = given ?? readResult(first.dir);
+    let result: { [key: string]: Json } = given ?? readResult(first.dir);
     const row = open(id); // fresh: the identity may have been recorded since
     if (!row) return;
     const alive = await endGroup(row);
     const quiescent = alive === null;
     if (alive) {
-      result = failed(`session processes could not be stopped (still alive: pids ${alive.remaining.join(", ") || "unknown"}); the workspace was left alone`);
+      result = failed(
+        `session processes could not be stopped (still alive: pids ${alive.remaining.join(", ") || "unknown"}); the workspace was left alone`,
+      );
     }
     await fault("settle:quiesced", id);
     if (!open(id)) return;
-    if (quiescent && result.status === "completed" && row.workspace) {
+    const workspace = workspaceOf(row.workspace);
+    if (quiescent && result.status === "completed" && workspace) {
       try {
-        await o.workspaces.checkpoint(row.workspace as unknown as Workspace);
+        await o.workspaces.checkpoint(workspace);
       } catch (e) {
-        result = failed(`checkpoint failed: ${msg(e)}`);
+        result = failed(`checkpoint failed: ${msg(e as Error)}`);
       }
     }
     await fault("settle:checkpointed", id);
@@ -389,7 +425,7 @@ export function createSupervisor(o: SupervisorOptions) {
           // with a pid and no pgid has ended its group: its number may belong to someone else by now, so the group is
           // left alone (the marker is unique to the session and is still swept).
           if (row.pgid !== null || row.pid === null || (row.state === "interrupted" && marked.has(row.id))) {
-            await killGroup(row).catch((e) => log(`session ${row.id}: ${msg(e)}`));
+            await killGroup(row).catch((e) => log(`session ${row.id}: ${msg(e as Error)}`));
           }
           continue;
         }

@@ -1,3 +1,4 @@
+import { must } from "../src/must.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +8,7 @@ import { alive, gone } from "./utils.ts";
 // Finding 2: the data-dir lock is an flock held for the daemon's lifetime: exactly one winner among racers, including
 // racers that find a stale lock file, and the OS releases it when the winner dies.
 
-const cleanup: (() => unknown)[] = [];
+const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const f of cleanup.splice(0).reverse()) await f();
 });
@@ -29,10 +30,18 @@ function racer(dir: string, extra: string[] = []) {
       }
     }
   })();
-  return { p, lines, done, verdict: async () => (await until(() => lines.includes("WON") || lines.includes("LOST")), lines.includes("WON") ? "WON" : "LOST") };
+  return {
+    p,
+    lines,
+    done,
+    verdict: async () => {
+      await until(() => lines.includes("WON") || lines.includes("LOST"));
+      return lines.includes("WON") ? "WON" : "LOST";
+    },
+  };
 }
 const until = async (fn: () => boolean) => {
-  for (const end = Date.now() + 15_000; !fn(); ) {
+  for (const end = Date.now() + 15_000; !fn();) {
     if (Date.now() > end) throw new Error("timed out");
     await Bun.sleep(5);
   }
@@ -58,7 +67,12 @@ test("after the winner is SIGKILLed a new daemon acquires the lock, even while t
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const first = racer(dir, ["--spawn-child"]);
   expect(await first.verdict()).toBe("WON");
-  const childPid = Number(first.lines.find((l) => l.startsWith("CHILD "))!.slice(6));
+  const childPid = Number(
+    must(
+      first.lines.find((l) => l.startsWith("CHILD ")),
+      "value",
+    ).slice(6),
+  );
   cleanup.push(() => {
     try {
       process.kill(childPid, "SIGKILL"); // our own sleeper, by the pid it printed
@@ -83,6 +97,7 @@ test("the file's content is diagnostics only: a held lock whose file was overwri
   expect(await first.verdict()).toBe("WON");
   for (const f of readdirSync(dir).filter((n) => n.startsWith("daemon."))) writeFileSync(join(dir, f), "garbage{"); // a torn write
   expect(await racer(dir).verdict()).toBe("LOST");
-  for (const f of readdirSync(dir).filter((n) => n.startsWith("daemon."))) writeFileSync(join(dir, f), JSON.stringify({ pid: 2_000_000_000, pid_start: 1 }));
+  for (const f of readdirSync(dir).filter((n) => n.startsWith("daemon.")))
+    writeFileSync(join(dir, f), JSON.stringify({ pid: 2_000_000_000, pid_start: 1 }));
   expect(await racer(dir).verdict()).toBe("LOST");
 });

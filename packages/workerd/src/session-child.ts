@@ -1,6 +1,7 @@
 import { closeSync, linkSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentAdapter, ResultEnvelope, SessionSpec } from "@nirvana/agents";
+import type { Json } from "@nirvana/protocol";
 import type { Workspace } from "@nirvana/workspace";
 import { CHILD_PID_FILE, RESULT_FILE, SPEC_FILE, isUsableIdentity, readProcStat, type ChildIdentity } from "./identity.ts";
 
@@ -21,8 +22,9 @@ export const QUESTION_SUMMARY = "agent asked a question; answers are M4";
 export function publishIdentity(dir: string): "won" | "lost" {
   const st = readProcStat(process.pid);
   if (!st) throw new Error("cannot read /proc/self/stat");
-  const id: ChildIdentity = { pid: process.pid, pgid: st.pgrp, pid_start: st.start };
-  if (!isUsableIdentity(id as unknown)) throw new Error(`not a process group leader (pid ${st.pgrp === process.pid ? process.pid : "?"}, pgid ${st.pgrp}): refusing to run`);
+  const candidate: Json = { pid: process.pid, pgid: st.pgrp, pid_start: st.start };
+  if (!isUsableIdentity(candidate)) throw new Error(`not a process group leader (pid ${process.pid}, pgid ${st.pgrp}): refusing to run`);
+  const id: ChildIdentity = candidate;
   const tmp = join(dir, `${CHILD_PID_FILE}.tmp.${process.pid}`);
   writeFileSync(tmp, JSON.stringify(id), { mode: 0o600 });
   try {
@@ -46,8 +48,9 @@ export function writeFileAtomic(path: string, text: string): void {
 }
 
 /** An adapter run that settled `waiting` (it asked a question) is a failed result: answers are M4. Workspace kept. */
-export function toResult(r: ResultEnvelope): Record<string, unknown> {
-  return r.status === "waiting" ? { ...r, status: "failed", summary: QUESTION_SUMMARY } : { ...r };
+export function toResult(r: ResultEnvelope): { [key: string]: Json } {
+  const plain: { [key: string]: Json } = JSON.parse(JSON.stringify(r)); // what is written is JSON anyway
+  return r.status === "waiting" ? { ...plain, status: "failed", summary: QUESTION_SUMMARY } : plain;
 }
 
 async function loadAdapter(c: ChildSpec): Promise<AgentAdapter> {
@@ -73,7 +76,7 @@ export async function runChild(dir: string): Promise<number> {
     const run = adapter.start(c.spec, c.workspace);
     for await (const env of run.events) {
       const { type, ...payload } = env.event;
-      writeSync(log, JSON.stringify({ ts: env.ts, type, payload }) + "\n");
+      writeSync(log, `${JSON.stringify({ ts: env.ts, type, payload })}\n`);
     }
     writeFileAtomic(join(dir, RESULT_FILE), JSON.stringify(toResult(await run.result())));
     return 0;

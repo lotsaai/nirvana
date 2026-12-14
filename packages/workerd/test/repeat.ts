@@ -14,7 +14,11 @@ for (let i = 1; i <= n; i++) {
   const p = Bun.spawn([process.execPath, "test", file], { stdout: "pipe", stderr: "pipe" });
   const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   const code = await p.exited;
-  const summary = (out + err).split("\n").filter((l) => /^M3:|^\s*\d+ (pass|fail)/.test(l)).map((l) => l.trim()).join(" | ");
+  const summary = (out + err)
+    .split("\n")
+    .filter((l) => /^M3:|^\s*\d+ (pass|fail)/u.test(l))
+    .map((l) => l.trim())
+    .join(" | ");
   console.log(`run ${i}/${n}: ${code === 0 ? "pass" : "FAIL"} (${Date.now() - t} ms) ${summary}`);
   if (code === 0) passed++;
   else {

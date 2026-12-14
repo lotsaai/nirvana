@@ -38,7 +38,7 @@ const MARK = `${SESSION_ENV}=`;
 export function markedProcesses(): Map<string, number[]> {
   const out = new Map<string, number[]>();
   for (const entry of readdirSync("/proc")) {
-    if (!/^\d+$/.test(entry)) continue;
+    if (!/^\d+$/u.test(entry)) continue;
     const pid = Number(entry);
     if (pid <= 1 || pid === process.pid) continue;
     let environ: string;

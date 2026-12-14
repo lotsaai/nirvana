@@ -1,3 +1,4 @@
+import { must } from "../src/must.ts";
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ import { alive, canary, gone, waitFor } from "./utils.ts";
 // loopback, real control.db, real git and jj where a workspace matters. Offline.
 
 setDefaultTimeout(60_000);
-const cleanup: (() => unknown)[] = [];
+const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const f of cleanup.splice(0).reverse()) await f();
 });
@@ -38,7 +39,10 @@ async function setup(o: { cp?: Parameters<typeof startHarness>[0]; slots?: numbe
     await reapAndRemove(dir);
   });
   return {
-    h, dir, token: r.token as string, workerId: r.worker_id as string,
+    h,
+    dir,
+    token: r.token as string,
+    workerId: r.worker_id as string,
     boot(b: Partial<BootOptions> = {}) {
       const d = boot({ cpUrl: h.url, dir, ...b, config: { token: r.token as string, ...b.config } });
       booted.push(d);
@@ -46,12 +50,20 @@ async function setup(o: { cp?: Parameters<typeof startHarness>[0]; slots?: numbe
     },
   };
 }
-const cpTask = (h: Harness, taskId: string) => (h.sqlite.query("select status from tasks where id = ?").get(taskId) as { status: string }).status;
-const sessionOf = (h: Harness, taskId: string) => h.sqlite.query("select id, status, result, last_event_seq from sessions where task_id = ? order by created_at desc").get(taskId) as
-  | { id: string; status: string; result: string | null; last_event_seq: number }
-  | null;
+const cpTask = (h: Harness, taskId: string) =>
+  (h.sqlite.query("select status from tasks where id = ?").get(taskId) as { status: string }).status;
+const sessionOf = (h: Harness, taskId: string) =>
+  h.sqlite.query("select id, status, result, last_event_seq from sessions where task_id = ? order by created_at desc").get(taskId) as {
+    id: string;
+    status: string;
+    result: string | null;
+    last_event_seq: number;
+  } | null;
 
-for (const [prefer, skip] of [["jj", noJj], ["worktree", noGit]] as const) {
+for (const [prefer, skip] of [
+  ["jj", noJj],
+  ["worktree", noGit],
+] as const) {
   describe.skipIf(!!skip)(`#7 checkpoint before the result (${prefer} driver)`, () => {
     test("agent/<id> is at the agent's finished commit when the control plane first sees the task done; the workspace is kept", async () => {
       const s = await setup();
@@ -62,7 +74,7 @@ for (const [prefer, skip] of [["jj", noJj], ["worktree", noGit]] as const) {
       await waitFor(() => cpTask(s.h, taskId) === "done", "the task to be done");
       // the moment `done` is visible the output branch must already be there
       const mirror = mirrorPath(workerDir(config), up.bare);
-      const ws = d.store.forTask(taskId)[0]!.workspace as { path: string; branch: string };
+      const ws = must(d.store.forTask(taskId)[0], "d.store.forTask(taskId)[0]").workspace as { path: string; branch: string };
       const head = await git(ws.path, "rev-parse", "HEAD");
       expect(await git(mirror, "rev-parse", `refs/heads/${ws.branch}`)).toBe(head);
       expect(head).not.toBe(up.c2); // a new commit on top of the base
@@ -78,18 +90,25 @@ describe("#9 credentials", () => {
     const credential = canary("cred");
     const { fakeWorkspaces } = await import("./daemon-utils.ts");
     const d = s.boot({
-      workspaces: fakeWorkspaces(s.dir), config: { credentialEnv: ["WORKER_CREDENTIAL"] }, env: { WORKER_CREDENTIAL: credential },
+      workspaces: fakeWorkspaces(s.dir),
+      config: { credentialEnv: ["WORKER_CREDENTIAL"] },
+      env: { WORKER_CREDENTIAL: credential },
     });
     await d.start();
     const taskId = await s.h.createTask({ prompt: prompt({ events: 2, echoEnv: ["WORKER_CREDENTIAL"] }) });
     await waitFor(() => cpTask(s.h, taskId) === "done", "done");
-    const row = d.store.forTask(taskId)[0]!;
+    const row = must(d.store.forTask(taskId)[0], "d.store.forTask(taskId)[0]");
     // the child really did echo it (so the test is not vacuous) ...
     expect(readFileSync(join(row.dir, "result.json"), "utf8")).toContain(credential);
     expect(readFileSync(join(row.dir, "events.jsonl"), "utf8")).toContain(credential);
     // ... and it reached neither store
-    const outboxDump = JSON.stringify(d.sqlite.query("select type, payload from outbox").all()) + JSON.stringify(d.sqlite.query("select state from sessions").all());
-    const cpDump = JSON.stringify([s.h.sqlite.query("select type, payload from events").all(), s.h.sqlite.query("select result from sessions").all()]);
+    const outboxDump =
+      JSON.stringify(d.sqlite.query("select type, payload from outbox").all()) +
+      JSON.stringify(d.sqlite.query("select state from sessions").all());
+    const cpDump = JSON.stringify([
+      s.h.sqlite.query("select type, payload from events").all(),
+      s.h.sqlite.query("select result from sessions").all(),
+    ]);
     for (const dump of [outboxDump, cpDump]) expect(dump).not.toContain(credential);
     expect(cpDump).toContain("[redacted]");
   });
@@ -105,10 +124,10 @@ describe("stale writer", () => {
     const taskId = await s.h.createTask({ prompt: prompt({ events: 1_000_000, intervalMs: 1 }) });
     const first = await waitFor(() => d1.store.forTask(taskId)[0], "the claim");
     await waitFor(() => (sessionOf(s.h, taskId)?.last_event_seq ?? 0) >= 5, "some events at the control plane");
-    const pid = d1.store.get(first.id)!.pid!;
+    const pid = must(must(d1.store.get(first.id), "d1.store.get(first.id)").pid, "value");
     await d1.crash(); // the daemon is down; its child keeps writing the log
     expect(alive(pid)).toBe(true);
-    const committed = sessionOf(s.h, taskId)!.last_event_seq;
+    const committed = must(sessionOf(s.h, taskId), "sessionOf(s.h, taskId)").last_event_seq;
 
     // past the TTL: the sweep takes the lease; another worker claims the task
     clock += 31_000;
@@ -123,9 +142,12 @@ describe("stale writer", () => {
     // the old daemon comes back
     const d2 = s.boot({ workspaces: fakeWorkspaces(s.dir) });
     await d2.start();
-    await waitFor(() => d2.store.get(oldSession)!.state === "interrupted", "the old session to be interrupted");
+    await waitFor(
+      () => must(d2.store.get(oldSession), "d2.store.get(oldSession)").state === "interrupted",
+      "the old session to be interrupted",
+    );
     await gone(pid); // the old child's group is killed
-    await waitFor(() => d2.store.get(oldSession)!.pgid === null, "the pgid to be cleared");
+    await waitFor(() => must(d2.store.get(oldSession), "d2.store.get(oldSession)").pgid === null, "the pgid to be cleared");
     const rows = s.h.sqlite.query("select count(*) n from events where session_id = ?").get(oldSession) as { n: number };
     expect(rows.n).toBe(committed); // exactly what was committed before the daemon went down
     expect(s.h.sqlite.query("select count(*) n from events where session_id = ? and type = 'result'").get(oldSession)).toEqual({ n: 0 });
@@ -151,7 +173,7 @@ describe("finding 4: recovered work starts only after the control plane confirms
     await d1.start();
     const taskId = await s.h.createTask({ prompt: prompt({ events: 2, startsLog }) });
     await reached;
-    const row = d1.store.forTask(taskId)[0]!;
+    const row = must(d1.store.forTask(taskId)[0], "d1.store.forTask(taskId)[0]");
     expect(row.state).toBe("spawning");
     await d1.crash();
     return { taskId, row, fakeWorkspaces };
@@ -178,7 +200,7 @@ describe("finding 4: recovered work starts only after the control plane confirms
     expect(cpTask(s.h, taskId)).toBe("queued");
     const d2 = s.boot({ workspaces: fakeWorkspaces(s.dir) });
     await d2.start();
-    await waitFor(() => d2.store.get(row.id)!.state === "interrupted", "the row to be interrupted");
+    await waitFor(() => must(d2.store.get(row.id), "d2.store.get(row.id)").state === "interrupted", "the row to be interrupted");
     await Bun.sleep(150); // (not for correctness: gives a wrongly started child time to appear)
     expect(existsSync(startsLog)).toBe(false);
     expect(existsSync(join(row.dir, "child.pid"))).toBe(false);
