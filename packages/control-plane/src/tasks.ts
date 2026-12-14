@@ -1,6 +1,6 @@
 import { and, asc, count, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { leases, sessions, tasks, workers } from "@nirvana/db";
-import { assertUuidV7, newId } from "@nirvana/protocol";
+import { assertUuidV7, newId, validateBaseRef } from "@nirvana/protocol";
 import { holder } from "./holder.ts";
 import { IMMEDIATE, readClock, type Clock, type Db, type Fail, type Ok } from "./types.ts";
 
@@ -21,6 +21,8 @@ export type CreateTaskInput = {
 
 export function createTask(db: Db, a: CreateTaskInput): Ok<{ id: string }> | Fail {
   const id = a.id === undefined ? newId() : assertUuidV7(a.id, "task id");
+  const base = validateBaseRef(a.baseRef ?? "main");
+  if (!base.ok) return { ok: false, reason: "bad_request", detail: `base ref: ${base.reason}` };
   return db.transaction((tx) => {
     const now = readClock(a.now);
     const row = {

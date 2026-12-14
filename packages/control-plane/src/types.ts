@@ -14,7 +14,10 @@ export type FailReason =
   | "stale_lease"
   | "lease_expired"
   | "bad_state"
-  | "conflict";
+  | "conflict"
+  | "no_such_session"
+  | "bad_terminal"
+  | "bad_request";
 
 /** Expected outcomes are values, never exceptions. */
 export type Fail = { ok: false; reason: FailReason; detail?: string };
