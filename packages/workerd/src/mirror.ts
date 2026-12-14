@@ -17,8 +17,20 @@ export const MIRROR_REFSPECS = [
   "+refs/tags/*:refs/tags/*",
 ];
 
+/**
+ * A local path becomes absolute (against the daemon's working directory): git resolves a relative remote url against
+ * the mirror, not against the daemon, so it would point nowhere. URLs (`scheme://`) and scp-style addresses (a colon
+ * before the first slash) are left as they are.
+ */
+export function normalizeRepo(repo: string): string {
+  const colon = repo.indexOf(":");
+  const slash = repo.indexOf("/");
+  const remote = repo.includes("://") || (colon > 0 && (slash === -1 || colon < slash));
+  return remote ? repo : resolve(repo);
+}
+
 export const mirrorPath = (root: string, repo: string): string =>
-  join(resolve(root), "mirrors", `${createHash("sha256").update(repo).digest("hex").slice(0, 16)}.git`);
+  join(resolve(root), "mirrors", `${createHash("sha256").update(normalizeRepo(repo)).digest("hex").slice(0, 16)}.git`);
 
 function assertRepo(repo: string): void {
   if (repo === "" || repo.startsWith("-") || /[\0\n]/.test(repo)) throw new Error(`invalid repository: ${JSON.stringify(repo)}`);
@@ -27,8 +39,9 @@ function assertRepo(repo: string): void {
 const initializing = new Map<string, Promise<void>>();
 
 /** Create (or re-configure) the bare mirror of `repo` under `<root>/mirrors`. Idempotent; returns its path. */
-export async function ensureMirror(root: string, repo: string): Promise<string> {
-  assertRepo(repo);
+export async function ensureMirror(root: string, rawRepo: string): Promise<string> {
+  assertRepo(rawRepo);
+  const repo = normalizeRepo(rawRepo);
   const path = mirrorPath(root, repo);
   const prev = initializing.get(path) ?? Promise.resolve();
   const mine = prev.then(async () => {

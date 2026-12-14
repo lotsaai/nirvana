@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { withRepoLock } from "@nirvana/workspace";
-import { ensureMirror, fetchMirror, MIRROR_REFSPECS, mirrorPath, resolveBase } from "../src/index.ts";
+import { ensureMirror, fetchMirror, MIRROR_REFSPECS, mirrorPath, normalizeRepo, resolveBase } from "../src/index.ts";
 import { git, isolateHome, makeUpstream, noGit, refs, type Upstream } from "./helpers.ts";
 
 setDefaultTimeout(60_000);
@@ -128,6 +128,26 @@ describe.skipIf(!!noGit)("mirror and fetch", () => {
     await holder;
     await ensuring;
     expect((await git(m, "config", "--get-all", "remote.origin.fetch")).split("\n")).toEqual(MIRROR_REFSPECS);
+  });
+
+  test("row 5: a relative local repository path is made absolute (git would resolve it against the mirror)", async () => {
+    const d = join(home.dir, "data-row5");
+    const rel = relative(process.cwd(), up.bare);
+    expect(isAbsolute(rel)).toBe(false);
+    const m = await ensureMirror(d, rel);
+    expect(m).toBe(mirrorPath(d, up.bare)); // same mirror as the absolute spelling
+    expect(await git(m, "config", "--get", "remote.origin.url")).toBe(up.bare);
+    await fetchMirror(m);
+    expect(await refs(m, "refs/heads/main")).toEqual(["refs/heads/main"]);
+  });
+
+  test("row 5: URLs and scp-style addresses are left alone", () => {
+    for (const remote of ["https://example.invalid/r.git", "ssh://git@example.invalid/r.git", "git@example.invalid:o/r.git", "file:///x/y.git"]) {
+      expect(normalizeRepo(remote)).toBe(remote);
+    }
+    expect(normalizeRepo("/abs/r.git")).toBe("/abs/r.git");
+    expect(normalizeRepo("./r.git")).toBe(join(process.cwd(), "r.git"));
+    expect(normalizeRepo("dir/r.git")).toBe(join(process.cwd(), "dir/r.git"));
   });
 
   test("rejects repository strings that could be read as options", async () => {
