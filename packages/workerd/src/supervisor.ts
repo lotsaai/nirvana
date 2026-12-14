@@ -7,7 +7,7 @@ import type { WorkerTx } from "./db.ts";
 import { RESULT_FILE, SPEC_FILE, leaderStatus, readChildIdentity, type ChildIdentity } from "./identity.ts";
 import type { Outbox } from "./outbox.ts";
 import { EnqueueError } from "./outbox.ts";
-import { quiesceGroup, type QuiesceResult } from "./quiesce.ts";
+import { SESSION_ENV, markedProcesses, quiesceSession, type QuiesceResult } from "./quiesce.ts";
 import { QUESTION_SUMMARY, writeFileAtomic, type AdapterChoice, type ChildSpec } from "./session-child.ts";
 import { isFinal, type SessionRow, type SessionStore } from "./store.ts";
 import type { Tail } from "./tail.ts";
@@ -48,7 +48,7 @@ export type SupervisorOptions = {
   credentialSource?: Record<string, string | undefined>;
   childScript?: string;
   timing?: Partial<SupervisorTiming>;
-  quiesce?: (pgid: number, o: { timeoutMs: number }) => Promise<QuiesceResult>;
+  quiesce?: (target: { pgid: number | null; sessionId: string }, o: { timeoutMs: number }) => Promise<QuiesceResult>;
   faults?: Faults;
   log?: (msg: string) => void;
 };
@@ -66,7 +66,7 @@ export function createSupervisor(o: SupervisorOptions) {
   const t: SupervisorTiming = { ...DEFAULT_SUPERVISOR_TIMING, ...o.timing };
   const log = o.log ?? ((m: string) => console.error(m));
   const kick = o.kick ?? (() => {});
-  const quiesce = o.quiesce ?? ((pgid, q) => quiesceGroup(pgid, q));
+  const quiesce = o.quiesce ?? ((target, q) => quiesceSession(target, q));
   const fault = async (p: FaultPoint, id: string) => void (await o.faults?.at?.(p, id));
   const driving = new Map<string, Promise<void>>();
   const watchers = new Map<string, () => void>();
@@ -99,21 +99,22 @@ export function createSupervisor(o: SupervisorOptions) {
   };
 
   /**
-   * SIGKILL the session's group and wait for it to empty, after checking the identity: a leader pid that now belongs to
-   * another process (`reused`) means the group number is someone else's, and nothing is signalled. Returns null when
-   * the group is quiescent (or there never was one), else the pgid that is still alive. It does not clear the pgid:
-   * `forgetGroup` does, once the caller's own writes allow it.
+   * Kill everything the session started and wait until nothing is left: its process group, after checking the
+   * identity (a leader pid that now belongs to another process, `reused`, means the group number is someone else's and
+   * it is not signalled), and every process carrying the session's environment marker, which finds what left the group
+   * (Claude Code runs each Bash command under setsid). The marker is checked even when no group is known. Returns null
+   * when quiescent, else the pids still alive. It does not clear the pgid: `forgetGroup` does, once the caller's own
+   * writes allow it.
    */
-  async function endGroup(row: SessionRow): Promise<number | null> {
+  async function endGroup(row: SessionRow): Promise<{ remaining: number[] } | null> {
     const known = identityOf(row);
-    if (!known) return null; // the child never published a group
-    const { id } = known;
-    if (leaderStatus({ pid: id.pid, pidStart: id.pid_start }) === "reused") return null;
+    const pgid = known && leaderStatus({ pid: known.id.pid, pidStart: known.id.pid_start }) !== "reused" ? known.id.pgid : null;
     try {
-      return (await quiesce(id.pgid, { timeoutMs: t.quiesceTimeoutMs })).quiescent ? null : id.pgid;
+      const r = await quiesce({ pgid, sessionId: row.id }, { timeoutMs: t.quiesceTimeoutMs });
+      return r.quiescent ? null : { remaining: r.remaining };
     } catch (e) {
       log(`session ${row.id}: ${msg(e)}`); // e.g. a refused pgid
-      return id.pgid;
+      return { remaining: [] };
     }
   }
   /**
@@ -200,16 +201,17 @@ export function createSupervisor(o: SupervisorOptions) {
     const task = row.task as { prompt?: unknown };
     const spec: ChildSpec = {
       adapter: choice,
-      spec: { taskId: row.taskId, prompt: String(task.prompt ?? "") },
+      // spec.env reaches the agent's tool commands (the adapters build their environment from it): the marker must too
+      spec: { taskId: row.taskId, prompt: String(task.prompt ?? ""), env: { [SESSION_ENV]: row.id } },
       workspace: row.workspace as unknown as Workspace,
     };
     writeFileAtomic(join(row.dir, SPEC_FILE), JSON.stringify(spec));
   }
 
   /** Explicit environment: the allowlist (PATH, HOME, ...) plus the configured credentials. Never the worker token. */
-  function childEnv(): Record<string, string> {
+  function childEnv(sessionId: string): Record<string, string> {
     const src = o.credentialSource ?? process.env;
-    const extra: Record<string, string> = {};
+    const extra: Record<string, string> = { [SESSION_ENV]: sessionId }; // the marker quiesce finds the session's processes by
     for (const name of config.credentialEnv) {
       const v = src[name];
       if (v && v !== config.token) extra[name] = v;
@@ -230,7 +232,7 @@ export function createSupervisor(o: SupervisorOptions) {
         const out = openSync(join(row.dir, "child.log"), "a", 0o600);
         try {
           proc = Bun.spawn([process.execPath, o.childScript ?? DEFAULT_CHILD, row.dir], {
-            cwd: row.dir, env: childEnv(), stdin: "ignore", stdout: out, stderr: out, detached: true,
+            cwd: row.dir, env: childEnv(row.id), stdin: "ignore", stdout: out, stderr: out, detached: true,
           });
         } finally {
           closeSync(out);
@@ -341,8 +343,8 @@ export function createSupervisor(o: SupervisorOptions) {
     if (!row) return;
     const alive = await endGroup(row);
     const quiescent = alive === null;
-    if (!quiescent) {
-      result = failed(`session processes could not be stopped (process group ${alive} still has live members); the workspace was left alone`);
+    if (alive) {
+      result = failed(`session processes could not be stopped (still alive: pids ${alive.remaining.join(", ") || "unknown"}); the workspace was left alone`);
     }
     await fault("settle:quiesced", id);
     if (!open(id)) return;
@@ -379,12 +381,16 @@ export function createSupervisor(o: SupervisorOptions) {
      * `claimed`, `preparing`, `spawning` and `running` are driven on; `settled` is the transport's (drain, cursor).
      */
     async recover(): Promise<void> {
+      const marked = markedProcesses(); // one scan: what a dead session left behind, whatever group or session it is in
       for (const row of store.all()) {
         if (isFinal(row.state)) {
           // A group still recorded, or one that was never recorded (interrupted while the child was starting, so the
-          // row has no pid but the child may have published one). A row with a pid and no pgid has ended its group:
-          // its number may belong to someone else by now, so it is left alone.
-          if (row.pgid !== null || row.pid === null) await killGroup(row).catch((e) => log(`session ${row.id}: ${msg(e)}`));
+          // row has no pid but the child may have published one), or marked processes of an interrupted session. A row
+          // with a pid and no pgid has ended its group: its number may belong to someone else by now, so the group is
+          // left alone (the marker is unique to the session and is still swept).
+          if (row.pgid !== null || row.pid === null || (row.state === "interrupted" && marked.has(row.id))) {
+            await killGroup(row).catch((e) => log(`session ${row.id}: ${msg(e)}`));
+          }
           continue;
         }
         if (row.state === "preparing") recovered.add(row.id);

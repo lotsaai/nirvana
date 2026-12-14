@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newId } from "@nirvana/protocol";
-import { RESULT_FILE, leaderStatus, quiesceGroup, readChildIdentity, readProcStat, type FaultPoint } from "../src/index.ts";
+import { RESULT_FILE, leaderStatus, quiesceGroup, quiesceSession, readChildIdentity, readProcStat, type FaultPoint } from "../src/index.ts";
 import { boot, fakeWorkspaces, prompt, reapAndRemove, type Booted, type BootOptions } from "./daemon-utils.ts";
 import type { FakeConfig } from "./fake-adapter.ts";
 import { FakeCp } from "./fake-cp.ts";
@@ -227,10 +227,10 @@ describe("#3 the group is quiescent before any result is queued", () => {
     let gated = false;
     const d = s.boot({
       workspaces: s.workspaces,
-      quiesce: async (pgid, o) => {
+      quiesce: async (target, o) => {
         gated = true;
         await gate; // the settle path is waiting for the group
-        return quiesceGroup(pgid, o);
+        return quiesceSession(target, o);
       },
     });
     await d.start();
@@ -533,7 +533,7 @@ describe("pid reuse: identity is checked before any signal", () => {
     const running = seedRow(d0, s, "running", who.pid, who.start + 1);
     const interrupted = seedRow(d0, s, "interrupted", who.pid, who.start + 1);
     await d0.crash();
-    const d = s.boot({ workspaces: s.workspaces, quiesce: async (pgid) => (killed.push(pgid), { quiescent: true, remaining: [] }) });
+    const d = s.boot({ workspaces: s.workspaces, quiesce: async (t) => (t.pgid !== null && killed.push(t.pgid), { quiescent: true, remaining: [] }) });
     await d.start();
     await waitFor(() => d.store.get(running)!.terminalSeq !== null && d.store.get(interrupted)!.pgid === null, "both rows to be handled");
     expect(killed).toEqual([]);
@@ -552,6 +552,66 @@ describe("pid reuse: identity is checked before any signal", () => {
     await gone(who.pid);
     await waitFor(() => d.store.get(interrupted)!.pgid === null, "the pgid to be cleared");
   });
+});
+
+describe("processes that left the session's group are swept (Claude Code runs Bash commands under setsid)", () => {
+  const pidsOf = (file: string) => readFileSync(file, "utf8").trim().split("\n").map(Number);
+  const reapLater = (pids: number[]) =>
+    cleanup.push(() => {
+      for (const p of pids) {
+        try {
+          process.kill(p, "SIGKILL"); // sleepers this test started, by the pids they reported
+        } catch {}
+      }
+    });
+
+  test("the marker reaches the session child's environment and the spec's tool environment", async () => {
+    const s = setup();
+    const d = s.boot({ workspaces: s.workspaces });
+    await d.start();
+    const { id } = await s.offer(d, { events: 1, echoEnv: ["NIRVANA_SESSION_ID"] });
+    await waitFor(() => d.store.get(id)!.state === "closed", "closed");
+    const row = d.store.get(id)!;
+    expect(readFileSync(join(row.dir, "events.jsonl"), "utf8")).toContain(`env: ${id}`); // the child's own environment
+    expect(JSON.parse(readFileSync(join(row.dir, "spec.json"), "utf8")).spec.env).toEqual({ NIRVANA_SESSION_ID: id }); // what the adapter hands its tools
+  });
+
+  test("settle: a setsid'd tool process and a double-forked orphan are killed before the result is queued", async () => {
+    const s = setup();
+    const d = s.boot({ workspaces: s.workspaces });
+    await d.start();
+    const escape = join(s.dir, "escape.pids");
+    const { id } = await s.offer(d, { events: 1, escape });
+    await waitFor(() => existsSync(escape), "the escapees to start");
+    const pids = pidsOf(escape);
+    reapLater(pids);
+    await waitFor(() => d.store.get(id)!.state === "closed", "closed");
+    for (const p of pids) expect(alive(p)).toBe(false);
+    expect(s.cp.events.get(id)!.at(-1)!.payload).toMatchObject({ status: "completed" });
+  });
+
+  for (const variant of ["group still recorded", "group already ended (pid set, pgid cleared)"] as const) {
+    test(`recovery: an interrupted row whose child is dead but whose escapees live is swept (${variant})`, async () => {
+      const s = setup();
+      const d1 = s.boot({ workspaces: s.workspaces });
+      await d1.start();
+      const escape = join(s.dir, "escape.pids");
+      const { id } = await s.offer(d1, { events: 1, escape, mode: "hang" });
+      await waitFor(() => existsSync(escape) && d1.store.get(id)!.state === "running", "the escapees and the child");
+      const pids = pidsOf(escape);
+      reapLater(pids);
+      const row = d1.store.get(id)!;
+      await d1.crash();
+      process.kill(-row.pgid!, "SIGKILL"); // the child's group dies; the escapees are in other sessions
+      await gone(row.pid!);
+      for (const p of pids) expect(alive(p)).toBe(true);
+      const d2 = s.boot({ workspaces: s.workspaces });
+      d2.outbox.interrupt(id);
+      if (variant !== "group still recorded") d2.store.clearGroup(id, undefined, { pid: row.pid!, pidStart: row.pidStart! });
+      await d2.supervisor.recover();
+      for (const p of pids) await gone(p);
+    });
+  }
 });
 
 describe("finding 3: a child published during an interrupted spawn is reaped after a crash", () => {
@@ -596,7 +656,7 @@ describe("finding 3: a child published during an interrupted spawn is reaped aft
     const who = sleeper();
     const killed: number[] = [];
     const id = await finalRow(s, { pid: who.pid, start: who.start + 1 });
-    const d = s.boot({ workspaces: s.workspaces, quiesce: async (pgid) => (killed.push(pgid), { quiescent: true, remaining: [] }) });
+    const d = s.boot({ workspaces: s.workspaces, quiesce: async (t) => (t.pgid !== null && killed.push(t.pgid), { quiescent: true, remaining: [] }) });
     await d.supervisor.recover();
     expect(killed).toEqual([]);
     expect(alive(who.pid)).toBe(true);
@@ -611,7 +671,7 @@ describe("finding 3: a child published during an interrupted spawn is reaped aft
     const d0 = s.boot({ workspaces: s.workspaces });
     d0.store.clearGroup(id, undefined, { pid: who.pid, pidStart: who.start }); // the group ended once; the number may be reused since
     await d0.crash();
-    const d = s.boot({ workspaces: s.workspaces, quiesce: async (pgid) => (killed.push(pgid), { quiescent: true, remaining: [] }) });
+    const d = s.boot({ workspaces: s.workspaces, quiesce: async (t) => (t.pgid !== null && killed.push(t.pgid), { quiescent: true, remaining: [] }) });
     await d.supervisor.recover();
     expect(killed).toEqual([]);
     expect(alive(who.pid)).toBe(true);

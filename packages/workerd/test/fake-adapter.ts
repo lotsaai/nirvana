@@ -10,6 +10,8 @@ import type { Workspace } from "@nirvana/workspace";
  *   mode                "complete" (default) | "ask" (settles waiting) | "hang" (never settles) | "throw"
  *   grandchild          a file: spawn `sleep` in the same group, write its pid there, and leave it running
  *   echoEnv             names of environment variables whose values are echoed in an event and in the result
+ *   escape              a file: start a `sleep` in a NEW session (as Claude Code's Bash tool does) and a double-forked orphan, write
+ *                       their pids there (one per line); both inherit the child's environment
  *   commit              a file name: write and commit it in the workspace (as an agent would)
  */
 export type FakeConfig = {
@@ -20,6 +22,7 @@ export type FakeConfig = {
   grandchild?: string;
   echoEnv?: string[];
   commit?: string;
+  escape?: string;
 };
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -46,6 +49,12 @@ export default function create(spec: SessionSpec): AgentAdapter {
           const gc = Bun.spawn(["sleep", "300"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }); // same process group
           gc.unref();
           writeFileSync(cfg.grandchild, String(gc.pid));
+        }
+        if (cfg.escape) {
+          const sess = Bun.spawn(["setsid", "sleep", "304"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+          sess.unref();
+          const orphan = Bun.spawnSync(["bash", "-c", `(setsid sleep 305 > /dev/null 2>&1 & echo $!)`]).stdout.toString().trim();
+          writeFileSync(cfg.escape, `${sess.pid}\n${orphan}\n`);
         }
         if (cfg.echoEnv) yield ev(++n, { type: "tool_result", callId: "c", isError: false, output: `env: ${echoes}` });
         for (let i = 1; i <= (cfg.events ?? 3); i++) {
