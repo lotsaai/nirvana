@@ -183,17 +183,26 @@ export function createTransport(opts: TransportOptions) {
     }
   }
 
-  const runnerFor = (task: Record<string, unknown>): Runner => {
+  /** The runner a task runs under here: the one it names if this worker runs it, the first configured one for `any` (or none named); null if it names one this worker does not run. */
+  const runnerFor = (task: Record<string, unknown>): Runner | null => {
     const r = task.runner;
-    return r === "claude" || r === "pi" ? (config.runners.includes(r) ? r : config.runners[0]!) : config.runners[0]!;
+    if (r === "claude" || r === "pi") return config.runners.includes(r) ? r : null;
+    return config.runners[0] ?? null;
   };
 
   function journal(lease: { leaseId: string; taskId: string; task: Record<string, unknown>; sessionId?: string | null }): void {
+    // Never journal a substitute runner: the control plane rejects a session whose runner differs from the task's. There is
+    // no release frame for a held lease, so it is neither journaled nor renewed and simply expires back to the queue.
+    const runner = runnerFor(lease.task);
+    if (runner === null) {
+      log(`lease ${lease.leaseId}: task ${lease.taskId} needs runner ${String(lease.task.runner)}, which this worker does not run: left to expire`);
+      return;
+    }
     const { row, created } = store.journalClaim({
       leaseId: lease.leaseId,
       taskId: lease.taskId,
       task: lease.task,
-      runner: runnerFor(lease.task),
+      runner,
       sessionId: lease.sessionId ?? null,
       opened: lease.sessionId != null,
       dirFor: (id) => sessionDir(config, id),

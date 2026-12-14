@@ -211,3 +211,53 @@ test("a network drop in the middle of traffic loses and duplicates nothing", asy
   await waitFor(() => d.store.get(row.id)!.ackedSeq === 150, "150 acked");
   expect((await transcript(h, row.id)).map((e) => e.seq)).toEqual(Array.from({ length: 150 }, (_, i) => i + 1));
 });
+
+/** A worker registered for both runners; its first claim reply is lost, so the lease is only known from the next hello_ok. */
+async function lostPiClaim(daemonRunners: ("claude" | "pi")[]) {
+  let t = Date.now();
+  let dropClaimReply = true;
+  const h = await startHarness({
+    leaseTtlMs: 1000, now: () => t,
+    dropFrame: (f) => (f.t === "res" && "lease_id" in f && dropClaimReply ? ((dropClaimReply = false), true) : false),
+  });
+  cleanup.push(() => h.stop());
+  const r = await h.admin.request({ t: "worker.add", tags: [], runners: ["claude", "pi"], capacity: { slots: 1 } });
+  expect(r.ok).toBe(true);
+  const mk = (runners: ("claude" | "pi")[]) => {
+    const d = makeDaemon({ cpUrl: h.url, config: { token: r.token as string, runners }, timing: { renewEveryMs: 50 } });
+    cleanup.push(() => d.stop());
+    return d;
+  };
+  // the first incarnation runs pi and claims the task, but never sees the reply
+  const first = mk(["pi"]);
+  first.transport.start();
+  const taskId = await h.createTask({ runner: "pi" });
+  await waitFor(() => !dropClaimReply, "the claim reply to be dropped");
+  await first.transport.stop();
+  const lease = () => h.sqlite.query("select id, expires_at from leases where task_id = ?").get(taskId) as { id: string; expires_at: number };
+  const before = lease();
+  const second = mk(daemonRunners);
+  second.transport.start();
+  return { h, taskId, second, before, lease, advance: (ms: number) => void (t += ms) };
+}
+
+test("a lease for a runner this worker does not run is not adopted or renewed, and goes back to the queue when it expires", async () => {
+  const { h, taskId, second, before, lease, advance } = await lostPiClaim(["claude"]);
+  await waitFor(() => second.logs.some((m) => m.includes("left to expire")), "the lease to be seen and refused");
+  advance(500); // a renewal now would push the expiry past the original
+  await new Promise((r) => setTimeout(r, 300)); // several renewal intervals
+  expect(second.store.all()).toHaveLength(0);
+  expect(second.store.forTask(taskId)).toHaveLength(0);
+  expect(lease()).toEqual(before); // never renewed
+  advance(10_000);
+  h.server.tick();
+  expect(cpTask(h, taskId)).toBe("queued");
+  expect(h.sqlite.query("select count(*) n from leases where task_id = ? and released_at is null").get(taskId)).toEqual({ n: 0 });
+});
+
+test("positive control: a worker that does run pi adopts the same lease", async () => {
+  const { taskId, second, before } = await lostPiClaim(["claude", "pi"]);
+  const row = await waitFor(() => second.store.forTask(taskId)[0], "the adopted session");
+  expect(row.leaseId).toBe(before.id);
+  expect(row.runner).toBe("pi");
+});
