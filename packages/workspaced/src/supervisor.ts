@@ -2,7 +2,7 @@ import { closeSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ResultPayload, type Json } from "@nirvana/protocol";
 import { safeEnv, type Workspace } from "@nirvana/workspace";
-import type { WorkerdConfig } from "./config.ts";
+import type { WorkspacedConfig } from "./config.ts";
 import type { WorkerTx } from "./db.ts";
 import { RESULT_FILE, SPEC_FILE, leaderStatus, readChildIdentity, type ChildIdentity } from "./identity.ts";
 import type { Outbox } from "./outbox.ts";
@@ -44,7 +44,7 @@ export type Faults = {
 };
 
 export type SupervisorOptions = {
-  config: WorkerdConfig;
+  config: WorkspacedConfig;
   store: SessionStore;
   outbox: Outbox;
   tail: Tail;

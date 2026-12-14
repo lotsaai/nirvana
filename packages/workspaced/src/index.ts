@@ -7,7 +7,7 @@ export {
   workerDir,
   DEFAULT_CP_URL,
   type Runner,
-  type WorkerdConfig,
+  type WorkspacedConfig,
   type WorkerLocation,
 } from "./config.ts";
 export { createWorkerDb, migrateWorkerDb, openWorkerDb, IMMEDIATE, WORKER_MIGRATIONS_FOLDER, type WorkerDb, type WorkerTx } from "./db.ts";

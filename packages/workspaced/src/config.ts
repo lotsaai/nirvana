@@ -4,7 +4,7 @@ import { MAX_TOKEN_CHARS } from "@nirvana/protocol";
 export type Runner = "claude" | "pi";
 
 /** The daemon's configuration. Environment only (see `loadConfig`); the token is never logged or written anywhere. */
-export type WorkerdConfig = {
+export type WorkspacedConfig = {
   /** Names the data directory `<dataDir>/worker-<name>`. */
   name: string;
   /** The worker's token (hello). A secret: the redactor removes it from every event. */
@@ -34,7 +34,7 @@ const csv = (s: string | undefined): string[] =>
     .filter((x) => x !== "");
 
 /** Where a worker's data lives: all that the commands that never connect (`workspaced cleanup`) need. */
-export type WorkerLocation = Pick<WorkerdConfig, "name" | "dataDir">;
+export type WorkerLocation = Pick<WorkspacedConfig, "name" | "dataDir">;
 
 /** NIRVANA_WORKER_NAME (required) and NIRVANA_DATA_DIR (default ./.data), validated as the daemon does. */
 export function loadLocation(env: Record<string, string | undefined> = process.env): WorkerLocation {
@@ -50,7 +50,7 @@ export function loadLocation(env: Record<string, string | undefined> = process.e
  *   NIRVANA_CREDENTIAL_ENV (comma list of variable names).
  * Throws a plain Error naming the variable (never its value).
  */
-export function loadConfig(env: Record<string, string | undefined> = process.env): WorkerdConfig {
+export function loadConfig(env: Record<string, string | undefined> = process.env): WorkspacedConfig {
   const { name, dataDir } = loadLocation(env);
   const token = env.NIRVANA_WORKER_TOKEN ?? "";
   if (!token) throw new Error("NIRVANA_WORKER_TOKEN is required");
@@ -83,13 +83,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 }
 
 /** `<dataDir>/worker-<name>`: worker.db, mirrors/, ws/, sessions/<session-id>/. */
-export const workerDir = (c: Pick<WorkerdConfig, "dataDir" | "name">) => join(c.dataDir, `worker-${c.name}`);
-export const workerDbPath = (c: Pick<WorkerdConfig, "dataDir" | "name">) => join(workerDir(c), "worker.db");
-export const sessionDir = (c: Pick<WorkerdConfig, "dataDir" | "name">, sessionId: string) => join(workerDir(c), "sessions", sessionId);
+export const workerDir = (c: Pick<WorkspacedConfig, "dataDir" | "name">) => join(c.dataDir, `worker-${c.name}`);
+export const workerDbPath = (c: Pick<WorkspacedConfig, "dataDir" | "name">) => join(workerDir(c), "worker.db");
+export const sessionDir = (c: Pick<WorkspacedConfig, "dataDir" | "name">, sessionId: string) => join(workerDir(c), "sessions", sessionId);
 
 /** The secret values to redact: the worker token and the values of the configured credential variables (that are set). */
 export function secretsOf(
-  c: Pick<WorkerdConfig, "token" | "credentialEnv">,
+  c: Pick<WorkspacedConfig, "token" | "credentialEnv">,
   env: Record<string, string | undefined> = process.env,
 ): string[] {
   const out = [c.token];

@@ -12,7 +12,7 @@ import { waitFor } from "./utils.ts";
 const ROOT = join(import.meta.dir, "../../..");
 const CP_MAIN = join(ROOT, "packages/nirvanad/src/main.ts");
 const CLI = join(ROOT, "packages/nirvanad/src/cli.ts");
-const WORKERD = join(ROOT, "packages/workspaced/src/main.ts");
+const WORKSPACED = join(ROOT, "packages/workspaced/src/main.ts");
 export const FAKE_ADAPTER_MODULE = `${join(import.meta.dir, "fake-adapter.ts")}#default`;
 export const WORKER_NAME = "w1";
 
@@ -116,7 +116,7 @@ export async function startStack(o: StackOptions) {
       NIRVANA_WORKER_NAME: WORKER_NAME,
       NIRVANA_DATA_DIR: dataDir,
     };
-    daemon = Bun.spawn([process.execPath, WORKERD], {
+    daemon = Bun.spawn([process.execPath, WORKSPACED], {
       env: {
         ...workerEnv,
         NIRVANA_WORKER_TOKEN: added.token as string,
@@ -198,7 +198,7 @@ export async function startStack(o: StackOptions) {
       /** The daemon's mirror directory root: `agent/<task-id>` lives in the bare repository below it. */
       mirrorsDir: join(dataDir, `worker-${WORKER_NAME}`, "mirrors"),
       /** `workspaced cleanup <task-id>` against this daemon's data directory. */
-      cleanup: (taskId: string): Promise<Run> => exec([process.execPath, WORKERD, "cleanup", taskId], workerEnv),
+      cleanup: (taskId: string): Promise<Run> => exec([process.execPath, WORKSPACED, "cleanup", taskId], workerEnv),
       daemonLog,
       stop,
     };

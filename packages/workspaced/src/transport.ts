@@ -1,5 +1,5 @@
 import { ServerFrame, isUuidV7, newId, type Json } from "@nirvana/protocol";
-import { sessionDir, type Runner, type WorkerdConfig } from "./config.ts";
+import { sessionDir, type Runner, type WorkspacedConfig } from "./config.ts";
 import type { Outbox } from "./outbox.ts";
 import { must } from "./must.ts";
 import { FINAL_STATES, type SessionState } from "./schema.ts";
@@ -70,7 +70,7 @@ export type SocketLike = {
 };
 
 export type TransportOptions = {
-  config: WorkerdConfig;
+  config: WorkspacedConfig;
   store: SessionStore;
   outbox: Outbox;
   hooks?: TransportHooks;

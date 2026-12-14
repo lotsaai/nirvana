@@ -1,7 +1,7 @@
 import { dlopen, read } from "bun:ffi";
 import { constants, closeSync, ftruncateSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { secretsOf, workerDbPath, workerDir, type WorkerdConfig } from "./config.ts";
+import { secretsOf, workerDbPath, workerDir, type WorkspacedConfig } from "./config.ts";
 import { readProcStat } from "./identity.ts";
 import { openWorkerDb } from "./db.ts";
 import { must } from "./must.ts";
@@ -14,7 +14,7 @@ import { createTransport, type TransportOptions } from "./transport.ts";
 import { createWorkspaceManager } from "./workspaces.ts";
 
 export type DaemonOptions = {
-  config: WorkerdConfig;
+  config: WorkspacedConfig;
   /** Where credential values come from (redaction and the child's environment). Default process.env. */
   env?: Record<string, string | undefined>;
   /** Tests only: a fake adapter module for every child. */
