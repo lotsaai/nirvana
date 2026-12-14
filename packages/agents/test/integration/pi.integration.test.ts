@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { ModelRuntime, SessionManager, createAgentSession } from "@earendil-works/pi-coding-agent";
 import { run, safeEnv } from "@nirvana/workspace";
 import type { SessionSpec } from "../../src/types.ts";
+import { must } from "../helpers.ts";
 import { INTEGRATION, TEST_TIMEOUT_MS, makeSandbox, reapAndVerify, requirePiCredentials, runChild, type Sandbox } from "./helpers.ts";
 
 const MODEL = process.env.NIRVANA_IT_PI_MODEL ?? "gpt-6.2-sol";
@@ -81,8 +82,8 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
           "Create hello.ts in the current directory that prints the word hi (console.log). Run it with `bun hello.ts` to confirm. Keep it brief.",
       };
       const a = await runChild(sb, CHILD, { mode: "start", spec, ws, sessionDir }, env);
-      expect(a.info.some((m: any) => m.env?.hasClaudeToken === false)).toBe(true); // the child itself saw no token
-      expect(a.info.some((m: any) => m.env?.hasClaudeToken === true)).toBe(false);
+      expect(a.info.some((m) => m.env?.hasClaudeToken === false)).toBe(true); // the child itself saw no token
+      expect(a.info.some((m) => m.env?.hasClaudeToken === true)).toBe(false);
       expect(a.result?.status).toBe("completed");
       expect(existsSync(join(ws.path, "hello.ts"))).toBe(true);
       const ran = await run(["bun", "hello.ts"], ws.path, safeEnv());
@@ -115,7 +116,7 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
       const started = b1.events.find((e) => e.event.type === "session_started")?.event;
       const handle = started && started.type === "session_started" ? started.handle : undefined;
       expect(handle).toBeDefined();
-      expect(existsSync(String(handle!.sessionFile))).toBe(true);
+      expect(existsSync(String(must(handle, "a resume handle").sessionFile))).toBe(true);
       const doneB = join(ws.path, "done.txt");
       expect(existsSync(doneB)).toBe(false); // absent after the kill, before resume
 
@@ -126,8 +127,8 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
 
       const b2 = await runChild(sb, CHILD, { mode: "resume", spec, ws, sessionDir, handle }, env);
       expect(b2.result?.status).toBe("completed");
-      expect(b2.result?.handle.sessionId).toBe(handle!.sessionId);
-      expect(b2.result?.handle.sessionFile).toBe(handle!.sessionFile);
+      expect(b2.result?.handle.sessionId).toBe(must(handle, "a resume handle").sessionId);
+      expect(b2.result?.handle.sessionFile).toBe(must(handle, "a resume handle").sessionFile);
       const doneText = existsSync(doneB) ? readFileSync(doneB, "utf8") : undefined;
       expect(["ok", "ok\n"]).toContain(doneText as string);
     },
@@ -157,8 +158,8 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
           spec,
           ws,
           sessionDir,
-          handle: c1.result!.handle,
-          input: { answer: { questionId: q!.questionId, text: "hello" } },
+          handle: must(c1.result, "the first result").handle,
+          input: { answer: { questionId: must(q, "a question event").questionId, text: "hello" } },
         },
         env,
       );

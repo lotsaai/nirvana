@@ -15,6 +15,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createClaudeAdapter } from "../../src/claude.ts";
 import type { AgentRun, ResultEnvelope, ResumeHandle } from "../../src/types.ts";
+import { must } from "../helpers.ts";
 import { INTEGRATION, TEST_TIMEOUT_MS, makeSandbox, reapAndVerify, requireClaudeCredentials, runChild, type Sandbox } from "./helpers.ts";
 
 const MODEL = process.env.NIRVANA_IT_CLAUDE_MODEL ?? "claude-haiku-4-5";
@@ -38,8 +39,9 @@ function expectUsage(r: ResultEnvelope) {
   expect(r.usage.inputTokens + r.usage.outputTokens).toBeGreaterThan(0);
   expect(r.usage.outputTokens).toBeGreaterThan(0);
   expect(typeof r.usage.costUsd).toBe("number");
-  expect(r.usage.costUsd!).toBeGreaterThan(0);
-  expect(r.usage.costUsd!).toBeLessThan(1);
+  const cost = must(r.usage.costUsd, "a reported cost");
+  expect(cost).toBeGreaterThan(0);
+  expect(cost).toBeLessThan(1);
 }
 
 describe.skipIf(!INTEGRATION)(`claude adapter (real model ${MODEL})`, () => {
@@ -109,7 +111,7 @@ describe.skipIf(!INTEGRATION)(`claude adapter (real model ${MODEL})`, () => {
       const doneText = existsSync(doneFile) ? await readFile(doneFile, "utf8") : undefined;
       expect(["ok", "ok\n"]).toContain(doneText as string);
       // usage/cost across resume: the resumed run reports its own tokens and a per-run cost, not the restored total
-      expectUsage(b2.result!);
+      expectUsage(must(b2.result, "the resumed run result"));
     },
     TEST_TIMEOUT_MS,
   );
@@ -131,7 +133,9 @@ describe.skipIf(!INTEGRATION)(`claude adapter (real model ${MODEL})`, () => {
       expect(c1.status).toBe("waiting");
       expect(c1.question).toBeDefined();
       const c2 = await drive(
-        adapter.resume(c1.handle, { taskId: "it-c", prompt: "" }, ws, { answer: { questionId: c1.question!.questionId, text: "Blue" } }),
+        adapter.resume(c1.handle, { taskId: "it-c", prompt: "" }, ws, {
+          answer: { questionId: must(c1.question, "a pending question").questionId, text: "Blue" },
+        }),
       );
       expect(c2.status, c2.summary).toBe("completed");
       const f = join(ws.path, "color.txt");

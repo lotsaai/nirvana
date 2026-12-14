@@ -8,6 +8,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWorktreeDriver, run, safeEnv, type Workspace, type WorkspaceDriver } from "@nirvana/workspace";
 import type { AgentEventEnvelope, ResultEnvelope } from "../../src/types.ts";
+import { must } from "../helpers.ts";
 
 export const INTEGRATION = process.env.NIRVANA_INTEGRATION === "1";
 /** Several minutes: real models, plus a deliberate 8-25s sleep in the kill tests. */
@@ -125,7 +126,7 @@ export async function descendantsOf(root: number): Promise<Set<number>> {
     if (!/^\d+$/u.test(p)) continue;
     try {
       const stat = await readFile(`/proc/${p}/stat`, "utf8");
-      parent.set(+p, +stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]!);
+      parent.set(+p, +must(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1], `the parent pid in /proc/${p}/stat`));
     } catch {
       /* gone */
     }
@@ -161,11 +162,22 @@ export async function reapAndVerify(dir: string, known: Set<number>) {
   return { orphaned: left.length > 0, left, survivors };
 }
 
+/** What a child reports about itself besides its envelopes and result. */
+export interface ChildInfo {
+  env?: { hasClaudeToken: boolean };
+}
+
+/** One JSON line of a child's stdout. */
+interface ChildMessage extends ChildInfo {
+  envelope?: AgentEventEnvelope;
+  result?: ResultEnvelope;
+}
+
 export interface ChildOutcome {
   events: AgentEventEnvelope[];
   result?: ResultEnvelope;
   /** Extra JSON messages the child printed (anything that is not an envelope/result). */
-  info: Record<string, unknown>[];
+  info: ChildInfo[];
   killSent: boolean;
   /** The child and its descendants at the moment of the kill. */
   killedTree: Set<number>;
@@ -182,7 +194,7 @@ export interface ChildOutcome {
 export async function runChild(
   sandbox: Sandbox,
   script: string,
-  args: unknown,
+  args: object,
   env: Record<string, string | undefined>,
   opts: { killAfterToolCallMs?: number } = {},
 ): Promise<ChildOutcome> {
@@ -199,7 +211,7 @@ export async function runChild(
   let buf = "";
   const handleLine = (line: string) => {
     if (!line.trim()) return;
-    let msg: any;
+    let msg: ChildMessage;
     try {
       msg = JSON.parse(line);
     } catch {
