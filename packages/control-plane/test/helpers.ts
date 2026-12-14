@@ -37,3 +37,6 @@ export function addTask(db: ReturnType<typeof memDb>["db"], o: Partial<typeof ta
     .run();
   return id;
 }
+
+/** A fixed clock for ops: `now: at(500)`. */
+export const at = (ms: number) => () => ms;

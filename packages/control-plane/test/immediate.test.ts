@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createDb, openSqlite } from "@nirvana/db";
 import { claim } from "../src/index.ts";
-import { addTask, addWorker, fileDb } from "./helpers.ts";
+import { addTask, addWorker, at, fileDb } from "./helpers.ts";
 
 // The multi-process race relies on writers taking the write lock up front (BEGIN IMMEDIATE). This pins that
 // behavior deterministically, in one process, instead of hoping contention shows up.
@@ -43,9 +43,9 @@ test("the real claim takes the write lock up front, even when it would only read
   holderConn.run("BEGIN IMMEDIATE");
   try {
     const busyDb = createDb(openSqlite(path, { busyTimeoutMs: 0 }));
-    expect(() => claim(busyDb, { taskId: t, workerId: w, ttlMs: 1, now: 0 })).toThrow(/database is locked/);
+    expect(() => claim(busyDb, { taskId: t, workerId: w, ttlMs: 1, now: at(0) })).toThrow(/database is locked/);
   } finally {
     holderConn.run("ROLLBACK");
   }
-  expect(claim(db, { taskId: t, workerId: w, ttlMs: 1, now: 0 })).toMatchObject({ ok: false, reason: "not_queued" });
+  expect(claim(db, { taskId: t, workerId: w, ttlMs: 1, now: at(0) })).toMatchObject({ ok: false, reason: "not_queued" });
 });

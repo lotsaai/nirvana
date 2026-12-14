@@ -20,7 +20,7 @@ for (let r = 0; r < taskIds.length; r++) {
   const taskId = taskIds[r]!;
   try {
     if (mode === "immediate") {
-      const res = claim(db, { taskId, workerId, ttlMs: 30_000, now: Date.now() });
+      const res = claim(db, { taskId, workerId, ttlMs: 30_000, now: Date.now });
       if (res.ok) won.push(taskId);
       else if (res.reason === "not_queued") lost++;
       else bump(res.reason);

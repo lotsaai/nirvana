@@ -20,9 +20,9 @@ export type RaceReport = {
  */
 export async function runClaimRace(o: { procs: number; rounds: number; stepMs: number; mode: "immediate" | "deferred" }): Promise<RaceReport> {
   const { db, path } = fileDb();
-  const now = Date.now();
+  const created = Date.now();
   const workerIds = Array.from({ length: o.procs }, () => addWorker(db, { capacity: { slots: 1_000_000 } }));
-  const taskIds = Array.from({ length: o.rounds }, () => addTask(db, { requiredTags: [], createdAt: now, updatedAt: now }));
+  const taskIds = Array.from({ length: o.rounds }, () => addTask(db, { requiredTags: [], createdAt: created, updatedAt: created }));
   const t0 = Date.now() + Math.max(1500, o.procs * 150);
   const started = performance.now();
   const children = workerIds.map((w) =>

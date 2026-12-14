@@ -19,3 +19,10 @@ export type FailReason =
 /** Expected outcomes are values, never exceptions. */
 export type Fail = { ok: false; reason: FailReason; detail?: string };
 export type Ok<T = {}> = { ok: true; replay?: boolean } & T;
+
+/**
+ * Time source for an op. Ops read it once, inside the transaction after BEGIN IMMEDIATE has taken the write lock,
+ * so waiting for the lock cannot leave an op acting on a stale timestamp. Defaults to `Date.now`.
+ */
+export type Clock = () => number;
+export const readClock = (c: Clock | undefined): number => (c ?? Date.now)();
