@@ -21,8 +21,11 @@ describe("redaction", () => {
     expect(out).not.toContain(cred);
     expect(out).not.toContain(JSON.stringify(cred).slice(1, -1));
     expect(out).toContain("[redacted]");
-    // shape is preserved
     const r = redact(payload) as typeof payload;
+    // a secret embedded in JSON text is found in its escaped form (checked on the value, not on re-encoded output)
+    expect(r.asJson).not.toContain(JSON.stringify(cred).slice(1, -1));
+    expect(JSON.parse(r.asJson)).toEqual({ leaked: "[redacted]" });
+    // shape is preserved
     expect(r.nested.deep[1]).toBe(3);
     expect(r.nested.deep[2]).toBeNull();
     expect(r.nested.deep[3]).toBe(true);

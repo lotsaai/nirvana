@@ -210,6 +210,30 @@ for (const [prefer, skip] of suites) {
       expect(await readFile(join(workspace.path, "scratch.txt"), "utf8")).toBe("unsaved\n");
     });
 
+    test("checkpoints before deleting anything, then destroys strictly (call order through a recording driver)", async () => {
+      const f = fresh(prefer);
+      const { workspace } = await finished(f);
+      const calls: string[] = [];
+      const real = f.manager.driver;
+      const spy = createWorkspaceManager({
+        dataDir: f.dataDir,
+        prefer,
+        driver: {
+          ...real,
+          checkpoint: async (ws) => {
+            calls.push(`checkpoint(build output present: ${existsSync(join(ws.path, "node_modules"))})`);
+            await real.checkpoint(ws);
+          },
+          destroy: async (ws, o) => {
+            calls.push(`destroy(${JSON.stringify(o ?? {})})`);
+            await real.destroy(ws, o);
+          },
+        },
+      });
+      await spy.cleanup({ state: "closed", workspace, pgid: null });
+      expect(calls).toEqual(["checkpoint(build output present: true)", "destroy({})"]);
+    });
+
     test("refuses in any state but closed or interrupted and touches nothing", async () => {
       const f = fresh(prefer);
       const { workspace } = await finished(f);
