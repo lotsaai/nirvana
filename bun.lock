@@ -48,6 +48,14 @@
         "zod": "4.6.7",
       },
     },
+    "packages/workerd": {
+      "name": "@nirvana/workerd",
+      "version": "0.0.0",
+      "dependencies": {
+        "@nirvana/protocol": "workspace:*",
+        "@nirvana/workspace": "workspace:*",
+      },
+    },
     "packages/workspace": {
       "name": "@nirvana/workspace",
       "version": "0.0.0",
@@ -203,6 +211,8 @@
     "@nirvana/db": ["@nirvana/db@workspace:packages/db"],
 
     "@nirvana/protocol": ["@nirvana/protocol@workspace:packages/protocol"],
+
+    "@nirvana/workerd": ["@nirvana/workerd@workspace:packages/workerd"],
 
     "@nirvana/workspace": ["@nirvana/workspace@workspace:packages/workspace"],
 
