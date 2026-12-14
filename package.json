@@ -11,10 +11,16 @@
     "test:integration": "NIRVANA_INTEGRATION=1 bun test packages/agents/test/integration",
     "db:generate": "bun run --cwd packages/db generate",
     "serve": "bun packages/control-plane/src/main.ts",
-    "nirvana": "bun packages/control-plane/src/cli.ts"
+    "nirvana": "bun packages/control-plane/src/cli.ts",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "lint": "oxlint",
+    "lint:fix": "oxlint --fix"
   },
   "devDependencies": {
     "@types/bun": "latest",
+    "oxfmt": "^0.82.0",
+    "oxlint": "^1.97.0",
     "typescript": "^5"
   }
 }
