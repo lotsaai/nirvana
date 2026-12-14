@@ -216,7 +216,7 @@ describe.skipIf(!!noGit)("#13 base ref resolution", () => {
     );
     const proc = Bun.spawn(["git", "update-ref", "--stdin"], {
       cwd: mirror,
-      stdin: new TextEncoder().encode(lines.join("\n") + "\n"),
+      stdin: new TextEncoder().encode(`${lines.join("\n")}\n`),
       stdout: "ignore",
       stderr: "pipe",
     });
@@ -227,7 +227,7 @@ describe.skipIf(!!noGit)("#13 base ref resolution", () => {
       const del = lines.map((l) => l.replace(/^create (\S+) .*$/, "delete $1"));
       const p2 = Bun.spawn(["git", "update-ref", "--stdin"], {
         cwd: mirror,
-        stdin: new TextEncoder().encode(del.join("\n") + "\n"),
+        stdin: new TextEncoder().encode(`${del.join("\n")}\n`),
         stdout: "ignore",
       });
       await p2.exited;

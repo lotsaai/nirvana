@@ -112,11 +112,10 @@ export async function headReflogOrphans(wsPath: string): Promise<string[]> {
 export function orphanError(taskId: string, orphans: string[]): Error {
   return new Error(
     `workspace ${taskId}: ${orphans.length} commit(s) in the HEAD reflog are not reachable from any branch, tag or remote ` +
-      `and would be lost with the worktree; put them on a branch or pass discardChanges: true\n` +
-      orphans
+      `and would be lost with the worktree; put them on a branch or pass discardChanges: true\n${orphans
         .slice(0, 20)
         .map((s) => s.slice(0, 12))
-        .join("\n"),
+        .join("\n")}`,
   );
 }
 

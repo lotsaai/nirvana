@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { events, leases, tasks, workers } from "@nirvana/db";
 import { newId } from "@nirvana/protocol";
 import { eq } from "drizzle-orm";
-import { FakeWorker, claimOffers, startHarness, type Harness } from "./utils/index.ts";
+import type { FakeWorker } from "./utils/index.ts";
+import { claimOffers, startHarness, type Harness } from "./utils/index.ts";
 
 let h: Harness;
 afterEach(async () => h?.stop());

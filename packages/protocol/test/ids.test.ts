@@ -13,11 +13,11 @@ test("rejects v4, uppercase, no hyphens, bad version or variant, junk", () => {
     crypto.randomUUID(),
     id.toUpperCase(),
     id.replace(/-/g, ""),
-    id.slice(0, 14) + "4" + id.slice(15),
-    id.slice(0, 19) + "c" + id.slice(20),
+    `${id.slice(0, 14)}4${id.slice(15)}`,
+    `${id.slice(0, 19)}c${id.slice(20)}`,
     "x",
     "",
-    id + "0",
+    `${id}0`,
   ];
   for (const b of bad) expect(isUuidV7(b)).toBe(false);
   expect(isUuidV7(undefined)).toBe(false);

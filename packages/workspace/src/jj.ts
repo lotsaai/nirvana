@@ -299,8 +299,9 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         if (unsaved.length > 0) {
           throw new Error(
             `workspace ${ws.taskId}: ${unsaved.length} commit(s) are not reachable from ${ws.branch}; ` +
-              `removing the workspace would leave them on no branch. Move them onto the branch or pass discardChanges: true\n` +
-              unsaved.map((s) => s.slice(0, 12)).join("\n"),
+              `removing the workspace would leave them on no branch. Move them onto the branch or pass discardChanges: true\n${unsaved
+                .map((s) => s.slice(0, 12))
+                .join("\n")}`,
           );
         }
         // Detached-HEAD commits that jj never imported exist only in this worktree's reflog. jj-known commits are

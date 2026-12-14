@@ -254,13 +254,11 @@ describe("claude adapter", () => {
         queryFn: (args) => ((h = args.options.hooks!.PreToolUse![0]!.hooks[0]!), (async function* () {})()),
       });
       const run = answer ? adapter.resume({ agent: "claude", sessionId: "s", cwd: dir }, spec, ws, { answer }) : adapter.start(spec, ws);
-      return run
-        .result()
-        .then(() =>
-          h({ hook_event_name: "PreToolUse", tool_name: "AskUserQuestion", tool_input: two, tool_use_id: tu.id }, tu.id, {
-            signal: new AbortController().signal,
-          }),
-        );
+      return run.result().then(() =>
+        h({ hook_event_name: "PreToolUse", tool_name: "AskUserQuestion", tool_input: two, tool_use_id: tu.id }, tu.id, {
+          signal: new AbortController().signal,
+        }),
+      );
     };
     for (const out of [await hook(), await hook({ questionId: tu.id, text: "Blue" })]) {
       const o = out.hookSpecificOutput;

@@ -86,7 +86,7 @@ describe.skipIf(!INTEGRATION)(`claude adapter (real model ${MODEL})`, () => {
       expect(existsSync(doneFile)).toBe(false); // absent after the kill, before resume
 
       const reaped = await reapAndVerify(ws.path, b1.killedTree);
-      console.log(`orphaned: ${reaped.orphaned ? "YES " + JSON.stringify(reaped.left) : "NO"}`);
+      console.log(`orphaned: ${reaped.orphaned ? `YES ${JSON.stringify(reaped.left)}` : "NO"}`);
       expect(reaped.survivors).toEqual([]); // nothing of the killed run survives (cwd in worktree or descended from child)
       expect(existsSync(doneFile)).toBe(false); // still absent after cleanup, before resume
 

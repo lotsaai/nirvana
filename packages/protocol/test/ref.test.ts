@@ -107,7 +107,7 @@ describe("validateBaseRef", () => {
       "refs/remotes/origin/main",
       "refs/stash",
       "",
-      "A".repeat(40).toUpperCase() + "~1",
+      `${"A".repeat(40).toUpperCase()}~1`,
     ])
       no(s);
     for (const s of [undefined, null, 5, {}]) no(s);

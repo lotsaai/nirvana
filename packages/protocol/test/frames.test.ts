@@ -82,10 +82,10 @@ describe("worker frames", () => {
     ok(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: many.slice(0, MAX_BATCH_EVENTS) });
     const atCap = "x".repeat(MAX_STRING_BYTES);
     ok(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: atCap })] });
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: atCap + "x" })] });
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { deep: [{ s: atCap + "x" }] })] });
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: `${atCap}x` })] });
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { deep: [{ s: `${atCap}x` }] })] });
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { a: atCap, b: atCap, c: "y" })] }); // 256 KiB+
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { [atCap + "k"]: 1 })] }); // key too
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { [`${atCap}k`]: 1 })] }); // key too
     // multi-byte: 128 KiB limit is in bytes, not code units
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: "é".repeat(MAX_STRING_BYTES / 2 + 1) })] });
   });

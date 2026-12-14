@@ -120,7 +120,7 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
       expect(existsSync(doneB)).toBe(false); // absent after the kill, before resume
 
       const reaped = await reapAndVerify(ws.path, b1.killedTree);
-      console.log(`orphaned: ${reaped.orphaned ? "YES " + JSON.stringify(reaped.left) : "NO"}`);
+      console.log(`orphaned: ${reaped.orphaned ? `YES ${JSON.stringify(reaped.left)}` : "NO"}`);
       expect(reaped.survivors).toEqual([]); // nothing of the killed run survives (cwd in worktree or descended from child)
       expect(existsSync(doneB)).toBe(false); // still absent after cleanup, before resume
 

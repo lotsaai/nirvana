@@ -104,7 +104,7 @@ export async function liveProcs(dir: string, known: Set<number>) {
       let inside = known.has(+p);
       if (!inside) {
         const cwd = await readlink(`/proc/${p}/cwd`);
-        inside = cwd === dir || cwd.startsWith(dir + "/");
+        inside = cwd === dir || cwd.startsWith(`${dir}/`);
       }
       if (!inside) continue;
       const stat = await readFile(`/proc/${p}/stat`, "utf8");

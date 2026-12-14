@@ -1,4 +1,5 @@
-import { ServerFrame, newId } from "@nirvana/protocol";
+import type { ServerFrame } from "@nirvana/protocol";
+import { newId } from "@nirvana/protocol";
 
 type Frame = ServerFrame & Record<string, any>;
 export type Res = Frame & { t: "res"; ok: boolean };
