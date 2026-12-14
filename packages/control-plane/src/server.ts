@@ -3,12 +3,35 @@ import type { ServerWebSocket } from "bun";
 import { and, asc, count, eq, isNull } from "drizzle-orm";
 import { leases, tasks, workers } from "@nirvana/db";
 import {
-  ADMIN_FRAME_TYPES, AdminFrame, CLOSE, HelloFrame, MAX_FRAME_BYTES, MAX_TOKEN_CHARS, WORKER_FRAME_TYPES, WorkerFrame, isUuidV7, newId,
+  ADMIN_FRAME_TYPES,
+  AdminFrame,
+  CLOSE,
+  HelloFrame,
+  MAX_FRAME_BYTES,
+  MAX_TOKEN_CHARS,
+  WORKER_FRAME_TYPES,
+  WorkerFrame,
+  isUuidV7,
+  newId,
+  type Json,
 } from "@nirvana/protocol";
 import {
-  cancel, claim, createTask, cursorsFor, getSession, getTask, ingestEvents, liveLeasesFor, listTasks, openSession, readTranscript,
-  renew, sessionForTask, sweep,
+  cancel,
+  claim,
+  createTask,
+  cursorsFor,
+  getSession,
+  getTask,
+  ingestEvents,
+  liveLeasesFor,
+  listTasks,
+  openSession,
+  readTranscript,
+  renew,
+  sessionForTask,
+  sweep,
 } from "./index.ts";
+import { must } from "./must.ts";
 import type { Clock, Db, Fail } from "./types.ts";
 
 export type ServerOptions = {
@@ -32,6 +55,8 @@ export type ServerOptions = {
 };
 
 type Task = typeof tasks.$inferSelect;
+/** A frame the server sends: a type tag plus JSON fields. */
+type OutFrame = { t: string; [k: string]: Json | undefined };
 type Follower = { conn: Conn; sessionId: string; sent: number };
 type Conn = {
   role: "pending" | "admin" | "worker";
@@ -95,18 +120,17 @@ export function createControlServer(opts: ServerOptions) {
   const declines = new Map<string, Map<string, string>>();
   const conns = new Set<Conn>();
 
-  const send = (c: Conn, frame: { t: string; [k: string]: unknown }): number =>
-    opts.dropFrame?.(frame) ? 0 : (c.ws?.send(JSON.stringify(frame)) ?? 0);
+  const send = (c: Conn, frame: OutFrame): number => (opts.dropFrame?.(frame) ? 0 : (c.ws?.send(JSON.stringify(frame)) ?? 0));
   /**
    * A reply the socket dropped (Bun returns 0 past its backpressure limit) would leave the client waiting forever, so
    * the connection is closed instead; the client's pending requests then reject and it reconnects and retries.
    */
-  const reply = (c: Conn, frame: { t: string; [k: string]: unknown }): number => {
+  const reply = (c: Conn, frame: OutFrame): number => {
     const n = send(c, frame);
     if (n === 0) c.ws?.close(CLOSE.SLOW, "backpressure");
     return n;
   };
-  const res = (c: Conn, rid: string, fields: object = {}) => reply(c, { t: "res", rid, ok: true, ...fields });
+  const res = (c: Conn, rid: string, fields: { [k: string]: Json | undefined } = {}) => reply(c, { t: "res", rid, ok: true, ...fields });
   const fail = (c: Conn, rid: string, reason: string, detail?: string) =>
     reply(c, { t: "res", rid, ok: false, reason, ...(detail === undefined ? {} : { detail }) });
   const failOf = (c: Conn, rid: string, f: Fail) => fail(c, rid, f.reason, f.detail);
@@ -118,18 +142,19 @@ export function createControlServer(opts: ServerOptions) {
     const set = followers.get(sessionId);
     if (!set?.size) return;
     const session = getSession(db, sessionId);
-    for (const f of [...set]) {
+    for (const f of Array.from(set)) {
+      const ws = must(f.conn.ws, "follower socket");
       for (;;) {
         const rows = readTranscript(db, { sessionId, afterSeq: f.sent, limit: 200 });
         for (const e of rows) {
-          if (f.conn.ws!.getBufferedAmount() > MAX_BUFFERED) {
-            f.conn.ws!.close(CLOSE.SLOW, "slow follower");
+          if (ws.getBufferedAmount() > MAX_BUFFERED) {
+            ws.close(CLOSE.SLOW, "slow follower");
             break;
           }
           if (send(f.conn, { t: "event", session_id: sessionId, seq: e.seq, ts: e.ts, type: e.type, payload: e.payload }) === 0) break;
           f.sent = e.seq;
         }
-        if (rows.length < 200 || f.sent !== rows.at(-1)!.seq) break;
+        if (rows.length < 200 || f.sent !== rows.at(-1)?.seq) break;
       }
       if (session && session.status !== "running" && session.status !== "waiting" && f.sent >= session.lastEventSeq) {
         reply(f.conn, { t: "follow_end", session_id: sessionId, reason: session.status });
@@ -155,23 +180,21 @@ export function createControlServer(opts: ServerOptions) {
    */
   function dispatch(): void {
     const t = now();
-    const queued = db
-      .select()
-      .from(tasks)
-      .where(eq(tasks.status, "queued"))
-      .orderBy(asc(tasks.createdAt), asc(tasks.id))
-      .all();
+    const queued = db.select().from(tasks).where(eq(tasks.status, "queued")).orderBy(asc(tasks.createdAt), asc(tasks.id)).all();
     const queuedIds = new Set(queued.map((q) => q.id));
-    for (const key of offered.keys()) if (!queuedIds.has(key.split("\n")[0]!)) offered.delete(key);
+    for (const key of offered.keys()) if (!queuedIds.has(key.split("\n")[0] ?? key)) offered.delete(key);
     if (!queued.length) return;
     for (const [workerId, conn] of current) {
       const w = db.select().from(workers).where(eq(workers.id, workerId)).get();
       if (!w || w.status !== "online") continue;
-      const used = db
-        .select({ n: count() })
-        .from(leases)
-        .where(and(eq(leases.workerId, workerId), isNull(leases.releasedAt)))
-        .get()!.n;
+      const used = must(
+        db
+          .select({ n: count() })
+          .from(leases)
+          .where(and(eq(leases.workerId, workerId), isNull(leases.releasedAt)))
+          .get(),
+        "lease count row",
+      ).n;
       const free = w.capacity.slots - used;
       if (free <= 0) continue;
       const fits = queued.filter(
@@ -204,19 +227,24 @@ export function createControlServer(opts: ServerOptions) {
 
   // ---- hello
 
-  function hello(c: Conn, raw: unknown): void {
+  function hello(c: Conn, raw: Json): void {
+    const ws = must(c.ws, "hello socket");
     const p = HelloFrame.safeParse(raw);
-    if (!p.success) return void c.ws!.close(CLOSE.AUTH, "auth");
+    if (!p.success) return void ws.close(CLOSE.AUTH, "auth");
     const h = p.data;
     if (h.role === "admin") {
-      if (!timingSafeEqual(sha256(h.token), adminDigest)) return void c.ws!.close(CLOSE.AUTH, "auth");
+      if (!timingSafeEqual(sha256(h.token), adminDigest)) return void ws.close(CLOSE.AUTH, "auth");
       c.role = "admin";
       clearTimeout(c.authTimer);
       send(c, { t: "hello_ok", role: "admin" });
       return;
     }
-    const w = db.select().from(workers).where(eq(workers.tokenHash, sha256hex(h.token))).get();
-    if (!w) return void c.ws!.close(CLOSE.AUTH, "auth");
+    const w = db
+      .select()
+      .from(workers)
+      .where(eq(workers.tokenHash, sha256hex(h.token)))
+      .get();
+    if (!w) return void ws.close(CLOSE.AUTH, "auth");
     c.role = "worker";
     c.workerId = w.id;
     clearTimeout(c.authTimer);
@@ -249,26 +277,35 @@ export function createControlServer(opts: ServerOptions) {
   // ---- frame parsing shared by both roles
 
   const issue = (e: { issues: { path: PropertyKey[]; message: string }[] }) =>
-    e.issues.slice(0, 1).map((i) => `${i.path.join(".") || "frame"}: ${i.message}`).join("").slice(0, 300);
+    e.issues
+      .slice(0, 1)
+      .map((i) => `${i.path.join(".") || "frame"}: ${i.message}`)
+      .join("")
+      .slice(0, 300);
 
-  function badFrame(c: Conn, raw: unknown, detail: string): void {
-    const o = (raw ?? {}) as { rid?: unknown; session_id?: unknown; t?: unknown };
-    if (isUuidV7(o.rid)) return void fail(c, o.rid, "bad_frame", detail);
-    if (o.t === "session_events" && isUuidV7(o.session_id)) {
-      return void send(c, { t: "nack", session_id: o.session_id, reason: "bad_frame", detail });
+  /** A field of a parsed frame, or undefined when the frame is not an object. */
+  const fieldOf = (raw: Json, key: string): Json | undefined =>
+    raw !== null && typeof raw === "object" && !Array.isArray(raw) ? raw[key] : undefined;
+
+  function badFrame(c: Conn, raw: Json, detail: string): void {
+    const rid = fieldOf(raw, "rid");
+    const sessionId = fieldOf(raw, "session_id");
+    if (typeof rid === "string" && isUuidV7(rid)) return void fail(c, rid, "bad_frame", detail);
+    if (fieldOf(raw, "t") === "session_events" && typeof sessionId === "string" && isUuidV7(sessionId)) {
+      return void send(c, { t: "nack", session_id: sessionId, reason: "bad_frame", detail });
     }
     send(c, { t: "error", reason: "bad_frame", detail });
   }
 
   // ---- worker frames
 
-  function worker(c: Conn, raw: unknown): void {
-    const t = (raw as { t?: unknown } | null)?.t;
-    if (typeof t === "string" && ADMIN_FRAME_TYPES.has(t)) return void c.ws!.close(CLOSE.FORBIDDEN, "forbidden");
+  function worker(c: Conn, raw: Json): void {
+    const t = fieldOf(raw, "t");
+    if (typeof t === "string" && ADMIN_FRAME_TYPES.has(t)) return void must(c.ws, "worker socket").close(CLOSE.FORBIDDEN, "forbidden");
     const p = WorkerFrame.safeParse(raw);
     if (!p.success) return badFrame(c, raw, issue(p.error));
     const f = p.data;
-    const workerId = c.workerId!;
+    const workerId = must(c.workerId, "worker id");
     switch (f.t) {
       case "heartbeat":
         db.update(workers).set({ lastSeenAt: now() }).where(eq(workers.id, workerId)).run();
@@ -277,7 +314,7 @@ export function createControlServer(opts: ServerOptions) {
       case "claim": {
         const r = claim(db, { taskId: f.task_id, workerId, ttlMs: leaseTtlMs, now });
         if (!r.ok) return void failOf(c, f.rid, r);
-        const task = db.select().from(tasks).where(eq(tasks.id, f.task_id)).get()!;
+        const task = must(db.select().from(tasks).where(eq(tasks.id, f.task_id)).get(), "claimed task");
         res(c, f.rid, { lease_id: r.leaseId, expires_at: r.expiresAt, task: taskSpec(task), replay: r.replay === true });
         return;
       }
@@ -287,7 +324,13 @@ export function createControlServer(opts: ServerOptions) {
       }
       case "session_open": {
         const r = openSession(db, {
-          sessionId: f.session_id, taskId: f.task_id, workerId, leaseId: f.lease_id, runner: f.runner, workspace: f.workspace, now,
+          sessionId: f.session_id,
+          taskId: f.task_id,
+          workerId,
+          leaseId: f.lease_id,
+          runner: f.runner,
+          workspace: f.workspace,
+          now,
         });
         return void (r.ok ? res(c, f.rid, { replay: r.replay === true }) : failOf(c, f.rid, r));
       }
@@ -312,12 +355,14 @@ export function createControlServer(opts: ServerOptions) {
   // ---- admin frames
 
   function resolveSession(target: { task_id?: string | undefined; session_id?: string | undefined }) {
-    return target.session_id !== undefined ? getSession(db, target.session_id) : sessionForTask(db, target.task_id!);
+    return target.session_id !== undefined
+      ? getSession(db, target.session_id)
+      : sessionForTask(db, must(target.task_id, "task_id or session_id"));
   }
 
-  function admin(c: Conn, raw: unknown): void {
-    const t = (raw as { t?: unknown } | null)?.t;
-    if (typeof t === "string" && WORKER_FRAME_TYPES.has(t)) return void c.ws!.close(CLOSE.FORBIDDEN, "forbidden");
+  function admin(c: Conn, raw: Json): void {
+    const t = fieldOf(raw, "t");
+    if (typeof t === "string" && WORKER_FRAME_TYPES.has(t)) return void must(c.ws, "admin socket").close(CLOSE.FORBIDDEN, "forbidden");
     const p = AdminFrame.safeParse(raw);
     if (!p.success) return badFrame(c, raw, issue(p.error));
     const f = p.data;
@@ -325,7 +370,9 @@ export function createControlServer(opts: ServerOptions) {
       case "task.create": {
         const r = createTask(db, {
           ...(f.id === undefined ? {} : { id: f.id }),
-          title: f.title, prompt: f.prompt, repo: f.repo,
+          title: f.title,
+          prompt: f.prompt,
+          repo: f.repo,
           ...(f.base_ref === undefined ? {} : { baseRef: f.base_ref }),
           ...(f.required_tags === undefined ? {} : { requiredTags: f.required_tags }),
           ...(f.runner === undefined ? {} : { runner: f.runner }),
@@ -344,7 +391,15 @@ export function createControlServer(opts: ServerOptions) {
           task: taskView(g.task),
           active_lease: g.activeLease ? leaseView(g.activeLease) : null,
           leases: g.leases.map(leaseView),
-          session: s && { id: s.id, status: s.status, last_event_seq: s.lastEventSeq, worker_id: s.workerId, runner: s.runner, workspace: s.workspace, result: s.result },
+          session: s && {
+            id: s.id,
+            status: s.status,
+            last_event_seq: s.lastEventSeq,
+            worker_id: s.workerId,
+            runner: s.runner,
+            workspace: s.workspace,
+            result: s.result,
+          },
           declines: [...(declines.get(f.task_id) ?? [])].map(([worker_id, reason]) => ({ worker_id, reason })),
         });
         return;
@@ -357,7 +412,10 @@ export function createControlServer(opts: ServerOptions) {
           ...(f.after === undefined ? {} : { after: { createdAt: f.after.created_at, id: f.after.id } }),
         });
         const last = rows.at(-1);
-        res(c, f.rid, { tasks: rows.map(taskView), next: rows.length === limit && last ? { created_at: last.createdAt, id: last.id } : null });
+        res(c, f.rid, {
+          tasks: rows.map(taskView),
+          next: rows.length === limit && last ? { created_at: last.createdAt, id: last.id } : null,
+        });
         return;
       }
       case "task.cancel": {
@@ -400,7 +458,9 @@ export function createControlServer(opts: ServerOptions) {
         if (!s) return void fail(c, f.rid, "no_such_session");
         const fol: Follower = { conn: c, sessionId: s.id, sent: f.after_seq ?? 0 };
         c.followers.add(fol);
-        (followers.get(s.id) ?? followers.set(s.id, new Set()).get(s.id)!).add(fol);
+        const set = followers.get(s.id) ?? new Set<Follower>();
+        followers.set(s.id, set);
+        set.add(fol);
         res(c, f.rid, { session_id: s.id, task_id: s.taskId, status: s.status });
         pump(s.id);
         return;
@@ -430,7 +490,7 @@ export function createControlServer(opts: ServerOptions) {
       message(ws, message) {
         const c = ws.data;
         if (typeof message !== "string") return void ws.close(1003, "text frames only");
-        let raw: unknown;
+        let raw: Json;
         try {
           raw = JSON.parse(message);
         } catch {
@@ -439,14 +499,14 @@ export function createControlServer(opts: ServerOptions) {
         try {
           if (c.role === "pending") return hello(c, raw);
           if (c.role === "worker") {
-            if (current.get(c.workerId!) !== c) return; // superseded: closing, ignore whatever still arrives
+            if (current.get(must(c.workerId, "worker id")) !== c) return; // superseded: closing, ignore whatever still arrives
             return worker(c, raw);
           }
           admin(c, raw);
         } catch (e) {
           log(`handler error: ${(e as Error).message}`);
-          const rid = (raw as { rid?: unknown } | null)?.rid;
-          if (isUuidV7(rid)) fail(c, rid, "internal");
+          const rid = fieldOf(raw, "rid");
+          if (typeof rid === "string" && isUuidV7(rid)) fail(c, rid, "internal");
           else send(c, { t: "error", reason: "internal" });
         }
       },
@@ -454,11 +514,11 @@ export function createControlServer(opts: ServerOptions) {
         const c = ws.data;
         clearTimeout(c.authTimer);
         conns.delete(c);
-        for (const f of [...c.followers]) drop(f);
+        for (const f of Array.from(c.followers)) drop(f);
         // Only the current socket of a worker changes its presence; a superseded socket's close is ignored.
-        if (c.role === "worker" && current.get(c.workerId!) === c) {
-          current.delete(c.workerId!);
-          db.update(workers).set({ status: "offline", lastSeenAt: now() }).where(eq(workers.id, c.workerId!)).run();
+        if (c.role === "worker" && c.workerId !== undefined && current.get(c.workerId) === c) {
+          current.delete(c.workerId);
+          db.update(workers).set({ status: "offline", lastSeenAt: now() }).where(eq(workers.id, c.workerId)).run();
         }
       },
     },

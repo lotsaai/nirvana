@@ -53,10 +53,7 @@
       "indexes": {
         "outbox_session_seq": {
           "name": "outbox_session_seq",
-          "columns": [
-            "session_id",
-            "seq"
-          ],
+          "columns": ["session_id", "seq"],
           "isUnique": true
         }
       },
@@ -65,12 +62,8 @@
           "name": "outbox_session_id_sessions_id_fk",
           "tableFrom": "outbox",
           "tableTo": "sessions",
-          "columnsFrom": [
-            "session_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["session_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         }
@@ -217,16 +210,12 @@
       "indexes": {
         "sessions_lease": {
           "name": "sessions_lease",
-          "columns": [
-            "lease_id"
-          ],
+          "columns": ["lease_id"],
           "isUnique": true
         },
         "sessions_task": {
           "name": "sessions_task",
-          "columns": [
-            "task_id"
-          ],
+          "columns": ["task_id"],
           "isUnique": false
         }
       },

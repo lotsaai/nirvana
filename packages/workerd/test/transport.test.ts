@@ -1,10 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { newId } from "@nirvana/protocol";
+import { newId, type Json } from "@nirvana/protocol";
 import type { SocketLike } from "../src/index.ts";
 import { FakeCp } from "./fake-cp.ts";
 import { logLine, makeDaemon, waitFor, type Daemon } from "./utils.ts";
+import { must } from "../src/must.ts";
 
-const cleanup: (() => unknown)[] = [];
+const eventCount = (f: { [key: string]: Json }): number => (Array.isArray(f.events) ? f.events.length : 0);
+const cleanup: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   for (const f of cleanup.splice(0).reverse()) await f();
 });
@@ -16,11 +18,17 @@ function start(o: Partial<Parameters<typeof makeDaemon>[0]> = {}, cp = new FakeC
 }
 const ready = (d: Daemon) => waitFor(() => d.transport.isReady(), "the transport to be ready");
 const outboxCount = (d: Daemon, id: string) => d.outbox.count(id);
-const sessionOf = (d: Daemon, id: string) => d.store.get(id)!;
+const sessionOf = (d: Daemon, id: string) => must(d.store.get(id), "the session");
 /** A local session whose lease the server also reports as live. */
 function live(cp: FakeCp, d: Daemon, over: Parameters<Daemon["seed"]>[0] = {}) {
   const s = d.seed(over);
-  cp.leases.push({ lease_id: s.leaseId, task_id: s.taskId, session_id: s.opened ? s.id : null, expires_at: Date.now() + 30_000, task: cp.taskSpec(s.taskId) });
+  cp.leases.push({
+    lease_id: s.leaseId,
+    task_id: s.taskId,
+    session_id: s.opened ? s.id : null,
+    expires_at: Date.now() + 30_000,
+    task: cp.taskSpec(s.taskId),
+  });
   return s;
 }
 
@@ -32,8 +40,18 @@ test("hello carries the config and the live local sessions; no frame of the daem
   d.seed({ state: "closed" }); // final sessions are not listed
   d.transport.start();
   await ready(d);
-  const hello = cp.frames.find((f) => f.t === "hello")!;
-  expect(hello).toMatchObject({ role: "worker", token: d.config.token, tags: ["gpu"], capacity: { slots: 2 }, runners: ["claude"], sessions: [a.id] });
+  const hello = must(
+    cp.frames.find((f) => f.t === "hello"),
+    "the hello frame",
+  );
+  expect(hello).toMatchObject({
+    role: "worker",
+    token: d.config.token,
+    tags: ["gpu"],
+    capacity: { slots: 2 },
+    runners: ["claude"],
+    sessions: [a.id],
+  });
   expect(cp.invalid).toEqual([]);
 });
 
@@ -50,7 +68,10 @@ test("reconnects to a server that is not there yet, with backoff", async () => {
   const port = cp.port;
   await cp.stop();
   let attempts = 0;
-  const create = (url: string) => (attempts++, new WebSocket(url) as unknown as SocketLike);
+  const create = (url: string): SocketLike => {
+    attempts++;
+    return new WebSocket(url);
+  };
   const d = makeDaemon({ cpUrl: `ws://127.0.0.1:${port}/ws`, createSocket: create });
   cleanup.push(() => d.stop());
   d.transport.start();
@@ -92,7 +113,7 @@ test("offer -> claim: the reply is journaled as `claimed` and the supervisor hoo
   cp.offer(taskId);
   const row = await waitFor(() => d.store.forTask(taskId)[0], "the claimed session");
   expect(row).toMatchObject({ state: "claimed", opened: false, runner: "claude", taskId });
-  expect(row.leaseId).toBe(cp.leases[0]!.lease_id);
+  expect(row.leaseId).toBe(must(cp.leases[0], "the first lease").lease_id);
   expect(row.dir).toBe(`${d.dir}/worker-w1/sessions/${row.id}`);
   expect(row.task).toMatchObject({ id: taskId, prompt: "p" });
   expect(seen).toEqual([row.id]);
@@ -149,7 +170,7 @@ test("#11 a task with a retained local session is declined, not claimed", async 
   cp.offer(taskId);
   const dec = await waitFor(() => cp.of("decline")[0], "a decline");
   expect(dec).toMatchObject({ task_id: taskId });
-  expect(String(dec.reason)).toMatch(/workspace retained/);
+  expect(String(dec.reason)).toMatch(/workspace retained/u);
   expect(cp.of("claim")).toEqual([]);
   expect(d.store.forTask(taskId)).toHaveLength(1);
   // other tasks are still claimed
@@ -244,10 +265,10 @@ test("hello cursors are the truth: rows <= cursor are deleted with acked_seq, an
   cp.leases = [{ lease_id: s.leaseId, task_id: s.taskId, session_id: s.id, expires_at: Date.now() + 30_000, task: cp.taskSpec(s.taskId) }];
   d.transport.start();
   await waitFor(() => sessionOf(d, s.id).ackedSeq === 10, "all events acked");
-  const first = cp.batches(s.id)[0]!;
-  expect((first.events as { seq: number }[])[0]!.seq).toBe(7);
+  const first = must(cp.batches(s.id)[0], "the first batch");
+  expect(must((first.events as { seq: number }[])[0], "the first event").seq).toBe(7);
   expect(outboxCount(d, s.id)).toBe(0);
-  expect(cp.events.get(s.id)!.map((e) => e.seq)).toEqual([7, 8, 9, 10]);
+  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.seq)).toEqual([7, 8, 9, 10]);
 });
 
 test("batching: at most 100 events and 512 KiB per frame, at most 500 in flight; every event arrives once, in order", async () => {
@@ -261,8 +282,8 @@ test("batching: at most 100 events and 512 KiB per frame, at most 500 in flight;
   await waitFor(() => sessionOf(d, s.id).ackedSeq === 1500, "1500 events acked");
   const sizes = cp.batches(s.id).map((f) => JSON.stringify(f).length);
   expect(Math.max(...sizes)).toBeLessThanOrEqual(512 * 1024 + 300);
-  expect(Math.max(...cp.batches(s.id).map((f) => (f.events as unknown[]).length))).toBeLessThanOrEqual(100);
-  expect(cp.events.get(s.id)!.map((e) => e.seq)).toEqual(Array.from({ length: 1500 }, (_, i) => i + 1));
+  expect(Math.max(...cp.batches(s.id).map((f) => eventCount(f)))).toBeLessThanOrEqual(100);
+  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.seq)).toEqual(Array.from({ length: 1500 }, (_, i) => i + 1));
   expect(cp.invalid).toEqual([]);
 });
 
@@ -277,27 +298,26 @@ test("the in-flight cap holds back events while 500 are unacked", async () => {
   await waitFor(() => cp.batches(s.id).length >= 3, "batches");
   const hbs = cp.of("heartbeat").length;
   await waitFor(() => cp.of("heartbeat").length > hbs + 2, "heartbeats");
-  const sent = cp.batches(s.id).reduce((n, f) => n + (f.events as unknown[]).length, 0);
+  const sent = cp.batches(s.id).reduce((n, f) => n + eventCount(f), 0);
   expect(sent).toBe(250);
 });
 
 test("#6 the stalled window: a batch the server swallowed (connection up, heartbeats answered) is resent after the stall timeout", async () => {
-  const { cp, d, } = start({ timing: { stallMs: 80 } });
+  const { cp, d } = start({ timing: { stallMs: 80 } });
   const s = live(cp, d, { state: "running", opened: true });
   for (let i = 1; i <= 450; i++) d.outbox.enqueue(s.id, "e", { i });
   cp.dropBatches = 1; // the first 100-event batch vanishes: later batches arrive as a gap and are not taken
   d.transport.start();
   await waitFor(() => sessionOf(d, s.id).ackedSeq === 450, "all 450 events acked despite the lost batch");
-  expect(cp.events.get(s.id)!.map((e) => e.seq)).toEqual(Array.from({ length: 450 }, (_, i) => i + 1));
+  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.seq)).toEqual(Array.from({ length: 450 }, (_, i) => i + 1));
   expect(d.logs.some((l) => l.startsWith("stall:"))).toBe(true);
   expect(cp.of("hello")).toHaveLength(1); // no reconnect was needed
 });
 
 test("#6 a send that throws rewinds `sent` to `acked`; the events still arrive", async () => {
   let throws = 1;
-  let spy: SocketLike;
   const create = (url: string): SocketLike => {
-    const ws = new WebSocket(url) as unknown as SocketLike;
+    const ws: SocketLike = new WebSocket(url);
     const real = ws.send.bind(ws);
     ws.send = (data: string) => {
       if (throws > 0 && data.includes('"session_events"')) {
@@ -306,7 +326,7 @@ test("#6 a send that throws rewinds `sent` to `acked`; the events still arrive",
       }
       return real(data);
     };
-    return (spy = ws);
+    return ws;
   };
   const { cp, d } = start({ createSocket: create });
   const s = live(cp, d, { state: "running", opened: true });
@@ -314,8 +334,7 @@ test("#6 a send that throws rewinds `sent` to `acked`; the events still arrive",
   d.transport.start();
   await waitFor(() => sessionOf(d, s.id).ackedSeq === 250, "all events acked after a throwing send");
   expect(throws).toBe(0);
-  expect(cp.events.get(s.id)!.map((e) => e.seq)).toEqual(Array.from({ length: 250 }, (_, i) => i + 1));
-  void spy!;
+  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.seq)).toEqual(Array.from({ length: 250 }, (_, i) => i + 1));
 });
 
 test("#6 several batches in flight for a session the server lost: the later no_such_session nacks do not block the reopened session", async () => {
@@ -326,7 +345,7 @@ test("#6 several batches in flight for a session the server lost: the later no_s
   d.transport.start();
   await waitFor(() => sessionOf(d, s.id).ackedSeq === 450, "all events acked after the reopen");
   expect(cp.of("session_open")).toHaveLength(1);
-  expect(cp.events.get(s.id)!.map((e) => e.seq)).toEqual(Array.from({ length: 450 }, (_, i) => i + 1));
+  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.seq)).toEqual(Array.from({ length: 450 }, (_, i) => i + 1));
   expect(d.logs.some((l) => l.includes("holding it"))).toBe(false);
 });
 
@@ -340,7 +359,7 @@ test("events enqueued while connected are pumped at once, without waiting for a 
   logLine(s.dir, "from-the-log", { x: 1 });
   d.tail.drain(s.id);
   await waitFor(() => sessionOf(d, s.id).ackedSeq === 2, "the tailed event to be acked");
-  expect(cp.events.get(s.id)!.map((e) => e.type)).toEqual(["e", "from-the-log"]);
+  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.type)).toEqual(["e", "from-the-log"]);
 });
 
 // ---- renewal and terminal reconciliation (#7)
@@ -349,7 +368,14 @@ test("lease renewal: live sessions renew; one with a result queued does not", as
   const { cp, d } = start();
   const live = d.seed({ state: "running", opened: true });
   const done = d.seed({ state: "running", opened: true });
-  for (const s of [live, done]) cp.leases.push({ lease_id: s.leaseId, task_id: s.taskId, session_id: s.id, expires_at: Date.now() + 30_000, task: cp.taskSpec(s.taskId) });
+  for (const s of [live, done])
+    cp.leases.push({
+      lease_id: s.leaseId,
+      task_id: s.taskId,
+      session_id: s.id,
+      expires_at: Date.now() + 30_000,
+      task: cp.taskSpec(s.taskId),
+    });
   cp.dropBatches = 1e9; // keep the result unacked
   d.outbox.enqueueResult(done.id, { status: "completed" });
   d.transport.start();
@@ -432,7 +458,15 @@ test("#7 hello reconciliation: result in (cursor >= terminal_seq) => closed even
   const noResult = d.seed({ state: "running", opened: true });
   d.outbox.enqueue(noResult.id, "e", {});
   const stillLive = d.seed({ state: "running", opened: true });
-  cp.leases = [{ lease_id: stillLive.leaseId, task_id: stillLive.taskId, session_id: stillLive.id, expires_at: Date.now() + 30_000, task: cp.taskSpec(stillLive.taskId) }];
+  cp.leases = [
+    {
+      lease_id: stillLive.leaseId,
+      task_id: stillLive.taskId,
+      session_id: stillLive.id,
+      expires_at: Date.now() + 30_000,
+      task: cp.taskSpec(stillLive.taskId),
+    },
+  ];
   d.transport.start();
   await ready(d);
   expect(sessionOf(d, closedS.id)).toMatchObject({ state: "closed", ackedSeq: 2 });
@@ -475,5 +509,5 @@ test("a batch frame never exceeds maxBatchBytes in UTF-8 bytes, non-ASCII payloa
   const sizes = cp.batches(s.id).map((f) => Buffer.byteLength(JSON.stringify(f)));
   expect(Math.max(...sizes)).toBeLessThanOrEqual(limit);
   expect(cp.batches(s.id).length).toBeGreaterThan(5);
-  expect(cp.events.get(s.id)!.map((e) => e.seq)).toEqual(Array.from({ length: 120 }, (_, i) => i + 1));
+  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.seq)).toEqual(Array.from({ length: 120 }, (_, i) => i + 1));
 });

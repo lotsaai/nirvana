@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import type { Json } from "@nirvana/protocol";
 import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 // worker.db: the daemon's own database, migrated by the daemon (one migrator per database). Every primary key is a
@@ -24,10 +25,10 @@ export const sessions = sqliteTable(
     leaseId: text().notNull(),
     runner: text({ enum: ["claude", "pi"] }).notNull(),
     /** The task spec as the control plane sent it. */
-    task: text({ mode: "json" }).notNull().$type<Record<string, unknown>>(),
+    task: text({ mode: "json" }).notNull().$type<object>(),
     state: text({ enum: SESSION_STATE }).notNull().default("claimed"),
     /** {driver, path, branch, repoPath, baseSha, baseRef}; null until prepared, and when preparation failed permanently. */
-    workspace: text({ mode: "json" }).$type<Record<string, unknown>>(),
+    workspace: text({ mode: "json" }).$type<{ [key: string]: Json }>(),
     /** True once the control plane accepted `session_open` (or reported a cursor for the session). */
     opened: integer({ mode: "boolean" }).notNull().default(false),
     // The child's identity, null until it publishes it. `pid_start` is /proc/<pid>/stat field 22.
@@ -64,7 +65,7 @@ export const outbox = sqliteTable(
     seq: integer().notNull(),
     type: text().notNull(),
     ts: text().notNull(),
-    payload: text({ mode: "json" }).notNull().$type<unknown>(),
+    payload: text({ mode: "json" }).notNull().$type<Json>(),
   },
   (t) => [uniqueIndex("outbox_session_seq").on(t.sessionId, t.seq)],
 );

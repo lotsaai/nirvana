@@ -24,11 +24,14 @@ export type WorkerdConfig = {
 /** hello lists every unresolved session and the protocol allows 1000 ids; unresolved sessions never exceed the slots (see the transport). */
 export const MAX_SLOTS = 1000;
 export const DEFAULT_CP_URL = "ws://127.0.0.1:7878/ws";
-const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 
 const csv = (s: string | undefined): string[] =>
-  (s ?? "").split(",").map((x) => x.trim()).filter((x) => x !== "");
+  (s ?? "")
+    .split(",")
+    .map((x) => x.trim())
+    .filter((x) => x !== "");
 
 /**
  * Parse and validate the configuration from an environment:
@@ -44,10 +47,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (!token) throw new Error("NIRVANA_WORKER_TOKEN is required");
   if (token.length > MAX_TOKEN_CHARS) throw new Error(`NIRVANA_WORKER_TOKEN must be at most ${MAX_TOKEN_CHARS} characters`);
   const cpUrl = env.NIRVANA_CP_URL || DEFAULT_CP_URL;
-  if (!/^wss?:\/\//.test(cpUrl)) throw new Error("NIRVANA_CP_URL must be a ws:// or wss:// URL");
+  if (!/^wss?:\/\//u.test(cpUrl)) throw new Error("NIRVANA_CP_URL must be a ws:// or wss:// URL");
   const slotsRaw = env.NIRVANA_WORKER_SLOTS || "1";
   const slots = Number(slotsRaw);
-  if (!Number.isInteger(slots) || slots < 1 || slots > MAX_SLOTS) throw new Error(`NIRVANA_WORKER_SLOTS must be an integer from 1 to ${MAX_SLOTS}`);
+  if (!Number.isInteger(slots) || slots < 1 || slots > MAX_SLOTS)
+    throw new Error(`NIRVANA_WORKER_SLOTS must be an integer from 1 to ${MAX_SLOTS}`);
   const runners = csv(env.NIRVANA_WORKER_RUNNERS ?? "claude,pi");
   if (!runners.length || runners.length > 2 || runners.some((r) => r !== "claude" && r !== "pi")) {
     throw new Error("NIRVANA_WORKER_RUNNERS must be a comma list of claude and/or pi");
@@ -75,7 +79,10 @@ export const workerDbPath = (c: Pick<WorkerdConfig, "dataDir" | "name">) => join
 export const sessionDir = (c: Pick<WorkerdConfig, "dataDir" | "name">, sessionId: string) => join(workerDir(c), "sessions", sessionId);
 
 /** The secret values to redact: the worker token and the values of the configured credential variables (that are set). */
-export function secretsOf(c: Pick<WorkerdConfig, "token" | "credentialEnv">, env: Record<string, string | undefined> = process.env): string[] {
+export function secretsOf(
+  c: Pick<WorkerdConfig, "token" | "credentialEnv">,
+  env: Record<string, string | undefined> = process.env,
+): string[] {
   const out = [c.token];
   for (const n of c.credentialEnv) {
     const v = env[n];

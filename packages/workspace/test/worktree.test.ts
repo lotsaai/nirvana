@@ -1,11 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createWorktreeDriver, run, runChecked, safeEnv } from "../src/index.ts";
+import { createWorktreeDriver, jjHubPath, run, runChecked, safeEnv } from "../src/index.ts";
 import { collect, GRACE_MS, type CollectControl } from "../src/exec.ts";
-import { isolateHome } from "./helpers.ts";
+import { isolateHome, must } from "./helpers.ts";
 
 let tmp: string;
 let home: Awaited<ReturnType<typeof isolateHome>>;
@@ -58,7 +58,7 @@ describe("create", () => {
     const f = fresh();
     const ws = await create(f);
     await writeFile(join(ws.path, "keep.txt"), "x\n");
-    await expect(create(f)).rejects.toThrow(/workspace path already exists/);
+    await expect(create(f)).rejects.toThrow(/workspace path already exists/u);
     expect(existsSync(join(ws.path, "keep.txt"))).toBe(true);
     expect(await git(repo, "branch", "--list", ws.branch)).toContain(ws.branch);
   });
@@ -66,21 +66,19 @@ describe("create", () => {
   test("rejects unsafe task ids", async () => {
     const { driver } = fresh();
     for (const bad of ["../x", "a/b", "", "-x", "a b", "x.lock"]) {
-      await expect(driver.create({ taskId: bad, repoPath: repo, baseRef: "main" })).rejects.toThrow(/invalid task id/);
+      await expect(driver.create({ taskId: bad, repoPath: repo, baseRef: "main" })).rejects.toThrow(/invalid task id/u);
     }
   });
 
   test("rejects an unknown base ref", async () => {
     const f = fresh();
-    await expect(f.driver.create({ taskId: f.id, repoPath: repo, baseRef: "nope" })).rejects.toThrow(/rev-parse.*failed/);
+    await expect(f.driver.create({ taskId: f.id, repoPath: repo, baseRef: "nope" })).rejects.toThrow(/rev-parse.*failed/u);
     expect(existsSync(join(tmp, "ws", f.id, f.id))).toBe(false);
   });
 
   test("a base ref that looks like an option is rejected, not interpreted", async () => {
     const f = fresh();
-    await expect(
-      f.driver.create({ taskId: f.id, repoPath: repo, baseRef: "--output=/tmp/x" }),
-    ).rejects.toThrow(/rev-parse.*failed/);
+    await expect(f.driver.create({ taskId: f.id, repoPath: repo, baseRef: "--output=/tmp/x" })).rejects.toThrow(/rev-parse.*failed/u);
     expect(existsSync(join(tmp, "ws", f.id, f.id))).toBe(false);
   });
 
@@ -96,12 +94,47 @@ describe("create", () => {
       await f.driver.destroy(ws, { deleteBranch: true });
       expect(existsSync(ws.path)).toBe(false);
     } finally {
-      for (const [k, v] of [["GIT_DIR", saved.d], ["GIT_WORK_TREE", saved.w], ["GIT_INDEX_FILE", saved.i]] as const) {
+      for (const [k, v] of [
+        ["GIT_DIR", saved.d],
+        ["GIT_WORK_TREE", saved.w],
+        ["GIT_INDEX_FILE", saved.i],
+      ] as const) {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
     }
   });
+
+  // git reads every worktrees/* admin dir during `worktree add`; a concurrent add has created its dir before it has
+  // written commondir, and the reader dies with "failed to read .../commondir". The add must wait for it.
+  test("an add waits while another add is mid-flight in the same repository", async () => {
+    const f = fresh();
+    const admin = join(repo, ".git", "worktrees", `${f.id}-half`);
+    const lock = `${jjHubPath(join(tmp, "ws", f.id), repo)}.worktrees.lock`;
+    await mkdir(admin, { recursive: true });
+    await writeFile(join(admin, "gitdir"), join(tmp, "nowhere", ".git"));
+    await writeFile(join(admin, "HEAD"), "ref: refs/heads/half\n");
+    await writeFile(join(admin, "commondir"), "");
+    await mkdir(join(lock, ".."), { recursive: true });
+    await mkdir(lock);
+    try {
+      let settled = false;
+      const outcome = create(f)
+        .then(
+          () => "created",
+          (e: Error) => e.message,
+        )
+        .finally(() => void (settled = true));
+      await Bun.sleep(500);
+      expect(settled).toBe(false);
+      await rm(admin, { recursive: true, force: true });
+      await rm(lock, { recursive: true, force: true });
+      expect(await outcome).toBe("created");
+    } finally {
+      await rm(admin, { recursive: true, force: true });
+      await rm(lock, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe("destroy", () => {
@@ -126,23 +159,21 @@ describe("destroy", () => {
     const f = fresh();
     const ws = await create(f);
     await f.driver.destroy(ws);
-    await expect(f.driver.destroy({ ...ws, repoPath: tmp }, { deleteBranch: true })).rejects.toThrow(
-      /failed/,
-    );
+    await expect(f.driver.destroy({ ...ws, repoPath: tmp }, { deleteBranch: true })).rejects.toThrow(/failed/u);
   });
 
   test("a failing cleanup prune is reported even without deleteBranch", async () => {
     const f = fresh();
     const ws = await create(f);
     await f.driver.destroy(ws);
-    await expect(f.driver.destroy({ ...ws, repoPath: tmp })).rejects.toThrow(/worktree prune.*failed/);
+    await expect(f.driver.destroy({ ...ws, repoPath: tmp })).rejects.toThrow(/worktree prune.*failed/u);
   });
 
   test("refuses to drop uncommitted work unless discardChanges is set", async () => {
     const f = fresh();
     const ws = await create(f);
     await writeFile(join(ws.path, "scratch.txt"), "unsaved\n");
-    await expect(f.driver.destroy(ws)).rejects.toThrow(/uncommitted, untracked or ignored files/);
+    await expect(f.driver.destroy(ws)).rejects.toThrow(/uncommitted, untracked or ignored files/u);
     expect(existsSync(join(ws.path, "scratch.txt"))).toBe(true);
     await f.driver.destroy(ws, { discardChanges: true, deleteBranch: true });
     expect(existsSync(ws.path)).toBe(false);
@@ -153,7 +184,7 @@ describe("destroy", () => {
     const ws = await create(f);
     await writeFile(join(ws.path, "local.ignored"), "secret config\n");
     expect(await git(ws.path, "status", "--porcelain")).toBe(""); // plain status hides it
-    await expect(f.driver.destroy(ws)).rejects.toThrow(/uncommitted, untracked or ignored files[\s\S]*local\.ignored/);
+    await expect(f.driver.destroy(ws)).rejects.toThrow(/uncommitted, untracked or ignored files[\s\S]*local\.ignored/u);
     expect(existsSync(join(ws.path, "local.ignored"))).toBe(true);
     await f.driver.destroy(ws, { discardChanges: true });
     expect(existsSync(ws.path)).toBe(false);
@@ -163,7 +194,7 @@ describe("destroy", () => {
     const f = fresh();
     const ws = await create(f);
     await git(repo, "worktree", "lock", ws.path);
-    await expect(f.driver.destroy(ws)).rejects.toThrow(/worktree remove.*failed/);
+    await expect(f.driver.destroy(ws)).rejects.toThrow(/worktree remove.*failed/u);
     expect(existsSync(ws.path)).toBe(true);
     await git(repo, "worktree", "unlock", ws.path);
     await f.driver.destroy(ws);
@@ -177,7 +208,7 @@ describe("destroy", () => {
       beforeRemove: async (w) => void (await writeFile(join(w.path, "late.txt"), "raced in\n")),
     });
     const ws = await driver.create({ taskId: f.id, repoPath: repo, baseRef: "main" });
-    await expect(driver.destroy(ws)).rejects.toThrow(/worktree remove.*failed/);
+    await expect(driver.destroy(ws)).rejects.toThrow(/worktree remove.*failed/u);
     expect(existsSync(join(ws.path, "late.txt"))).toBe(true);
     await driver.destroy(ws, { discardChanges: true });
     expect(existsSync(ws.path)).toBe(false);
@@ -190,11 +221,14 @@ describe("destroy", () => {
     await writeFile(join(ws.path, "b.txt"), "b\n");
     await git(ws.path, "add", ".");
     await git(ws.path, "commit", "-q", "-m", "two files");
-    for (const [file, flag] of [["a.txt", "--skip-worktree"], ["b.txt", "--assume-unchanged"]] as const) {
+    for (const [file, flag] of [
+      ["a.txt", "--skip-worktree"],
+      ["b.txt", "--assume-unchanged"],
+    ] as const) {
       await git(ws.path, "update-index", flag, file);
       await writeFile(join(ws.path, file), "hidden edit\n");
       expect(await git(ws.path, "status", "--porcelain")).toBe(""); // status cannot see it
-      await expect(f.driver.destroy(ws)).rejects.toThrow(/skip-worktree|assume-unchanged/);
+      await expect(f.driver.destroy(ws)).rejects.toThrow(/skip-worktree|assume-unchanged/u);
       expect(existsSync(ws.path)).toBe(true);
       expect(await Bun.file(join(ws.path, file)).text()).toBe("hidden edit\n");
       await git(ws.path, "update-index", flag.replace("--", "--no-"), file);
@@ -212,12 +246,12 @@ describe("destroy", () => {
     await git(ws.path, "add", ".");
     await git(ws.path, "commit", "-q", "-m", "orphan-to-be");
     const head = await git(ws.path, "rev-parse", "HEAD");
-    await expect(f.driver.destroy(ws)).rejects.toThrow(/not reachable from agent\//);
+    await expect(f.driver.destroy(ws)).rejects.toThrow(/not reachable from agent\//u);
     expect(existsSync(ws.path)).toBe(true);
     // Opting in discards the worktree; the commit is then only recoverable by sha.
     await f.driver.destroy(ws, { discardChanges: true });
     expect(existsSync(ws.path)).toBe(false);
-    expect(head).toMatch(/^[0-9a-f]{40}$/);
+    expect(head).toMatch(/^[0-9a-f]{40}$/u);
   });
 
   test("allows a clean detached HEAD whose commits are on the branch", async () => {
@@ -317,7 +351,7 @@ describe("exec", () => {
         c.error(new Error("pipe broke"));
       },
     });
-    await expect(collect(stream, 1024)).rejects.toThrow(/pipe broke/);
+    await expect(collect(stream, 1024)).rejects.toThrow(/pipe broke/u);
   });
 
   test("a read cancelled by the runner is not an error", async () => {
@@ -326,16 +360,21 @@ describe("exec", () => {
     const done = collect(stream, 1024, ctl);
     await Bun.sleep(10);
     ctl.cancelled = true;
-    await ctl.reader!.cancel();
+    await must(ctl.reader, "the stream reader").cancel();
     expect((await done).text).toBe("");
   });
 
   test("truncates output per stream with a marker", async () => {
     const f = fresh();
     const ws = await create(f);
-    const r = await f.driver.exec(ws, ["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a; head -c 10 /dev/zero | tr '\\0' b >&2"], undefined, {
-      maxOutputBytes: 100,
-    });
+    const r = await f.driver.exec(
+      ws,
+      ["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a; head -c 10 /dev/zero | tr '\\0' b >&2"],
+      undefined,
+      {
+        maxOutputBytes: 100,
+      },
+    );
     expect(r.code).toBe(0);
     expect(r.truncated).toBe(true);
     expect(r.timedOut).toBe(false);
@@ -356,10 +395,13 @@ describe("truncated git output fails closed", () => {
   test("runChecked throws when output was truncated", async () => {
     await expect(
       runChecked(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a"], tmp, safeEnv(), { maxOutputBytes: 100, requireCompleteOutput: true }),
-    ).rejects.toThrow(/truncated/);
+    ).rejects.toThrow(/truncated/u);
     // Without the flag, or when only stderr is huge, a successful command does not throw.
     await runChecked(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a"], tmp, safeEnv(), { maxOutputBytes: 100 });
-    await runChecked(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a >&2"], tmp, safeEnv(), { maxOutputBytes: 100, requireCompleteOutput: true });
+    await runChecked(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a >&2"], tmp, safeEnv(), {
+      maxOutputBytes: 100,
+      requireCompleteOutput: true,
+    });
     expect(await runChecked(["echo", "ok"], tmp, safeEnv(), { maxOutputBytes: 100 })).toBe("ok\n");
   });
 
@@ -381,7 +423,7 @@ describe("truncated git output fails closed", () => {
     expect(listing.truncated).toBe(true);
     await git(ws.path, "update-index", "--assume-unchanged", "d/zzz-last.txt");
     await writeFile(join(dir, "zzz-last.txt"), "precious\n");
-    await expect(f.driver.destroy(ws)).rejects.toThrow(/assume-unchanged|skip-worktree/);
+    await expect(f.driver.destroy(ws)).rejects.toThrow(/assume-unchanged|skip-worktree/u);
     expect(existsSync(join(dir, "zzz-last.txt"))).toBe(true);
   }, 15000);
 });

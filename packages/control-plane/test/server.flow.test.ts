@@ -1,8 +1,10 @@
+import { must, pluck, stringField } from "./helpers.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { events, leases, tasks, workers } from "@nirvana/db";
-import { newId } from "@nirvana/protocol";
+import { newId, type ServerMessage } from "@nirvana/protocol";
 import { eq } from "drizzle-orm";
-import { FakeWorker, claimOffers, startHarness, type Harness } from "./utils/index.ts";
+import type { FakeWorker } from "./utils/index.ts";
+import { claimOffers, startHarness, type Harness } from "./utils/index.ts";
 
 let h: Harness;
 afterEach(async () => h?.stop());
@@ -12,8 +14,15 @@ function clock(start = 1_000_000) {
   let t = start;
   return Object.assign(() => t, { advance: (ms: number) => void (t += ms) });
 }
-const statusOf = (id: string) => h.db.select().from(tasks).where(eq(tasks.id, id)).get()!.status;
-const stored = (sid: string) => h.db.select().from(events).where(eq(events.sessionId, sid)).all().map((e) => e.seq).sort((a, b) => a - b);
+const statusOf = (id: string) => must(h.db.select().from(tasks).where(eq(tasks.id, id)).get(), "the database row").status;
+const stored = (sid: string) =>
+  h.db
+    .select()
+    .from(events)
+    .where(eq(events.sessionId, sid))
+    .all()
+    .map((e) => e.seq)
+    .sort((a, b) => a - b);
 
 describe("claim", () => {
   test("8 WebSocket clients claim one task at once: exactly one ok, in every round", async () => {
@@ -24,14 +33,17 @@ describe("claim", () => {
       const taskId = await h.createTask();
       const results = await Promise.all(ws.map((w) => w.claim(taskId)));
       expect(results.filter((r) => r.ok)).toHaveLength(1);
-      expect(results.filter((r) => !r.ok).map((r) => r.reason)).toEqual(Array(7).fill("not_queued"));
+      expect(results.filter((r) => !r.ok).map((r) => r.reason)).toEqual(Array.from({ length: 7 }, () => "not_queued"));
       expect(h.db.select().from(leases).where(eq(leases.taskId, taskId)).all()).toHaveLength(1);
-      const win = results.find((r) => r.ok)!;
+      const win = must(
+        results.find((r) => r.ok),
+        "results.find((r) => r.ok)",
+      );
       expect(win.task).toMatchObject({ id: taskId, prompt: "do it", repo: "/repo", base_ref: "main" });
       expect(win.replay).toBe(false);
       // finish the task so the winner's slot frees up for the next round
       const sid = newId();
-      const owner = ws[results.indexOf(win)]!;
+      const owner = must(ws[results.indexOf(win)], "ws[results.indexOf(win)]");
       await owner.open({ task_id: taskId, lease_id: win.lease_id as string, session_id: sid });
       await owner.events(sid, win.lease_id as string, [{ seq: 1, type: "result", payload: { status: "completed" } }]);
     }
@@ -68,15 +80,21 @@ describe("the whole path", () => {
     // mid-run, by task id and by session id
     const mid = await h.admin.request({ t: "transcript.read", task_id: taskId });
     expect(mid).toMatchObject({ ok: true, session_id: sid, status: "running", last_seq: 3 });
-    expect((mid.events as any[]).map((e) => e.seq)).toEqual([1, 2, 3]);
+    expect(pluck(mid.events, "seq")).toEqual([1, 2, 3]);
 
-    expect(await worker.events(sid, c.lease_id as string, [{ seq: 4, type: "result", payload: { status: "completed", summary: "s" } }])).toMatchObject({ t: "ack", seq: 4 });
+    expect(
+      await worker.events(sid, c.lease_id as string, [{ seq: 4, type: "result", payload: { status: "completed", summary: "s" } }]),
+    ).toMatchObject({ t: "ack", seq: 4 });
     const after = await h.admin.request({ t: "transcript.read", session_id: sid });
     expect(after).toMatchObject({ status: "completed", last_seq: 4 });
-    expect((after.events as any[]).map((e) => e.type)).toEqual(["msg", "msg", "msg", "result"]);
+    expect(pluck(after.events, "type")).toEqual(["msg", "msg", "msg", "result"]);
     const g = await h.admin.request({ t: "task.get", task_id: taskId });
-    expect(g).toMatchObject({ task: { status: "done" }, active_lease: null, session: { id: sid, status: "completed", result: { status: "completed" } } });
-    expect((g.leases as any[])[0]).toMatchObject({ release_reason: "completed" });
+    expect(g).toMatchObject({
+      task: { status: "done" },
+      active_lease: null,
+      session: { id: sid, status: "completed", result: { status: "completed" } },
+    });
+    expect(pluck(g.leases, "release_reason")[0]).toBe("completed");
   });
 });
 
@@ -197,8 +215,9 @@ describe("offers", () => {
     expect((await worker.offer()).task_id).toBe(t1);
     const first = await worker.next((f) => f.t === "res" && f.ok === true);
     const sid = newId();
-    await worker.open({ task_id: t1, lease_id: first.lease_id, session_id: sid });
-    await worker.events(sid, first.lease_id, [{ seq: 1, type: "result", payload: { status: "completed" } }]);
+    const leaseId = stringField(first, "lease_id");
+    await worker.open({ task_id: t1, lease_id: leaseId, session_id: sid });
+    await worker.events(sid, leaseId, [{ seq: 1, type: "result", payload: { status: "completed" } }]);
     expect((await worker.offer()).task_id).toBe(t2); // lease release triggers dispatch
   });
 
@@ -222,8 +241,8 @@ describe("cancel", () => {
     await worker.events(sid, lease, [{ seq: 1 }, { seq: 2 }]);
     const f = await h.admin.request({ t: "transcript.follow", session_id: sid });
     expect(f.ok).toBe(true);
-    const seen: any[] = [];
-    const ended = new Promise<any>((resolve) => h.admin.onFrame((fr) => (fr.t === "follow_end" ? resolve(fr) : seen.push(fr))));
+    const seen: ServerMessage[] = [];
+    const ended = new Promise<ServerMessage>((resolve) => h.admin.onFrame((fr) => (fr.t === "follow_end" ? resolve(fr) : seen.push(fr))));
     expect(await h.admin.request({ t: "task.cancel", task_id: taskId })).toMatchObject({ ok: true });
     expect(await worker.nextOfType("cancel")).toMatchObject({ task_id: taskId, lease_id: lease });
     expect(await ended).toMatchObject({ session_id: sid, reason: "aborted" });
@@ -253,16 +272,20 @@ describe("transcript.follow", () => {
     await worker.events(sid, lease, [{ seq: 1 }, { seq: 2 }]);
 
     const got: number[] = [];
-    let end!: (f: any) => void;
-    const ended = new Promise<any>((r) => (end = r));
+    let end!: (f: ServerMessage) => void;
+    const ended = new Promise<ServerMessage>((r) => (end = r));
     h.admin.onFrame((f) => (f.t === "event" ? got.push(f.seq as number) : f.t === "follow_end" && end(f)));
-    expect(await h.admin.request({ t: "transcript.follow", task_id: taskId, after_seq: 0 })).toMatchObject({ ok: true, session_id: sid, status: "running" });
+    expect(await h.admin.request({ t: "transcript.follow", task_id: taskId, after_seq: 0 })).toMatchObject({
+      ok: true,
+      session_id: sid,
+      status: "running",
+    });
     await worker.events(sid, lease, [{ seq: 3 }, { seq: 4 }]);
     await worker.events(sid, lease, [{ seq: 5, type: "result", payload: { status: "failed" } }]);
     expect(await ended).toMatchObject({ session_id: sid, reason: "failed" });
     expect(got).toEqual([1, 2, 3, 4, 5]);
 
-    const again: any[] = [];
+    const again: ServerMessage[] = [];
     h.admin.onFrame((f) => again.push(f));
     await h.admin.request({ t: "transcript.follow", session_id: sid, after_seq: 3 });
     await h.admin.request({ t: "task.list" }); // a later reply proves the earlier pushes arrived
@@ -303,7 +326,7 @@ describe("sweeper", () => {
     const sid = newId();
     await a.worker.open({ task_id: taskId, lease_id: c.lease_id as string, session_id: sid });
     await a.worker.events(sid, c.lease_id as string, [{ seq: 1 }]);
-    const ended = new Promise<any>((r) => h.admin.onFrame((f) => f.t === "follow_end" && r(f)));
+    const ended = new Promise<ServerMessage>((r) => h.admin.onFrame((f) => f.t === "follow_end" && r(f)));
     await h.admin.request({ t: "transcript.follow", session_id: sid });
     const b = await h.addWorker();
     now.advance(1000);
@@ -311,7 +334,7 @@ describe("sweeper", () => {
     expect(await ended).toMatchObject({ session_id: sid, reason: "interrupted" });
     expect(statusOf(taskId)).toBe("queued");
     expect((await b.worker.offer()).task_id).toBe(taskId);
-    expect(h.db.select().from(leases).where(eq(leases.taskId, taskId)).get()!.releaseReason).toBe("expired");
+    expect(must(h.db.select().from(leases).where(eq(leases.taskId, taskId)).get(), "the database row").releaseReason).toBe("expired");
   });
 
   test("attempts are bounded by maxAttempts: the task fails instead of requeueing forever", async () => {
@@ -345,7 +368,7 @@ describe("presence", () => {
     const now = clock();
     h = await startHarness({ now });
     const { worker, worker_id } = await h.addWorker();
-    const row = () => h.db.select().from(workers).where(eq(workers.id, worker_id)).get()!;
+    const row = () => must(h.db.select().from(workers).where(eq(workers.id, worker_id)).get(), "the database row");
     expect(row()).toMatchObject({ status: "online", version: "fake" });
     now.advance(500);
     worker.send({ t: "heartbeat" });
@@ -364,10 +387,10 @@ describe("presence", () => {
   test("a restart forgets presence: every worker is offline until it says hello", async () => {
     h = await startHarness();
     const { worker_id } = await h.addWorker();
-    expect(h.db.select().from(workers).where(eq(workers.id, worker_id)).get()!.status).toBe("online");
+    expect(must(h.db.select().from(workers).where(eq(workers.id, worker_id)).get(), "the database row").status).toBe("online");
     const { createControlServer } = await import("../src/index.ts");
     const s2 = createControlServer({ db: h.db, adminToken: "x".repeat(10), sweepIntervalMs: 0 });
-    expect(h.db.select().from(workers).where(eq(workers.id, worker_id)).get()!.status).toBe("offline");
+    expect(must(h.db.select().from(workers).where(eq(workers.id, worker_id)).get(), "the database row").status).toBe("offline");
     await s2.stop();
   });
 });
@@ -378,16 +401,22 @@ describe("admin", () => {
     const id = newId();
     expect(await h.admin.request({ t: "task.create", id, title: "t", prompt: "p", repo: "r" })).toMatchObject({ ok: true, id });
     expect(await h.admin.request({ t: "task.create", id, title: "t", prompt: "p", repo: "r" })).toMatchObject({ ok: true, replay: true });
-    expect(await h.admin.request({ t: "task.create", id, title: "other", prompt: "p", repo: "r" })).toMatchObject({ ok: false, reason: "conflict" });
+    expect(await h.admin.request({ t: "task.create", id, title: "other", prompt: "p", repo: "r" })).toMatchObject({
+      ok: false,
+      reason: "conflict",
+    });
     for (const base_ref of ["main~1", "refs/heads/agent/x", "FETCH_HEAD"]) {
-      expect(await h.admin.request({ t: "task.create", title: "t", prompt: "p", repo: "r", base_ref })).toMatchObject({ ok: false, reason: "bad_frame" });
+      expect(await h.admin.request({ t: "task.create", title: "t", prompt: "p", repo: "r", base_ref })).toMatchObject({
+        ok: false,
+        reason: "bad_frame",
+      });
     }
     await h.createTask();
     await h.createTask();
     const p1 = await h.admin.request({ t: "task.list", limit: 2 });
-    expect((p1.tasks as any[]).length).toBe(2);
+    expect(p1.tasks).toHaveLength(2);
     const p2 = await h.admin.request({ t: "task.list", limit: 2, after: p1.next });
-    expect((p2.tasks as any[]).length).toBe(1);
+    expect(p2.tasks).toHaveLength(1);
     expect(p2.next).toBeNull();
     expect(await h.admin.request({ t: "task.list", status: "done" })).toMatchObject({ tasks: [] });
     expect(await h.admin.request({ t: "task.get", task_id: newId() })).toMatchObject({ ok: false, reason: "no_such_task" });
@@ -396,10 +425,56 @@ describe("admin", () => {
   test("worker.add returns the token once and stores only its hash", async () => {
     h = await startHarness();
     const r = await h.admin.request({ t: "worker.add", tags: ["a"], runners: ["pi"], capacity: { slots: 3 } });
-    const row = h.db.select().from(workers).where(eq(workers.id, r.worker_id as string)).get()!;
-    expect(row.tokenHash).toMatch(/^[0-9a-f]{64}$/);
+    const row = must(
+      h.db
+        .select()
+        .from(workers)
+        .where(eq(workers.id, r.worker_id as string))
+        .get(),
+      "the database row",
+    );
+    expect(row.tokenHash).toMatch(/^[0-9a-f]{64}$/u);
     expect(row.tokenHash).not.toBe(r.token);
     expect(JSON.stringify(row)).not.toContain(r.token as string);
     expect(row).toMatchObject({ tags: ["a"], runners: ["pi"], capacity: { slots: 3 }, status: "offline" });
+  });
+});
+
+describe("opaque event payloads", () => {
+  /** A claimed, opened session ready for events. */
+  async function openSession() {
+    h = await startHarness();
+    const { worker } = await h.addWorker();
+    const taskId = await h.createTask();
+    const claimed = await worker.claim(taskId);
+    const sid = newId();
+    const lease = claimed.lease_id as string;
+    await worker.open({ task_id: taskId, lease_id: lease, session_id: sid });
+    return { worker, sid, lease };
+  }
+
+  test("a nested own __proto__ key survives ingestion and the transcript read unchanged", async () => {
+    const { worker, sid, lease } = await openSession();
+    const payload = '{"a":{"__proto__":{"x":1},"b":2}}';
+    const ack = worker.next((f) => f.t === "ack" || f.t === "nack", "ack/nack");
+    worker.sendRaw(
+      `{"t":"session_events","session_id":"${sid}","lease_id":"${lease}","events":[{"seq":1,"ts":"t","type":"msg","payload":${payload}}]}`,
+    );
+    expect(await ack).toMatchObject({ t: "ack", seq: 1 });
+    const stored = must(h.db.select().from(events).where(eq(events.sessionId, sid)).get(), "the stored event");
+    expect(JSON.stringify(stored.payload)).toBe(payload);
+    const read = await h.admin.request({ t: "transcript.read", session_id: sid });
+    expect(JSON.stringify(pluck(read.events, "payload")[0])).toBe(payload);
+  });
+
+  test("a deeply nested payload within the size limits is acked, not an internal error", async () => {
+    const { worker, sid, lease } = await openSession();
+    const depth = 20_000;
+    const payload = `${"[".repeat(depth)}${"]".repeat(depth)}`;
+    const ack = worker.next((f) => f.t === "ack" || f.t === "nack" || f.t === "error", "ack/nack/error");
+    worker.sendRaw(
+      `{"t":"session_events","session_id":"${sid}","lease_id":"${lease}","events":[{"seq":1,"ts":"t","type":"msg","payload":${payload}}]}`,
+    );
+    expect(await ack).toMatchObject({ t: "ack", seq: 1 });
   });
 });

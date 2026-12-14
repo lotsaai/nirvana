@@ -1,11 +1,22 @@
 import { mkdirSync, mkdtempSync, appendFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { newId } from "@nirvana/protocol";
+import { newId, type Json } from "@nirvana/protocol";
 import {
-  createOutbox, createRedactor, createSessionStore, createTail, createTransport, openWorkerDb, secretsOf, sessionDir,
-  type SessionRow, type Timing, type TransportHooks, type WorkerdConfig,
+  createOutbox,
+  createRedactor,
+  createSessionStore,
+  createTail,
+  createTransport,
+  openWorkerDb,
+  secretsOf,
+  sessionDir,
+  type SessionRow,
+  type Timing,
+  type TransportHooks,
+  type WorkerdConfig,
 } from "../src/index.ts";
+import { must } from "../src/must.ts";
 
 /** Poll `fn` until it returns a truthy value (waits on observed state; the ceiling only turns a hang into a failure). */
 export async function waitFor<T>(fn: () => T | Promise<T>, what: string, timeoutMs = 10_000): Promise<NonNullable<T>> {
@@ -22,13 +33,26 @@ export const canary = (label: string) => `${label}-${crypto.randomUUID()}${crypt
 
 export function testConfig(over: Partial<WorkerdConfig> & { dataDir: string; cpUrl: string }): WorkerdConfig {
   return {
-    name: "w1", token: canary("tok"), slots: 1, tags: [], runners: ["claude"], credentialEnv: [], version: "test", ...over,
+    name: "w1",
+    token: canary("tok"),
+    slots: 1,
+    tags: [],
+    runners: ["claude"],
+    credentialEnv: [],
+    version: "test",
+    ...over,
   };
 }
 
 export const FAST: Partial<Timing> = {
-  backoffMinMs: 10, backoffMaxMs: 50, connectTimeoutMs: 2000, heartbeatMs: 20, watchdogMs: 5000, stallMs: 100,
-  requestTimeoutMs: 3000, renewEveryMs: 50,
+  backoffMinMs: 10,
+  backoffMaxMs: 50,
+  connectTimeoutMs: 2000,
+  heartbeatMs: 20,
+  watchdogMs: 5000,
+  stallMs: 100,
+  requestTimeoutMs: 3000,
+  renewEveryMs: 50,
 };
 
 /** A daemon's moving parts on a temp data dir, without the supervisor: the test plays the supervisor. */
@@ -52,14 +76,28 @@ export function makeDaemon(o: {
   const tail = createTail({ db, outbox, store });
   const logs = o.logs ?? [];
   const transport = createTransport({
-    config, store, outbox, timing: { ...FAST, ...o.timing }, log: (m) => void logs.push(m),
-    ...(o.hooks ? { hooks: o.hooks } : {}), ...(o.createSocket ? { createSocket: o.createSocket } : {}),
+    config,
+    store,
+    outbox,
+    timing: { ...FAST, ...o.timing },
+    log: (m) => void logs.push(m),
+    ...(o.hooks ? { hooks: o.hooks } : {}),
+    ...(o.createSocket ? { createSocket: o.createSocket } : {}),
   });
   return {
-    dir, config, sqlite, db, store, outbox, tail, transport, logs, redact,
+    dir,
+    config,
+    sqlite,
+    db,
+    store,
+    outbox,
+    tail,
+    transport,
+    logs,
+    redact,
     /** What the supervisor will do after a claim: workspace known, child running. */
-    setRunning(id: string, workspace: Record<string, unknown> | null = null) {
-      mkdirSync(store.get(id)!.dir, { recursive: true });
+    setRunning(id: string, workspace: { [key: string]: Json } | null = null) {
+      mkdirSync(must(store.get(id), "the session").dir, { recursive: true });
       store.update(id, { state: "running", workspace });
       transport.kick(id);
     },
@@ -67,11 +105,18 @@ export function makeDaemon(o: {
     seed(over: { state?: SessionRow["state"]; opened?: boolean; taskId?: string; leaseId?: string; id?: string } = {}): SessionRow {
       const id = over.id ?? newId();
       const { row } = store.journalClaim({
-        leaseId: over.leaseId ?? newId(), taskId: over.taskId ?? newId(), task: { runner: "claude" }, runner: "claude", sessionId: id,
+        leaseId: over.leaseId ?? newId(),
+        taskId: over.taskId ?? newId(),
+        task: { runner: "claude" },
+        runner: "claude",
+        sessionId: id,
         dirFor: (sid) => sessionDir(config, sid),
       });
       mkdirSync(row.dir, { recursive: true });
-      return store.update(id, { state: over.state ?? "running", opened: over.opened ?? false })!;
+      return must(
+        store.update(id, { state: over.state ?? "running", opened: over.opened ?? false }),
+        'store.update(id, { state: over.state ?? "running", opened: over.opened ?? false })',
+      );
     },
     async stop() {
       await transport.stop();
@@ -83,8 +128,8 @@ export function makeDaemon(o: {
 export type Daemon = ReturnType<typeof makeDaemon>;
 
 /** The scripted log writer: stands in for a session child appending to events.jsonl. */
-export const logLine = (dir: string, type: string, payload: unknown = {}, ts?: string) =>
-  appendFileSync(join(dir, "events.jsonl"), JSON.stringify({ ...(ts ? { ts } : {}), type, payload }) + "\n");
+export const logLine = (dir: string, type: string, payload: Json = {}, ts?: string) =>
+  appendFileSync(join(dir, "events.jsonl"), `${JSON.stringify({ ...(ts ? { ts } : {}), type, payload })}\n`);
 export const logRaw = (dir: string, text: string) => appendFileSync(join(dir, "events.jsonl"), text);
 
 const isDead = (pid: number) => {

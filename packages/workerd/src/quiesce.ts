@@ -8,7 +8,7 @@ import { readdirSync, readFileSync } from "node:fs";
 export function liveGroupMembers(pgid: number): number[] {
   const members: number[] = [];
   for (const entry of readdirSync("/proc")) {
-    if (!/^\d+$/.test(entry)) continue;
+    if (!/^\d+$/u.test(entry)) continue;
     let stat: string;
     try {
       stat = readFileSync(`/proc/${entry}/stat`, "utf8");
@@ -91,7 +91,11 @@ const killPid = (pid: number) => {
   } catch {}
 };
 
-const ownGroup = () => Number(readFileSync("/proc/self/stat", "utf8").split(") ")[1]!.split(" ")[2]);
+const ownGroup = () => {
+  const afterComm = readFileSync("/proc/self/stat", "utf8").split(") ")[1];
+  if (afterComm === undefined) throw new Error("unparseable /proc/self/stat");
+  return Number(afterComm.split(" ")[2]);
+};
 
 /** Refuse "every process" (0, -1), init's group and our own: nothing may signal those. */
 function assertSignalable(pgid: number): void {

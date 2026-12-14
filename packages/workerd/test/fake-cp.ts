@@ -1,8 +1,14 @@
 import type { ServerWebSocket } from "bun";
-import { HelloFrame, WorkerFrame, newId } from "@nirvana/protocol";
+import { HelloFrame, WorkerFrame, newId, type Json } from "@nirvana/protocol";
+import { must } from "../src/must.ts";
 
-type Frame = { t: string } & Record<string, any>;
-export type FakeLease = { lease_id: string; task_id: string; session_id: string | null; expires_at: number; task: Record<string, unknown> };
+type JsonObject = { [key: string]: Json };
+type Frame = { t: string } & JsonObject;
+export type FakeLease = { lease_id: string; task_id: string; session_id: string | null; expires_at: number; task: JsonObject };
+
+// Worker frames are parsed JSON: read a field as the type the protocol gives it, or a harmless default.
+const str = (v: Json | undefined): string => (typeof v === "string" ? v : "");
+const obj = (v: Json | undefined): JsonObject => (v !== null && typeof v === "object" && !Array.isArray(v) ? v : {});
 
 /**
  * A scripted control plane for the cases the real one cannot be made to do: withholding or dropping frames while the
@@ -15,7 +21,7 @@ export class FakeCp {
   readonly frames: (Frame & { conn: number })[] = [];
   readonly invalid: string[] = [];
   /** Events accepted per session. */
-  readonly events = new Map<string, { seq: number; type: string; payload: unknown }[]>();
+  readonly events = new Map<string, { seq: number; type: string; payload: Json }[]>();
   readonly cursors = new Map<string, number>();
   /** The leases `hello_ok` reports. */
   leases: FakeLease[] = [];
@@ -36,7 +42,13 @@ export class FakeCp {
   /** Reply to `lease_renew` with this failure. */
   renewFails: string | null = null;
   /** Called for each `task_offer`-claim: return the claim reply fields (default: a fresh lease). */
-  claimReply: (taskId: string) => Record<string, unknown> = (taskId) => ({ ok: true, lease_id: newId(), expires_at: Date.now() + 30_000, task: this.taskSpec(taskId), replay: false });
+  claimReply: (taskId: string) => JsonObject = (taskId) => ({
+    ok: true,
+    lease_id: newId(),
+    expires_at: Date.now() + 30_000,
+    task: this.taskSpec(taskId),
+    replay: false,
+  });
   leaseTtlMs = 30_000;
   private held: (() => void)[] = [];
   private server: ReturnType<typeof Bun.serve>;
@@ -59,14 +71,15 @@ export class FakeCp {
     return this.server.port as number;
   }
 
-  taskSpec(id: string, extra: Record<string, unknown> = {}) {
+  taskSpec(id: string, extra: JsonObject = {}) {
     return { id, title: "t", prompt: "p", repo: "/repo", base_ref: "main", runner: "claude", ...extra };
   }
   private reply(ws: ServerWebSocket<{ n: number }>, frame: object) {
     if (!this.mute) ws.send(JSON.stringify(frame));
   }
-  offer(taskId: string, extra: Record<string, unknown> = {}) {
-    for (const ws of this.sockets) ws.send(JSON.stringify({ t: "task_offer", task_id: taskId, title: "t", runner: "claude", required_tags: [], ...extra }));
+  offer(taskId: string, extra: JsonObject = {}) {
+    for (const ws of this.sockets)
+      ws.send(JSON.stringify({ t: "task_offer", task_id: taskId, title: "t", runner: "claude", required_tags: [], ...extra }));
   }
   broadcast(frame: object) {
     for (const ws of this.sockets) ws.send(JSON.stringify(frame));
@@ -96,10 +109,17 @@ export class FakeCp {
     if (raw.t === "hello") {
       const h = HelloFrame.safeParse(raw);
       if (!h.success) this.invalid.push(`hello: ${h.error.message}`);
-      const ids: string[] = (raw as any).sessions ?? [];
+      const ids = Array.isArray(raw.sessions) ? raw.sessions.filter((x): x is string => typeof x === "string") : [];
       const cursors: Record<string, number> = {};
-      for (const id of ids) if (this.cursors.has(id)) cursors[id] = this.cursors.get(id)!;
-      return this.reply(ws, { t: "hello_ok", role: "worker", worker_id: this.workerId, lease_ttl_ms: this.leaseTtlMs, cursors, leases: this.leases });
+      for (const id of ids) if (this.cursors.has(id)) cursors[id] = must(this.cursors.get(id), "the cursor");
+      return this.reply(ws, {
+        t: "hello_ok",
+        role: "worker",
+        worker_id: this.workerId,
+        lease_ttl_ms: this.leaseTtlMs,
+        cursors,
+        leases: this.leases,
+      });
     }
     const p = WorkerFrame.safeParse(raw);
     if (!p.success) this.invalid.push(`${raw.t}: ${p.error.message}`);
@@ -107,39 +127,54 @@ export class FakeCp {
       case "heartbeat":
         return this.reply(ws, { t: "hb_ack" });
       case "claim": {
-        const r = this.claimReply(raw.task_id);
+        const taskId = str(raw.task_id);
+        const r = this.claimReply(taskId);
         if (r.ok && !this.leases.some((l) => l.lease_id === r.lease_id)) {
-          this.leases.push({ lease_id: r.lease_id as string, task_id: raw.task_id, session_id: null, expires_at: Date.now() + 30_000, task: r.task as Record<string, unknown> });
+          this.leases.push({
+            lease_id: str(r.lease_id),
+            task_id: taskId,
+            session_id: null,
+            expires_at: Date.now() + 30_000,
+            task: obj(r.task),
+          });
         }
         return this.reply(ws, { t: "res", rid: raw.rid, ...r });
       }
       case "lease_renew":
-        return this.reply(ws, this.renewFails ? { t: "res", rid: raw.rid, ok: false, reason: this.renewFails } : { t: "res", rid: raw.rid, ok: true, expires_at: Date.now() + 30_000 });
+        return this.reply(
+          ws,
+          this.renewFails
+            ? { t: "res", rid: raw.rid, ok: false, reason: this.renewFails }
+            : { t: "res", rid: raw.rid, ok: true, expires_at: Date.now() + 30_000 },
+        );
       case "session_open": {
+        const sessionId = str(raw.session_id);
         const answer = () => {
           if (this.openFails) return this.reply(ws, { t: "res", rid: raw.rid, ok: false, reason: this.openFails });
-          this.forget.delete(raw.session_id);
-          if (!this.cursors.has(raw.session_id)) this.cursors.set(raw.session_id, 0);
+          this.forget.delete(sessionId);
+          if (!this.cursors.has(sessionId)) this.cursors.set(sessionId, 0);
           const l = this.leases.find((x) => x.lease_id === raw.lease_id);
-          if (l) l.session_id = raw.session_id;
+          if (l) l.session_id = sessionId;
           this.reply(ws, { t: "res", rid: raw.rid, ok: true, replay: false });
         };
         return this.holdOpen ? void this.held.push(answer) : answer();
       }
       case "session_events": {
+        const sessionId = str(raw.session_id);
         if (this.dropBatches > 0) return void this.dropBatches--;
-        if (this.forget.has(raw.session_id)) return this.reply(ws, { t: "nack", session_id: raw.session_id, reason: "no_such_session" });
-        if (this.nackWith) return this.reply(ws, { t: "nack", session_id: raw.session_id, reason: this.nackWith });
-        let cur = this.cursors.get(raw.session_id) ?? 0;
-        const stored = this.events.get(raw.session_id) ?? [];
-        for (const e of raw.events as any[]) {
-          if (e.seq !== cur + 1) break; // only the contiguous prefix is taken
-          stored.push({ seq: e.seq, type: e.type, payload: e.payload });
+        if (this.forget.has(sessionId)) return this.reply(ws, { t: "nack", session_id: sessionId, reason: "no_such_session" });
+        if (this.nackWith) return this.reply(ws, { t: "nack", session_id: sessionId, reason: this.nackWith });
+        let cur = this.cursors.get(sessionId) ?? 0;
+        const stored = this.events.get(sessionId) ?? [];
+        for (const item of Array.isArray(raw.events) ? raw.events : []) {
+          const e = obj(item);
+          if (typeof e.seq !== "number" || e.seq !== cur + 1) break; // only the contiguous prefix is taken
+          stored.push({ seq: e.seq, type: str(e.type), payload: e.payload ?? null });
           cur = e.seq;
         }
-        this.events.set(raw.session_id, stored);
-        this.cursors.set(raw.session_id, cur);
-        return this.reply(ws, { t: "ack", session_id: raw.session_id, seq: cur });
+        this.events.set(sessionId, stored);
+        this.cursors.set(sessionId, cur);
+        return this.reply(ws, { t: "ack", session_id: sessionId, seq: cur });
       }
     }
   }

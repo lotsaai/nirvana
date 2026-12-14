@@ -85,3 +85,9 @@ export async function until<T>(fn: () => T | Promise<T>, what: string, ms = 10_0
     await Bun.sleep(5);
   }
 }
+
+/** Narrow a value a test has just arranged to exist; throws (a test bug) instead of using `!`. */
+export function must<T>(value: T | null | undefined, what: string): T {
+  if (value === null || value === undefined) throw new Error(`expected ${what} to be present`);
+  return value;
+}

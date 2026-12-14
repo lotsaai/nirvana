@@ -17,14 +17,17 @@ export interface ToolVersions {
 }
 
 export function parseVersion(output: string): Version | null {
-  const m = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(output);
+  const m = /(\d+)\.(\d+)(?:\.(\d+))?/u.exec(output);
   return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : null;
 }
 
 export function versionAtLeast(v: Version | null, min: Version): boolean {
   if (!v) return false;
-  for (let i = 0; i < 3; i++) if (v[i]! !== min[i]!) return v[i]! > min[i]!;
-  return true;
+  const [major, minor, patch] = v;
+  const [minMajor, minMinor, minPatch] = min;
+  if (major !== minMajor) return major > minMajor;
+  if (minor !== minMinor) return minor > minMinor;
+  return patch >= minPatch;
 }
 
 const fmt = (v: Version | null) => (v ? v.join(".") : "missing");
