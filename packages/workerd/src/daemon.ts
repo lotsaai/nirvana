@@ -8,7 +8,7 @@ import { createOutbox } from "./outbox.ts";
 import { createRedactor } from "./redact.ts";
 import { createSessionStore } from "./store.ts";
 import { createSupervisor, type SupervisorOptions } from "./supervisor.ts";
-import { createTail } from "./tail.ts";
+import { createTail, type TailOptions } from "./tail.ts";
 import { createTransport, type TransportOptions } from "./transport.ts";
 import { createWorkspaceManager } from "./workspaces.ts";
 
@@ -19,6 +19,7 @@ export type DaemonOptions = {
   /** Tests only: a fake adapter module for every child. */
   adapter?: SupervisorOptions["adapter"];
   workspaces?: SupervisorOptions["workspaces"];
+  tail?: Pick<TailOptions, "pollBytes" | "chunkBytes">;
   supervisor?: Partial<Pick<SupervisorOptions, "timing" | "quiesce" | "faults" | "childScript">>;
   transport?: Partial<Pick<TransportOptions, "timing" | "createSocket">>;
   log?: (msg: string) => void;
@@ -37,7 +38,7 @@ export function createDaemon(o: DaemonOptions) {
   const { sqlite, db } = openWorkerDb(workerDbPath(config), { migrate: true });
   const store = createSessionStore(db);
   const outbox = createOutbox(db, { redact: createRedactor(secretsOf(config, env)) });
-  const tail = createTail({ db, outbox, store, log });
+  const tail = createTail({ db, outbox, store, log, ...o.tail });
   const workspaces = o.workspaces ?? createWorkspaceManager({ dataDir: workerDir(config) });
   // the transport and the supervisor need each other: the supervisor only calls `kick` after start
   let kick: (id?: string) => void = () => {};

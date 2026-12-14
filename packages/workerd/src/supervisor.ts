@@ -27,7 +27,7 @@ export const DEFAULT_SUPERVISOR_TIMING: SupervisorTiming = { pollMs: 20, retryMs
 /** Where tests stop a session (return a promise that never settles to freeze it, throw to fail the step). */
 export type FaultPoint =
   | "claimed" | "preparing" | "prepared" | "spawning" | "spawned" | "running"
-  | "settle:drained" | "settle:quiesced" | "settle:checkpointed";
+  | "settle:start" | "settle:drained" | "settle:quiesced" | "settle:checkpointed";
 export type Faults = {
   at?: (point: FaultPoint, sessionId: string) => void | Promise<void>;
   /** Runs inside the transaction that queues the result (a throw rolls all of it back). */
@@ -333,7 +333,8 @@ export function createSupervisor(o: SupervisorOptions) {
 
   async function settleOnce(first: SessionRow, given?: Failed): Promise<void> {
     const id = first.id;
-    tail.drain(id);
+    await fault("settle:start", id);
+    await tail.drainAll(id); // bounded passes with a yield between them: a large backlog must not stall the event loop
     await fault("settle:drained", id);
     let result: Record<string, unknown> = given ?? readResult(first.dir);
     const row = open(id); // fresh: the identity may have been recorded since

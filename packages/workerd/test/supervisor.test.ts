@@ -338,6 +338,49 @@ describe("#5 the settle path", () => {
   });
 });
 
+describe("finding 6: the settle path drains a large backlog in bounded passes", () => {
+  test("a backlog several times the pass budget drains completely, the result comes last, and the event loop runs during the drain", async () => {
+    const s = setup();
+    const f = freezeAt("running");
+    const d1 = s.boot({ workspaces: s.workspaces, faults: f.faults });
+    await d1.start();
+    const { id } = await s.offer(d1, { events: 20_000 }); // no pause: the child writes everything and exits
+    await f.reached;
+    const row = d1.store.get(id)!;
+    await d1.crash();
+    await waitFor(() => existsSync(join(row.dir, RESULT_FILE)), "the child to finish");
+    await gone(row.pid!);
+    const lines = readFileSync(join(row.dir, "events.jsonl"), "utf8").split("\n").filter(Boolean).length;
+    const budget = 64 * 1024;
+    expect(readFileSync(join(row.dir, "events.jsonl")).length).toBeGreaterThan(8 * budget); // several passes' worth
+
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 0);
+    cleanup.push(() => clearInterval(timer));
+    let atStart = -1;
+    let atDrained = -1;
+    const d2 = s.boot({
+      workspaces: s.workspaces,
+      tail: { pollBytes: budget },
+      faults: {
+        at: (p) => {
+          if (p === "settle:start") atStart = ticks;
+          if (p === "settle:drained") atDrained = ticks;
+        },
+      },
+    });
+    await d2.start();
+    await waitFor(() => d2.store.get(id)!.state === "closed", "closed");
+    clearInterval(timer);
+    expect(atDrained - atStart).toBeGreaterThan(0); // a timer fired while the backlog was being read
+    const ev = s.cp.events.get(id)!;
+    expect(ev).toHaveLength(lines + 1); // every complete line, then the result
+    expect(ev.map((e) => e.seq)).toEqual(ev.map((_, i) => i + 1));
+    expect(ev.at(-1)).toMatchObject({ type: "result", payload: { status: "completed" } });
+    expect(ev.slice(0, -1).every((e) => e.type !== "result")).toBe(true);
+  });
+});
+
 describe("recovery table", () => {
   test("claimed: the stored spec carries it through preparing", async () => {
     // (also the `claimed` kill above) a row journaled by an earlier daemon, never started

@@ -47,6 +47,7 @@ export type BootOptions = {
   quiesce?: SupervisorOptions["quiesce"];
   supervisorTiming?: SupervisorOptions["timing"];
   transportTiming?: Partial<Timing>;
+  tail?: DaemonOptions["tail"];
   logs?: string[];
 };
 
@@ -58,6 +59,7 @@ export function boot(o: BootOptions) {
     config,
     env: o.env ?? {},
     adapter: FAKE_ADAPTER,
+    ...(o.tail ? { tail: o.tail } : {}),
     ...(o.workspaces ? { workspaces: o.workspaces } : {}),
     supervisor: {
       timing: { pollMs: 5, retryMs: 20, ...o.supervisorTiming },
