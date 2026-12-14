@@ -9,7 +9,9 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "bun test",
     "test:integration": "NIRVANA_INTEGRATION=1 bun test packages/agents/test/integration",
-    "db:generate": "bun run --cwd packages/db generate"
+    "db:generate": "bun run --cwd packages/db generate",
+    "serve": "bun packages/control-plane/src/main.ts",
+    "nirvana": "bun packages/control-plane/src/cli.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",

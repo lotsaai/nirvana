@@ -21,6 +21,9 @@
     "packages/control-plane": {
       "name": "@nirvana/control-plane",
       "version": "0.0.0",
+      "bin": {
+        "nirvana": "./src/cli.ts",
+      },
       "dependencies": {
         "@nirvana/db": "workspace:*",
         "@nirvana/protocol": "workspace:*",
@@ -41,6 +44,9 @@
     "packages/protocol": {
       "name": "@nirvana/protocol",
       "version": "0.0.0",
+      "dependencies": {
+        "zod": "4.6.7",
+      },
     },
     "packages/workspace": {
       "name": "@nirvana/workspace",
