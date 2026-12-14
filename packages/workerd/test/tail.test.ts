@@ -125,3 +125,12 @@ test("watch polls until stopped", async () => {
   await waitFor(() => types(d, s.id).length === 1, "the watcher to enqueue");
   stop();
 });
+
+test("a tailed ts with a credential in a date comment is stored canonically, never verbatim", () => {
+  const { d, s } = setup();
+  const secret = canary("secret");
+  logRaw(s.dir, JSON.stringify({ ts: `Thu, 01 Jan 2026 00:00:00 GMT (${secret})`, type: "a", payload: {} }) + "\n");
+  d.tail.drain(s.id);
+  expect(JSON.stringify(d.sqlite.query("select ts, payload from outbox").all())).not.toContain(secret);
+  expect(types(d, s.id)).toEqual(["a"]);
+});

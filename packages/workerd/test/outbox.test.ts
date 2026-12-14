@@ -132,3 +132,22 @@ test("acking the queued result closes the session; an interrupted session drops 
   expect(d.outbox.interrupt(s2.id)).toBeNull();
   expect(() => d.outbox.enqueue(s2.id, "a", {})).toThrow(/interrupted/);
 });
+
+test("ts is canonicalized at the boundary: text trailing a date never reaches the outbox; an unparsable ts is rejected", () => {
+  const { d, s } = setup();
+  const secret = canary("secret");
+  let accepted = 0;
+  // legacy date parsers accept comments and zone names after a date
+  for (const ts of [`Thu, 01 Jan 2026 00:00:00 GMT (${secret})`, `Jan 1 2026 00:00:00 UTC (${secret})`, `2026-01-01T00:00:00.000Z ${secret}`]) {
+    try {
+      d.outbox.enqueue(s.id, "a", {}, { ts });
+      accepted++;
+    } catch (e) {
+      expect(e).toBeInstanceOf(EnqueueError);
+    }
+  }
+  expect(accepted).toBeGreaterThan(0); // at least the comment form parses, and is stored canonically
+  for (const r of rows(d, s.id)) expect(r.ts).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  expect(JSON.stringify(rows(d, s.id))).not.toContain(secret);
+  expect(() => d.outbox.enqueue(s.id, "b", {}, { ts: `not a date ${secret}` })).toThrow(EnqueueError);
+});

@@ -95,7 +95,10 @@ export function createOutbox(db: WorkerDb, o: OutboxOptions) {
     if (!s) throw new EnqueueError("no_such_session", `no session ${sessionId}`);
     if (FINAL_STATES.includes(s.state)) throw new EnqueueError("closed", `session is ${s.state}`);
     if (s.terminalSeq !== null) throw new EnqueueError("closed", "the session's result is already queued");
-    const ts = opts.ts ?? new Date(now()).toISOString();
+    // `ts` is never stored as given (it would bypass redaction, and Date.parse accepts trailing text): only the canonical form.
+    const ms = opts.ts === undefined ? now() : Date.parse(opts.ts);
+    if (!Number.isFinite(ms)) throw new EnqueueError("bad_event", "ts is not a date");
+    const ts = new Date(ms).toISOString();
     let safeType: string;
     let safe: unknown;
     try {
