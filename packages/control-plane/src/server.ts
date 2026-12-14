@@ -31,7 +31,8 @@ import {
   sessionForTask,
   sweep,
 } from "./index.ts";
-import { must, type Clock, type Db, type Fail } from "./types.ts";
+import { must } from "./must.ts";
+import type { Clock, Db, Fail } from "./types.ts";
 
 export type ServerOptions = {
   db: Db;

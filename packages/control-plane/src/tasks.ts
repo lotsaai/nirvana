@@ -2,7 +2,8 @@ import { and, asc, count, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-
 import { leases, sessions, tasks, workers } from "@nirvana/db";
 import { assertUuidV7, newId, validateBaseRef } from "@nirvana/protocol";
 import { holder } from "./holder.ts";
-import { IMMEDIATE, must, readClock, type Clock, type Db, type Fail, type Ok } from "./types.ts";
+import { must } from "./must.ts";
+import { IMMEDIATE, readClock, type Clock, type Db, type Fail, type Ok } from "./types.ts";
 
 type Task = typeof tasks.$inferSelect;
 type Lease = typeof leases.$inferSelect;
