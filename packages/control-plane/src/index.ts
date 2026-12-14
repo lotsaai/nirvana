@@ -7,4 +7,4 @@ export { cursorsFor, getSession, ingestEvents, liveLeasesFor, openSession, readT
 export type { InEvent } from "./sessions.ts";
 export { createControlServer, taskSpec } from "./server.ts";
 export type { ControlServer, ServerOptions } from "./server.ts";
-export { AdminClient } from "./client.ts";
+export { AdminClient, transcriptPages } from "./client.ts";

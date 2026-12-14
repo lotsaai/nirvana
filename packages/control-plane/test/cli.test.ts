@@ -125,6 +125,17 @@ describe("nirvana CLI", () => {
   });
 });
 
+describe("nirvana task list", () => {
+  test("follows next: every task is reachable whatever the page size", async () => {
+    const m = await startMain();
+    for (const n of [1, 2, 3, 4, 5]) await cli(m, ["task", "create", "--title", `t${n}`, "--prompt", "p", "--repo", "/r"]);
+    const all = await cli(m, ["task", "list", "--limit", "2"]);
+    expect(all.lines).toHaveLength(1);
+    expect(all.lines[0].tasks.map((t: any) => t.title)).toEqual(["t1", "t2", "t3", "t4", "t5"]);
+    expect(all.lines[0].next).toBeNull();
+  });
+});
+
 describe("acceptance: CLI -> offer -> claim -> open -> events -> result -> transcript", () => {
   test("transcript is readable mid-run and after, by CLI; --follow streams it live and ends at the result", async () => {
     const m = await startMain();
