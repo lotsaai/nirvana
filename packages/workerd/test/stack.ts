@@ -27,6 +27,10 @@ export type StackOptions = {
   daemonEnv?: Record<string, string>;
   credentialEnv?: string[];
   runners?: ("claude" | "pi")[];
+  /** How long the control plane may take to print its URL (default 20 s). */
+  startupMs?: number;
+  /** Tests only: run this script instead of the control plane's `main.ts`. */
+  controlPlaneMain?: string;
 };
 
 export type Run = { code: number; stdout: string; stderr: string };
@@ -38,6 +42,37 @@ async function exec(argv: string[], env: Record<string, string>): Promise<Run> {
   return { code, stdout, stderr };
 }
 
+/** Read the control plane's one `listening <url>` line; a stalled start hits the deadline (a real timer), an early exit is reported. */
+async function controlPlaneUrl(
+  stdout: ReadableStream<Uint8Array>,
+  exited: Promise<number>,
+  ms: number,
+  stderr: () => string,
+): Promise<string> {
+  const reader = stdout.getReader();
+  const deadline = Date.now() + ms;
+  let seen = "";
+  try {
+    for (;;) {
+      const url = /listening (ws:\/\/\S+)\n/u.exec(seen)?.[1];
+      if (url) return url;
+      const left = deadline - Date.now();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const next = await Promise.race([
+        reader.read(),
+        exited.then(() => "exited" as const),
+        new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), Math.max(left, 0)))),
+      ]).finally(() => clearTimeout(timer));
+      if (next === "timeout") throw new Error(`timed out after ${ms} ms waiting for the control plane to listen`);
+      if (next === "exited") throw new Error(`the control plane exited early: ${stderr()}`);
+      if (next.done) throw new Error(`the control plane closed its output early: ${stderr()}`);
+      seen += new TextDecoder().decode(next.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export async function startStack(o: StackOptions) {
   mkdirSync(o.dir, { recursive: true });
   const base = { PATH: must(process.env.PATH, "process.env.PATH"), HOME: o.home ?? must(process.env.HOME, "process.env.HOME") };
@@ -46,7 +81,7 @@ export async function startStack(o: StackOptions) {
   mkdirSync(dataDir, { recursive: true });
 
   // the control plane: port 0, its URL is the one line it prints
-  const cp = Bun.spawn([process.execPath, CP_MAIN], {
+  const cp = Bun.spawn([process.execPath, o.controlPlaneMain ?? CP_MAIN], {
     env: { ...base, NIRVANA_ADMIN_TOKEN: adminToken, NIRVANA_DATA_DIR: dataDir, NIRVANA_PORT: "0" },
     stdin: "ignore",
     stdout: "pipe",
@@ -65,20 +100,9 @@ export async function startStack(o: StackOptions) {
     rmSync(o.dir, { recursive: true, force: true });
   };
   try {
-    const reader = cp.stdout.getReader();
-    let seen = "";
-    const url = await waitFor(
-      async () => {
-        const { value, done } = await Promise.race([reader.read(), cp.exited.then(() => ({ value: undefined, done: true }))]);
-        if (value) seen += new TextDecoder().decode(value);
-        if (done && !/listening/u.test(seen))
-          throw new Error(`the control plane exited early: ${readFileSync(join(o.dir, "control-plane.err"), "utf8")}`);
-        return /listening (ws:\/\/\S+)\n/u.exec(seen)?.[1];
-      },
-      "the control plane to listen",
-      20_000,
+    const url = await controlPlaneUrl(cp.stdout, cp.exited, o.startupMs ?? 20_000, () =>
+      readFileSync(join(o.dir, "control-plane.err"), "utf8"),
     );
-    reader.releaseLock();
 
     const cli = (args: string[]) => exec([process.execPath, CLI, ...args], { ...base, NIRVANA_URL: url, NIRVANA_ADMIN_TOKEN: adminToken });
     const json = async (args: string[]): Promise<Line> => {
