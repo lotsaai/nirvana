@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { join } from "node:path";
 import { withRepoLock } from "@nirvana/workspace";
-import { ensureMirror, fetchMirror, mirrorPath, resolveBase } from "../src/index.ts";
+import { ensureMirror, fetchMirror, MIRROR_REFSPECS, mirrorPath, resolveBase } from "../src/index.ts";
 import { git, isolateHome, makeUpstream, noGit, refs, type Upstream } from "./helpers.ts";
 
 setDefaultTimeout(60_000);
@@ -99,6 +99,35 @@ describe.skipIf(!!noGit)("mirror and fetch", () => {
     await holder;
     await fetching;
     expect(await refs(mirror, "refs/heads/late")).toEqual(["refs/heads/late"]);
+  });
+
+  test("row 1: ensureMirror does not rewrite the refspecs outside the repo lock, and skips the rewrite when they are right", async () => {
+    const d = join(home.dir, "data-row1");
+    const m = await ensureMirror(d, up.bare);
+    // correct config: no lock needed, so ensureMirror completes while the lock is held (positive wait)
+    await withRepoLock(m, async () => {
+      await ensureMirror(d, up.bare);
+    });
+    // broken config: the repair must wait for the lock, so a fetch holding it never sees a half-written config
+    await git(m, "config", "--unset-all", "remote.origin.fetch");
+    await git(m, "config", "--add", "remote.origin.fetch", "+refs/heads/*:refs/heads/*");
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let entered!: () => void;
+    const inside = new Promise<void>((r) => (entered = r));
+    const holder = withRepoLock(m, async () => {
+      entered();
+      await held;
+    });
+    await inside;
+    const ensuring = ensureMirror(d, up.bare);
+    // Bounded negative wait: fails only if the rewrite ignores the lock.
+    await Bun.sleep(300);
+    expect(await git(m, "config", "--get-all", "remote.origin.fetch")).toBe("+refs/heads/*:refs/heads/*");
+    release();
+    await holder;
+    await ensuring;
+    expect((await git(m, "config", "--get-all", "remote.origin.fetch")).split("\n")).toEqual(MIRROR_REFSPECS);
   });
 
   test("rejects repository strings that could be read as options", async () => {

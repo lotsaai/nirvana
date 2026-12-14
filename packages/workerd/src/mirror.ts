@@ -34,9 +34,16 @@ export async function ensureMirror(root: string, repo: string): Promise<string> 
   const mine = prev.then(async () => {
     await mkdir(join(path, ".."), { recursive: true });
     await gitChecked(["init", "--bare", "--quiet", path], resolve(root, "."));
-    await git(["config", "--unset-all", "remote.origin.fetch"], path); // exit 5 when none: fine
-    await gitChecked(["config", "remote.origin.url", repo], path);
-    for (const spec of MIRROR_REFSPECS) await gitChecked(["config", "--add", "remote.origin.fetch", spec], path);
+    // Rewriting the refspecs is a window with none (or only the broad one); a fetch in that window would import
+    // `agent` refs and prune ours. So it happens under the lock fetches take, and only when something differs.
+    const current = await git(["config", "--get-all", "remote.origin.fetch"], path);
+    const url = await git(["config", "--get", "remote.origin.url"], path);
+    if (current.stdout.trim().split("\n").join("\0") === MIRROR_REFSPECS.join("\0") && url.stdout.trim() === repo) return;
+    await withRepoLock(path, async () => {
+      await git(["config", "--unset-all", "remote.origin.fetch"], path); // exit 5 when none: fine
+      await gitChecked(["config", "remote.origin.url", repo], path);
+      for (const spec of MIRROR_REFSPECS) await gitChecked(["config", "--add", "remote.origin.fetch", spec], path);
+    });
   });
   const tail = mine.catch(() => {});
   initializing.set(path, tail);
