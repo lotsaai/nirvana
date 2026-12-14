@@ -259,6 +259,8 @@ export function createTransport(opts: TransportOptions) {
     c.connectTimer = null;
     attempts = 0;
     const renewEvery = Math.max(20, t.renewEveryMs ?? Math.floor(c.leaseTtlMs / 3));
+    // The lease may have less than one interval left (a reconnect after an outage): renew now, then periodically.
+    renewAll(c);
     c.timers.push(setInterval(() => renewAll(c), renewEvery));
     c.timers.push(setInterval(() => housekeeping(c), Math.max(10, Math.floor(t.stallMs / 4))));
     kickAll();

@@ -331,6 +331,18 @@ test("lease renewal: live sessions renew; one with a result queued does not", as
   expect(cp.invalid).toEqual([]);
 });
 
+test("every live lease is renewed right after hello_ok, not one interval later (a short TTL cannot lapse while connected)", async () => {
+  const { cp, d } = start({ timing: { renewEveryMs: 100_000 } });
+  cp.leaseTtlMs = 300;
+  const s = live(cp, d, { state: "running", opened: true });
+  const done = live(cp, d, { state: "running", opened: true });
+  d.outbox.enqueueResult(done.id, { status: "completed" });
+  d.transport.start();
+  const first = await waitFor(() => cp.of("lease_renew")[0], "a renewal soon after hello_ok", 1500);
+  expect(first).toMatchObject({ lease_id: s.leaseId });
+  expect(cp.of("lease_renew").some((f) => f.lease_id === done.leaseId)).toBe(false);
+});
+
 test("#7 a stale-lease renew reply interrupts a session without a result: outbox dropped, the supervisor hook called", async () => {
   const hooked: [string, string][] = [];
   const { cp, d } = start({ hooks: { onInterrupt: (r, why) => void hooked.push([r.id, why]) } });
