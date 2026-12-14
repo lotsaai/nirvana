@@ -318,6 +318,18 @@ test("#6 a send that throws rewinds `sent` to `acked`; the events still arrive",
   void spy!;
 });
 
+test("#6 several batches in flight for a session the server lost: the later no_such_session nacks do not block the reopened session", async () => {
+  const { cp, d } = start();
+  const s = live(cp, d, { state: "running", opened: true });
+  for (let i = 1; i <= 450; i++) d.outbox.enqueue(s.id, "e", { i }); // five batches go out back to back
+  cp.forget.add(s.id);
+  d.transport.start();
+  await waitFor(() => sessionOf(d, s.id).ackedSeq === 450, "all events acked after the reopen");
+  expect(cp.of("session_open")).toHaveLength(1);
+  expect(cp.events.get(s.id)!.map((e) => e.seq)).toEqual(Array.from({ length: 450 }, (_, i) => i + 1));
+  expect(d.logs.some((l) => l.includes("holding it"))).toBe(false);
+});
+
 test("events enqueued while connected are pumped at once, without waiting for a tick", async () => {
   const { cp, d } = start({ timing: { stallMs: 60_000 } });
   const s = live(cp, d, { state: "running", opened: true });

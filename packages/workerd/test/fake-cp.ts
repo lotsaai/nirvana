@@ -29,6 +29,8 @@ export class FakeCp {
   holdOpen = false;
   /** Reply to `session_open` with this failure instead of ok. */
   openFails: string | null = null;
+  /** Sessions the server has lost: `session_events` is nacked `no_such_session` until the session is opened again. */
+  readonly forget = new Set<string>();
   /** Reply to every `session_events` with this nack instead of storing. */
   nackWith: string | null = null;
   /** Reply to `lease_renew` with this failure. */
@@ -116,6 +118,7 @@ export class FakeCp {
       case "session_open": {
         const answer = () => {
           if (this.openFails) return this.reply(ws, { t: "res", rid: raw.rid, ok: false, reason: this.openFails });
+          this.forget.delete(raw.session_id);
           if (!this.cursors.has(raw.session_id)) this.cursors.set(raw.session_id, 0);
           const l = this.leases.find((x) => x.lease_id === raw.lease_id);
           if (l) l.session_id = raw.session_id;
@@ -125,6 +128,7 @@ export class FakeCp {
       }
       case "session_events": {
         if (this.dropBatches > 0) return void this.dropBatches--;
+        if (this.forget.has(raw.session_id)) return this.reply(ws, { t: "nack", session_id: raw.session_id, reason: "no_such_session" });
         if (this.nackWith) return this.reply(ws, { t: "nack", session_id: raw.session_id, reason: this.nackWith });
         let cur = this.cursors.get(raw.session_id) ?? 0;
         const stored = this.events.get(raw.session_id) ?? [];

@@ -79,7 +79,11 @@ export type TransportOptions = {
 const OPENABLE: readonly SessionState[] = ["spawning", "running", "settled"];
 const LOST = new Set(["stale_lease", "lease_expired"]);
 
-type Pump = { sent: number; acked: number; progressAt: number };
+/**
+ * `gen` counts reopens of the session. `fifo` holds the generation each unanswered batch was sent in: the server answers
+ * every batch in order, so the head belongs to the next ack or nack. A nack from an earlier generation is stale.
+ */
+type Pump = { sent: number; acked: number; progressAt: number; gen: number; fifo: number[] };
 type Pending = { resolve: (f: Frame) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
 type Conn = {
   ws: SocketLike;
@@ -319,7 +323,7 @@ export function createTransport(opts: TransportOptions) {
     if (!s || FINAL_STATES.includes(s.state)) return;
     if (!s.opened) return void maybeOpen(c, s);
     let p = c.pumps.get(sessionId);
-    if (!p) c.pumps.set(sessionId, (p = { sent: s.ackedSeq, acked: s.ackedSeq, progressAt: now() }));
+    if (!p) c.pumps.set(sessionId, (p = { sent: s.ackedSeq, acked: s.ackedSeq, progressAt: now(), gen: 0, fifo: [] }));
     for (;;) {
       const room = t.maxInFlight - (p.sent - p.acked);
       if (room <= 0 || c.ws.bufferedAmount > t.maxBufferedBytes) return;
@@ -336,9 +340,11 @@ export function createTransport(opts: TransportOptions) {
       const frame = `{"t":"session_events","session_id":"${sessionId}","lease_id":"${s.leaseId}","events":[${encoded.join(",")}]}`;
       if (!rawSend(c, frame)) {
         p.sent = p.acked; // a send that throws rewinds: whatever was lost is sent again
+        p.fifo = [];
         return;
       }
       if (p.sent === p.acked) p.progressAt = now();
+      p.fifo.push(p.gen);
       p.sent = page[encoded.length - 1]!.seq;
     }
   }
@@ -356,6 +362,7 @@ export function createTransport(opts: TransportOptions) {
       if (p.sent > p.acked && now() - p.progressAt >= t.stallMs) {
         log(`stall: no ack progress for ${t.stallMs} ms on ${id}, rewind ${p.sent} -> ${p.acked}`);
         p.sent = p.acked;
+        p.fifo = []; // whatever was in flight is written off
         p.progressAt = now();
       }
     }
@@ -367,6 +374,7 @@ export function createTransport(opts: TransportOptions) {
   function onAck(c: Conn, sessionId: string, seq: number): void {
     const row = outbox.ack(sessionId, seq);
     const p = c.pumps.get(sessionId);
+    p?.fifo.shift();
     if (row && p && row.ackedSeq > p.acked) {
       p.acked = row.ackedSeq;
       p.progressAt = now();
@@ -378,9 +386,12 @@ export function createTransport(opts: TransportOptions) {
   function onNack(c: Conn, sessionId: string, reason: string): void {
     if (LOST.has(reason)) return void leaseLost(sessionId, reason);
     const p = c.pumps.get(sessionId);
+    // A nack answering a batch sent before the last reopen says nothing about the reopened session.
+    if (p && (p.fifo.shift() ?? p.gen) < p.gen) return;
     if (p) p.sent = p.acked;
     if (reason === "no_such_session" && !c.reopened.has(sessionId)) {
       c.reopened.add(sessionId); // the server lost the session: open it again (once per connection)
+      if (p) p.gen++;
       store.update(sessionId, { opened: false });
       return void pumpSession(sessionId);
     }
