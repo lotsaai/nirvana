@@ -215,3 +215,21 @@ test("skipping over-long lines counts against the poll budget: many short turns,
   expect(types(d, s.id)).toEqual(["before", "invalid_line", "invalid_line", "after"]);
   expect(d.store.get(s.id)!.logOffset).toBe(total);
 });
+
+test("detecting over-long lines counts the window it read against the poll budget", () => {
+  const { d, s } = setup();
+  const tail = createTail({ db: d.db, outbox: d.outbox, store: d.store, chunkBytes: 1024, maxLineBytes: 2048, pollBytes: 4096 });
+  const N = 10;
+  for (let i = 0; i < N; i++) logRaw(s.dir, "x".repeat(2048 + 9) + "\n"); // each line is maxLine + 10 bytes with its newline
+  logLine(s.dir, "after");
+  const first = tail.pass(s.id, 4096);
+  expect(first.more).toBe(true);
+  expect(first.count).toBeLessThanOrEqual(3); // about one budget of lines, not all ten
+  let turns = 1;
+  for (let r = first; r.more; turns++) {
+    r = tail.pass(s.id, 4096);
+    if (turns > 100) throw new Error("no progress");
+  }
+  expect(turns).toBeGreaterThan(3);
+  expect(types(d, s.id)).toEqual([...Array(N).fill("invalid_line"), "after"]);
+});

@@ -155,6 +155,7 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
       if (lines.length === 0) {
         if (bytes.length < maxLine) return { count: total, more: false }; // a partial trailing line waits
         skipScan.set(sessionId, s.logOffset + bytes.length); // over-long: find its end without moving log_offset
+        spent += bytes.length; // the window was read: it counts against the budget
         continue;
       }
       const consumed = pos;
