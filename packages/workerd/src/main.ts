@@ -1,9 +1,32 @@
-import { workerDir, loadConfig } from "./config.ts";
+import { cleanupTask } from "./cleanup.ts";
+import { workerDir, loadConfig, loadLocation } from "./config.ts";
 import { acquireDataLock, createDaemon } from "./daemon.ts";
 
 // The worker daemon process. Configuration is environment only (see `loadConfig`), plus for tests:
 //   NIRVANA_TEST_ADAPTER  `<module path>#<export>`: run that fake adapter in every session child instead of Claude or Pi.
+//   workerd cleanup <task-id>  remove one finished task's workspace (the agent/<task-id> branch stays); needs only
+//                              NIRVANA_WORKER_NAME and NIRVANA_DATA_DIR. Exit 0 done, 1 refused, 2 bad usage.
 // Children keep running when this process stops: a restart reattaches to them through their logs.
+
+const [command, ...rest] = process.argv.slice(2);
+if (command === "cleanup") {
+  const [taskId] = rest;
+  if (!taskId || rest.length > 1) {
+    console.error("usage: workerd cleanup <task-id>");
+    process.exit(2);
+  }
+  try {
+    const removed = await cleanupTask(loadLocation(), taskId);
+    console.log(removed ? `removed workspace ${removed} (branch agent/${taskId} kept)` : `task ${taskId} has no workspace`);
+    process.exit(0);
+  } catch (e) {
+    console.error((e as Error).message);
+    process.exit(1);
+  }
+} else if (command !== undefined) {
+  console.error("usage: workerd [cleanup <task-id>]");
+  process.exit(2);
+}
 
 let config;
 try {

@@ -1,10 +1,10 @@
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Workspace } from "@nirvana/workspace";
 import {
   createDaemon,
   leaderStatus,
-  quiesceGroup,
+  quiesceSession,
   readChildIdentity,
   type DaemonOptions,
   type SupervisorOptions,
@@ -105,12 +105,15 @@ export const sessionDirs = (dir: string, name = "w1") => {
   return existsSync(root) ? readdirSync(root).map((id) => join(root, id)) : [];
 };
 
-/** End every session child under `dir` (identity checked first), then remove the directory. */
+/**
+ * End every session under `dir`, then remove the directory: the child's group (identity checked first, a reused pid is
+ * left alone) and every process carrying the session marker, which reaches detached tool commands outside the group.
+ */
 export async function reapAndRemove(dir: string): Promise<void> {
   for (const s of sessionDirs(dir)) {
     const id = readChildIdentity(s);
-    if (!id || leaderStatus({ pid: id.pid, pidStart: id.pid_start }) === "reused") continue;
-    await quiesceGroup(id.pgid).catch(() => {});
+    const group = id && leaderStatus({ pid: id.pid, pidStart: id.pid_start }) !== "reused" ? id.pgid : null;
+    await quiesceSession({ pgid: group, sessionId: basename(s) }).catch(() => {});
   }
   rmSync(dir, { recursive: true, force: true });
 }

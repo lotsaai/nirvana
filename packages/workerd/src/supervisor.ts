@@ -73,7 +73,7 @@ const taskString = (task: object, key: string): string | undefined => {
 };
 
 /** The workspace handle stored in the row (JSON), checked field by field. */
-function workspaceOf(w: { [key: string]: Json } | null): Workspace | null {
+export function workspaceOf(w: { [key: string]: Json } | null): Workspace | null {
   if (w === null) return null;
   const str = (k: string): string => {
     const v = w[k];

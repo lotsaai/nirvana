@@ -8,11 +8,12 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "test": "bun test",
-    "test:integration": "NIRVANA_INTEGRATION=1 bun test packages/agents/test/integration",
+    "test:integration": "NIRVANA_INTEGRATION=1 bun test packages/agents/test/integration packages/workerd/test/e2e.integration.test.ts",
     "db:generate": "bun run --cwd packages/db generate && bun run --cwd packages/workerd generate",
     "serve": "bun packages/control-plane/src/main.ts",
     "nirvana": "bun packages/control-plane/src/cli.ts",
     "workerd": "bun packages/workerd/src/main.ts",
+    "demo": "bun packages/workerd/test/demo.ts",
     "test:m3": "bun packages/workerd/test/repeat.ts 20 packages/workerd/test/m3.test.ts",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",

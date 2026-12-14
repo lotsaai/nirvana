@@ -36,8 +36,18 @@ The daemon (`bun run workerd`; environment as in `loadConfig`; add the variable 
 - `session-child.ts <dir>`: one per session, detached. Publishes its identity by `link()`, appends `events.jsonl`,
   writes `result.json`; its environment is PATH, HOME and the credential variables, never the worker token. An adapter
   run that settles `waiting` becomes a `failed` result (answers are M4).
+- `workerd cleanup <task-id>` (`bun run workerd cleanup <task-id>`): removes one finished task's workspace through
+  `WorkspaceManager.cleanup` (checkpoint, allowlisted build output, strict destroy). It reads `NIRVANA_WORKER_NAME` and
+  `NIRVANA_DATA_DIR` (the token is not needed) and exits 0 when the workspace is gone (also when it already was), 1 when
+  it refuses (session not `closed`/`interrupted`, live process group, unknown task, uncommitted work or an ignored
+  `.env` in the workspace), 2 on bad usage. Only that task's workspace is touched; the `agent/<task-id>` branch stays in
+  the mirror.
 - `NIRVANA_TEST_ADAPTER=<module>#<export>` runs a fake adapter in every child (tests only). `bun run test:m3` runs the M3
   check 20 times in a row (`bun packages/workerd/test/repeat.ts <N> <file>` for another count).
+
+`test/stack.ts` starts the control plane, a daemon and the CLI as subprocesses on a temp directory; the end-to-end test
+(`e2e.test.ts`), the cleanup tests, `e2e.integration.test.ts` (real agents, `NIRVANA_INTEGRATION=1`) and `bun run demo`
+(`test/demo.ts`) use it.
 
 Tests need real git (and jj for the jj driver) and skip with a warning without them. They are offline: upstreams are
 local bare repositories and nothing is pushed anywhere.
