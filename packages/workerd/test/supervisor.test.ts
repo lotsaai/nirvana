@@ -1,5 +1,5 @@
 import { must } from "../src/must.ts";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, setDefaultTimeout, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,9 @@ import { boot, fakeWorkspaces, prompt, reapAndRemove, type Booted, type BootOpti
 import type { FakeConfig } from "./fake-adapter.ts";
 import { FakeCp } from "./fake-cp.ts";
 import { alive, canary, gone, waitFor } from "./utils.ts";
+
+// These tests start many processes; the default 5 s bound is arbitrary under load (they wait on observed state).
+setDefaultTimeout(60_000);
 
 // The supervisor, session child and settle path against a scripted control plane (offline, loopback only).
 

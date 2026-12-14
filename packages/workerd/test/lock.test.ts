@@ -1,9 +1,12 @@
 import { must } from "../src/must.ts";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, setDefaultTimeout, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { alive, gone } from "./utils.ts";
+
+// These tests start many processes; the default 5 s bound is arbitrary under load (they wait on observed state).
+setDefaultTimeout(60_000);
 
 // Finding 2: the data-dir lock is an flock held for the daemon's lifetime: exactly one winner among racers, including
 // racers that find a stale lock file, and the OS releases it when the winner dies.

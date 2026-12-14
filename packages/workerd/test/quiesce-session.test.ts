@@ -1,10 +1,13 @@
 import { must } from "../src/must.ts";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, setDefaultTimeout, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SESSION_ENV, markedMembers, quiesceGroup, quiesceSession, readProcStat } from "../src/index.ts";
 import { alive, gone, waitFor } from "./utils.ts";
+
+// These tests start many processes; the default 5 s bound is arbitrary under load (they wait on observed state).
+setDefaultTimeout(60_000);
 
 // The environment marker plus a /proc sweep: processes that left the session's process group (a setsid'd tool command,
 // a double-forked orphan) are still found and killed by the session's quiesce.
