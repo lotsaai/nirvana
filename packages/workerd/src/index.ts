@@ -15,7 +15,16 @@ export {
   type TransportOptions,
 } from "./transport.ts";
 export { createRedactor, type Redactor } from "./redact.ts";
-export { liveGroupMembers, quiesceGroup, type QuiesceOptions, type QuiesceResult } from "./quiesce.ts";
+export {
+  SESSION_ENV,
+  liveGroupMembers,
+  markedMembers,
+  markedProcesses,
+  quiesceGroup,
+  quiesceSession,
+  type QuiesceOptions,
+  type QuiesceResult,
+} from "./quiesce.ts";
 export { ensureMirror, fetchMirror, mirrorPath, normalizeRepo, resolveBase, MIRROR_REFSPECS, type ResolvedBase } from "./mirror.ts";
 export {
   createWorkspaceManager,
@@ -26,3 +35,32 @@ export {
   type WorkspaceManager,
   type WorkspaceManagerOptions,
 } from "./workspaces.ts";
+export {
+  CHILD_PID_FILE,
+  RESULT_FILE,
+  SPEC_FILE,
+  isUsableIdentity,
+  leaderStatus,
+  readChildIdentity,
+  readProcStat,
+  type ChildIdentity,
+} from "./identity.ts";
+export {
+  QUESTION_SUMMARY,
+  publishIdentity,
+  runChild,
+  toResult,
+  writeFileAtomic,
+  type AdapterChoice,
+  type ChildSpec,
+} from "./session-child.ts";
+export {
+  DEFAULT_SUPERVISOR_TIMING,
+  createSupervisor,
+  type FaultPoint,
+  type Faults,
+  type Supervisor,
+  type SupervisorOptions,
+  type SupervisorTiming,
+} from "./supervisor.ts";
+export { acquireDataLock, createDaemon, type Daemon, type DaemonOptions } from "./daemon.ts";

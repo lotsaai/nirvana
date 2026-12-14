@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, appendFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, appendFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newId, type Json } from "@nirvana/protocol";
@@ -131,3 +131,14 @@ export type Daemon = ReturnType<typeof makeDaemon>;
 export const logLine = (dir: string, type: string, payload: Json = {}, ts?: string) =>
   appendFileSync(join(dir, "events.jsonl"), `${JSON.stringify({ ...(ts ? { ts } : {}), type, payload })}\n`);
 export const logRaw = (dir: string, text: string) => appendFileSync(join(dir, "events.jsonl"), text);
+
+const isDead = (pid: number) => {
+  try {
+    return must(readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1], "value").startsWith("Z");
+  } catch {
+    return true;
+  }
+};
+/** Poll until the process `pid` is gone or a zombie (observed state). */
+export const gone = (pid: number) => waitFor(() => isDead(pid), `pid ${pid} to exit`);
+export const alive = (pid: number) => !isDead(pid);

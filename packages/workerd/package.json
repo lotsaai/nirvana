@@ -10,6 +10,7 @@
     "generate": "drizzle-kit generate --name init"
   },
   "dependencies": {
+    "@nirvana/agents": "workspace:*",
     "@nirvana/db": "workspace:*",
     "@nirvana/protocol": "workspace:*",
     "@nirvana/workspace": "workspace:*",

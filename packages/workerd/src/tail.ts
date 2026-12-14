@@ -193,8 +193,23 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
     }
   }
 
+  /**
+   * `drain` in passes of at most `pollBytes`, yielding to the event loop between them (heartbeats, acks and renewals
+   * of other sessions keep running while a large backlog is read). Every complete line is committed when it resolves.
+   */
+  async function drainAll(sessionId: string): Promise<number> {
+    let total = 0;
+    for (;;) {
+      const r = pass(sessionId, pollBytes);
+      total += r.count;
+      if (!r.more) return total;
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
   return {
     drain,
+    drainAll,
     pass,
     /** Poll `drain` every `intervalMs` until the returned stop function is called. */
     watch(sessionId: string, intervalMs = 50): () => void {

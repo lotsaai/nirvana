@@ -15,6 +15,7 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { safeEnv, type Workspace } from "@nirvana/workspace";
+import { createGroupBoundBashOperations } from "./pi-shell.ts";
 import type {
   AgentAdapter,
   AgentEvent,
@@ -315,13 +316,7 @@ class PiRun {
   private buildTools(): ToolDefinition[] {
     // Pi's own bash tool would hand commands the worker's whole environment (tokens included). Registering a tool
     // with the same name replaces it; its spawn hook rebuilds the environment from the allowlist.
-    const bash = createBashToolDefinition(this.ws.path, {
-      spawnHook: (ctx) => {
-        const env: Record<string, string | undefined> = { ...safeEnv(this.spec.env ?? {}) };
-        for (const k of PI_SESSION_VARS) if (ctx.env[k] !== undefined) env[k] = ctx.env[k];
-        return { ...ctx, env };
-      },
-    });
+    const bash = createPiBashTool(this.ws.path, this.spec.env);
 
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const thisRun = this;
@@ -578,4 +573,19 @@ class PiRun {
     else if (this.question) this.settle("waiting", this.question.text);
     else this.settle("completed", this.lastText);
   }
+}
+
+/**
+ * The bash tool a Pi session gets: environment rebuilt from the allowlist, and commands that stay in the session's
+ * process group (Pi's default puts each command in a new one, out of reach of the daemon's quiesce).
+ */
+export function createPiBashTool(cwd: string, specEnv: Record<string, string> | undefined) {
+  return createBashToolDefinition(cwd, {
+    operations: createGroupBoundBashOperations(),
+    spawnHook: (ctx) => {
+      const env: Record<string, string | undefined> = { ...safeEnv(specEnv ?? {}) };
+      for (const k of PI_SESSION_VARS) if (ctx.env[k] !== undefined) env[k] = ctx.env[k];
+      return { ...ctx, env };
+    },
+  });
 }
