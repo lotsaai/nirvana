@@ -48,10 +48,13 @@ export function createTask(db: Db, a: CreateTaskInput): Ok<{ id: string }> | Fai
 
 /** The task, its active lease (if any) and its lease history, oldest first. */
 export function getTask(db: Db, id: string): { task: Task; activeLease: Lease | null; leases: Lease[] } | null {
-  const task = db.select().from(tasks).where(eq(tasks.id, id)).get();
-  if (!task) return null;
-  const history = db.select().from(leases).where(eq(leases.taskId, id)).orderBy(asc(leases.createdAt), asc(leases.id)).all();
-  return { task, activeLease: history.find((l) => l.releasedAt === null) ?? null, leases: history };
+  // One deferred read transaction: both reads see the same snapshot (WAL), so status and leases agree.
+  return db.transaction((tx) => {
+    const task = tx.select().from(tasks).where(eq(tasks.id, id)).get();
+    if (!task) return null;
+    const history = tx.select().from(leases).where(eq(leases.taskId, id)).orderBy(asc(leases.createdAt), asc(leases.id)).all();
+    return { task, activeLease: history.find((l) => l.releasedAt === null) ?? null, leases: history };
+  }, { behavior: "deferred" });
 }
 
 /** Keyset pagination on (created_at, id), oldest first. `after` is the last row of the previous page. */
@@ -68,10 +71,16 @@ export function listTasks(
   return db.select().from(tasks).where(where).orderBy(asc(tasks.createdAt), asc(tasks.id)).limit(a.limit).all();
 }
 
+/** The TTL is server configuration: a bad one is a programmer error, not an outcome. */
+function assertTtl(ttlMs: number): void {
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new RangeError(`ttlMs must be a finite positive number, got ${ttlMs}`);
+}
+
 export function claim(
   db: Db,
   a: { taskId: string; workerId: string; ttlMs: number; now?: Clock },
 ): Ok<{ leaseId: string; expiresAt: number }> | Fail {
+  assertTtl(a.ttlMs);
   return db.transaction((tx) => {
     const now = readClock(a.now);
     const t = tx.select().from(tasks).where(eq(tasks.id, a.taskId)).get();
@@ -91,9 +100,9 @@ export function claim(
     if (!w || w.status !== "online") return { ok: false, reason: "worker_mismatch", detail: "unknown or offline worker" } as Fail;
     const missing = t.requiredTags.filter((x) => !w.tags.includes(x));
     if (missing.length) return { ok: false, reason: "worker_mismatch", detail: `missing tags ${missing.join(",")}` } as Fail;
-    if (t.runner !== "any" && !w.runners.includes(t.runner)) {
-      return { ok: false, reason: "worker_mismatch", detail: `runner ${t.runner}` } as Fail;
-    }
+    // `any` still needs a worker that can run something.
+    const runs = t.runner === "any" ? w.runners.some((r) => r === "claude" || r === "pi") : w.runners.includes(t.runner);
+    if (!runs) return { ok: false, reason: "worker_mismatch", detail: `runner ${t.runner}` } as Fail;
     const used = tx
       .select({ n: count() })
       .from(leases)
@@ -125,6 +134,7 @@ export function renew(
   db: Db,
   a: { taskId: string; workerId: string; leaseId: string; ttlMs: number; now?: Clock },
 ): Ok<{ expiresAt: number }> | Fail {
+  assertTtl(a.ttlMs);
   return db.transaction((tx) => {
     const now = readClock(a.now);
     const h = holder(tx, { ...a, now });

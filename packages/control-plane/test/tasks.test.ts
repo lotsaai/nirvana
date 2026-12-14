@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import { openControlDb } from "@nirvana/db";
 import { claim, createTask, getTask, listTasks, sweep, cancel } from "../src/index.ts";
-import { addTask, addWorker, memDb, at } from "./helpers.ts";
+import { addTask, addWorker, fileDb, memDb, at } from "./helpers.ts";
 
 test("getTask returns the task, its active lease and the lease history", () => {
   const { db } = memDb();
@@ -45,4 +46,53 @@ test("cancel: queued, replay, and a finished task is bad_state", () => {
   expect(cancel(db, { taskId: done, now: at(1) })).toMatchObject({ ok: false, reason: "bad_state", detail: "done" });
   expect(cancel(db, { taskId: "x", now: at(1) })).toMatchObject({ ok: false, reason: "no_such_task" });
   expect(createTask(db, { title: "a", prompt: "b", repo: "c", now: at(1) }).ok).toBe(true);
+});
+
+// A write that commits between getTask's two reads must not be visible in only one of them. The hook commits a claim
+// from a second connection right after the task row is read, through whichever handle getTask reads with.
+test("getTask reads the task and its leases from one snapshot", () => {
+  const { db, path } = fileDb();
+  const writer = openControlDb(path, { migrate: false }).db;
+  const w = addWorker(db);
+  const t = addTask(db);
+  let fired = 0;
+  const hook = (target: any) => {
+    const select = target.select.bind(target);
+    let first = true;
+    target.select = (...args: unknown[]) => {
+      const root = select(...args);
+      if (!first) return root;
+      first = false;
+      const from = root.from.bind(root);
+      root.from = (...fa: unknown[]) => {
+        const q = from(...fa);
+        const where = q.where.bind(q);
+        q.where = (...wa: unknown[]) => {
+          const s = where(...wa);
+          const get = s.get.bind(s);
+          s.get = (...ga: unknown[]) => {
+            const row = get(...ga);
+            fired++;
+            claim(writer, { taskId: t, workerId: w, ttlMs: 100, now: at(0) });
+            return row;
+          };
+          return s;
+        };
+        return q;
+      };
+      return root;
+    };
+  };
+  hook(db);
+  const transaction = db.transaction.bind(db) as (fn: (tx: unknown) => unknown, cfg?: unknown) => unknown;
+  (db as any).transaction = (fn: (tx: unknown) => unknown, cfg?: unknown) =>
+    transaction((tx) => {
+      hook(tx);
+      return fn(tx);
+    }, cfg);
+  const got = getTask(db, t)!;
+  expect(fired).toBe(1); // the concurrent claim really committed mid-read
+  expect(got.task.status).toBe("queued");
+  expect(got.activeLease).toBeNull(); // committed after the snapshot began: neither read shows it
+  expect(got.leases).toEqual([]);
 });

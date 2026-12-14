@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { leases, tasks } from "@nirvana/db";
+import { eq } from "drizzle-orm";
 import { isUuidV7, newId } from "@nirvana/protocol";
 import { cancel, claim, createTask, renew, sweep } from "../src/index.ts";
 import { addTask, addWorker, memDb, at } from "./helpers.ts";
@@ -147,4 +148,31 @@ test("createTask: only lowercase UUID v7 ids, replay and conflict by id", () => 
   }
   const generated = createTask(db, base);
   expect(generated.ok && isUuidV7((generated as { id: string }).id)).toBe(true);
+});
+
+test("an `any` task needs a worker that supports at least one runner", () => {
+  const { db, wa } = setup();
+  const none = addWorker(db, { runners: [] });
+  const unknown = addWorker(db, { runners: ["other"] });
+  const t = addTask(db, { runner: "any", requiredTags: [] });
+  for (const w of [none, unknown]) {
+    expect(claim(db, { taskId: t, workerId: w, ttlMs: 1000, now: at(0) })).toMatchObject({ ok: false, reason: "worker_mismatch" });
+  }
+  expect(db.select().from(tasks).where(eq(tasks.id, t)).get()).toMatchObject({ status: "queued", attempts: 0 });
+  const pi = addWorker(db, { runners: ["pi"] });
+  expect(claim(db, { taskId: t, workerId: pi, ttlMs: 1000, now: at(0) })).toMatchObject({ ok: true });
+  void wa;
+});
+
+test("ttlMs must be a finite positive number (claim and renew)", () => {
+  const { db, wa, T1 } = setup();
+  for (const ttlMs of [Infinity, -Infinity, NaN, 0, -5]) {
+    expect(() => claim(db, { taskId: T1, workerId: wa, ttlMs, now: at(0) })).toThrow(RangeError);
+  }
+  expect(db.select().from(leases).all()).toEqual([]);
+  const id = leaseOf(claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(0) }));
+  for (const ttlMs of [Infinity, NaN, 0, -1]) {
+    expect(() => renew(db, { taskId: T1, workerId: wa, leaseId: id, ttlMs, now: at(1) })).toThrow(RangeError);
+  }
+  expect(db.select().from(leases).get()!.expiresAt).toBe(1000);
 });
