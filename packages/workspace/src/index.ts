@@ -23,3 +23,5 @@ export {
   type ToolVersions,
   type Version,
 } from "./driver.ts";
+export { withRepoLock, assertTaskId } from "./common.ts";
+export { jjHubPath, reconstructWorkspace, UNKNOWN_BASE_SHA, type ReconstructWorkspaceOptions } from "./handle.ts";
