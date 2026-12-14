@@ -68,6 +68,16 @@ describe("redaction", () => {
     expect(createRedactor([base, full])({ t: `x ${full} y` })).toEqual({ t: "x [redacted] y" });
   });
 
+  test("row 8: an own __proto__ key survives (as a key, redacted) and does not change the prototype", () => {
+    const secret = tok();
+    const payload = JSON.parse(`{"__proto__": {"note": "has ${secret}", "x": 1}, "ok": true}`);
+    expect(Object.keys(payload)).toEqual(["__proto__", "ok"]);
+    const out = createRedactor([secret])(payload);
+    expect(Object.keys(out)).toEqual(["__proto__", "ok"]);
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+    expect(JSON.stringify(out)).toBe('{"__proto__":{"note":"has [redacted]","x":1},"ok":true}');
+  });
+
   test("cycles do not hang; shared (non-cyclic) references are redacted both times", () => {
     const secret = tok();
     const shared = { s: secret };

@@ -43,9 +43,8 @@ export function createRedactor(secrets: Iterable<string>): Redactor {
     seen.add(value);
     try {
       if (Array.isArray(value)) return value.map((v) => walk(v, seen));
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value)) out[scrub(k)] = walk(v, seen);
-      return out;
+      // fromEntries defines own properties: assigning `out["__proto__"]` would call the setter and drop the field
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [scrub(k), walk(v, seen)]));
     } finally {
       seen.delete(value); // only an ancestor counts as a cycle; a shared sibling is fine
     }
