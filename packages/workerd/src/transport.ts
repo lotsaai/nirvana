@@ -202,7 +202,8 @@ export function createTransport(opts: TransportOptions) {
 
   // ---- offers and claims
 
-  const freeSlots = () => config.slots - store.live().filter((s) => s.state !== "settled").length - claiming.size;
+  // Every unresolved session holds a slot, one with a queued result included: that keeps them all within the hello's id list.
+  const freeSlots = () => config.slots - store.live().length - claiming.size;
 
   function onOffer(c: Conn, f: Frame): void {
     const taskId = f.task_id as string;
@@ -477,7 +478,7 @@ export function createTransport(opts: TransportOptions) {
       c.ws.onopen = () => {
         send(c, {
           t: "hello", role: "worker", token: config.token, tags: config.tags, runners: config.runners,
-          capacity: { slots: config.slots }, version: config.version, sessions: store.live().slice(0, 1000).map((s) => s.id),
+          capacity: { slots: config.slots }, version: config.version, sessions: store.live().map((s) => s.id),
         });
       };
       c.ws.onmessage = (ev) => {

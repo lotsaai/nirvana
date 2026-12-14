@@ -177,6 +177,21 @@ test("offers beyond the free slots are ignored; unsupported runners and missing 
   expect(cp.of("claim").map((f) => f.task_id)).toEqual([first]); // the second offer had no slot
 });
 
+test("a session whose result is queued still holds its slot, so every unresolved session fits the hello's id list", async () => {
+  const { cp, d } = start({ config: { slots: 1 } });
+  const done = live(cp, d, { state: "running", opened: true });
+  cp.dropBatches = 1e9;
+  d.outbox.enqueueResult(done.id, { status: "completed" });
+  d.transport.start();
+  await ready(d);
+  const next = newId();
+  cp.offer(next);
+  const hbs = cp.of("heartbeat").length;
+  await waitFor(() => cp.of("heartbeat").length > hbs + 2, "heartbeats");
+  expect(cp.of("claim")).toEqual([]);
+  expect(d.store.forTask(next)).toEqual([]);
+});
+
 // ---- session_open, pumping, cursors
 
 test("#6 pumping starts only after session_open succeeded; a refused open is never pumped", async () => {

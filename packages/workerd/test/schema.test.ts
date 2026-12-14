@@ -64,7 +64,7 @@ test("config: required values, validation, paths and the redaction secrets", () 
   expect(secretsOf(c, { API_KEY: key })).toEqual([token, key]);
   for (const bad of [
     { ...base, NIRVANA_WORKER_NAME: "../x" }, { ...base, NIRVANA_WORKER_TOKEN: "" }, { ...base, NIRVANA_WORKER_TOKEN: "x".repeat(257) },
-    { ...base, NIRVANA_CP_URL: "http://x" }, { ...base, NIRVANA_WORKER_SLOTS: "0" }, { ...base, NIRVANA_WORKER_RUNNERS: "gpt" },
+    { ...base, NIRVANA_CP_URL: "http://x" }, { ...base, NIRVANA_WORKER_SLOTS: "0" }, { ...base, NIRVANA_WORKER_SLOTS: "1001" }, { ...base, NIRVANA_WORKER_RUNNERS: "gpt" },
     { ...base, NIRVANA_CREDENTIAL_ENV: "BAD NAME" },
   ]) expect(() => loadConfig(bad)).toThrow();
   // an error never echoes the token

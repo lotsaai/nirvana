@@ -21,6 +21,8 @@ export type WorkerdConfig = {
   version: string;
 };
 
+/** hello lists every unresolved session and the protocol allows 1000 ids; unresolved sessions never exceed the slots (see the transport). */
+export const MAX_SLOTS = 1000;
 export const DEFAULT_CP_URL = "ws://127.0.0.1:7878/ws";
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -45,7 +47,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (!/^wss?:\/\//.test(cpUrl)) throw new Error("NIRVANA_CP_URL must be a ws:// or wss:// URL");
   const slotsRaw = env.NIRVANA_WORKER_SLOTS || "1";
   const slots = Number(slotsRaw);
-  if (!Number.isInteger(slots) || slots < 1 || slots > 1024) throw new Error("NIRVANA_WORKER_SLOTS must be an integer from 1 to 1024");
+  if (!Number.isInteger(slots) || slots < 1 || slots > MAX_SLOTS) throw new Error(`NIRVANA_WORKER_SLOTS must be an integer from 1 to ${MAX_SLOTS}`);
   const runners = csv(env.NIRVANA_WORKER_RUNNERS ?? "claude,pi");
   if (!runners.length || runners.length > 2 || runners.some((r) => r !== "claude" && r !== "pi")) {
     throw new Error("NIRVANA_WORKER_RUNNERS must be a comma list of claude and/or pi");
