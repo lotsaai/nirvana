@@ -125,6 +125,22 @@ for (const [prefer, skip] of suites) {
       expect(existsSync(again.path)).toBe(true);
     });
 
+    test("row 3: an interrupted `git worktree add` leaves a locked registration; recovery still succeeds", async () => {
+      const f = fresh(prefer);
+      await f.manager.create(f.input(`${f.id}-warm`)); // the mirror exists
+      const path = join(f.wsRoot, f.id);
+      // what git leaves when killed inside `worktree add`: a registration locked "initializing", and a partial directory
+      await git(f.mirror, "worktree", "add", "--no-checkout", "-b", `agent/${f.id}`, path, up.c2);
+      await git(f.mirror, "worktree", "lock", "--reason", "initializing", path);
+      await rm(path, { recursive: true, force: true });
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, "partial"), "x");
+      await expect(f.manager.create(f.input())).rejects.toThrow(/already exists/);
+      const { workspace } = await f.manager.create(f.input(f.id, "main", { recover: true }));
+      expect(await git(workspace.path, "rev-parse", "HEAD")).toBe(up.c2);
+      expect(await git(f.mirror, "worktree", "list", "--porcelain")).not.toContain("locked");
+    });
+
     test("#4: recovery with nothing to recover, and it leaves other tasks' workspaces and branches alone", async () => {
       const f = fresh(prefer);
       const { workspace: other } = await f.manager.create(f.input(`${f.id}-other`));

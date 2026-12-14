@@ -90,6 +90,20 @@ async function removeBuildOutput(wsPath: string, names: string[]): Promise<void>
   }
 }
 
+/**
+ * A `git worktree add` killed midway leaves its registration locked ("initializing"); neither `worktree remove`,
+ * `prune` nor `branch -D` will touch it. Unlock the registration of exactly this path (no other task's).
+ */
+async function unlockRegistration(mirror: string, path: string): Promise<void> {
+  const listing = await gitChecked(["worktree", "list", "--porcelain"], mirror, LISTING);
+  for (const block of listing.split("\n\n")) {
+    const rows = block.split("\n");
+    if (rows[0] === `worktree ${path}` && rows.some((r) => r === "locked" || r.startsWith("locked "))) {
+      await gitChecked(["worktree", "unlock", "--", path], mirror);
+    }
+  }
+}
+
 const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
 
 export function createWorkspaceManager(opts: WorkspaceManagerOptions): WorkspaceManager {
@@ -126,6 +140,7 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
   async function recoverPartial(taskId: string, mirror: string): Promise<void> {
     const path = ownedPath(taskId);
     const handle = reconstructWorkspace({ driver: await driverKind(), root: wsRoot, taskId, repoPath: mirror });
+    await unlockRegistration(mirror, path);
     const destroy = () => driver.destroy(handle, { discardChanges: true, deleteBranch: true });
     let failure: unknown;
     try {
