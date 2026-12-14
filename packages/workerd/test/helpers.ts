@@ -53,7 +53,7 @@ export async function makeUpstream(dir: string, name = "up", agentBranch: "agent
   const seed = join(dir, `${name}-seed`);
   const bare = join(dir, `${name}.git`);
   await runChecked(["git", "init", "-q", "-b", "main", seed], dir, safeEnv());
-  await writeFile(join(seed, ".gitignore"), "node_modules/\ndist/\n.env\n");
+  await writeFile(join(seed, ".gitignore"), "node_modules/\ndist/\n.cache/\n.env\n");
   await writeFile(join(seed, "a.txt"), "1\n");
   await git(seed, "add", ".");
   await git(seed, "commit", "-q", "-m", "one");
