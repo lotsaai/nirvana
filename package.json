@@ -13,6 +13,7 @@
     "serve": "bun packages/control-plane/src/main.ts",
     "nirvana": "bun packages/control-plane/src/cli.ts",
     "workerd": "bun packages/workerd/src/main.ts",
+    "demo": "bun packages/workerd/test/demo.ts",
     "test:m3": "bun packages/workerd/test/repeat.ts 20 packages/workerd/test/m3.test.ts",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
