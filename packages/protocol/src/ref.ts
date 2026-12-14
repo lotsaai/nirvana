@@ -6,7 +6,7 @@
 export function checkRefFormat(name: string): boolean {
   if (name === "" || name === "@") return false;
   // Control characters (incl. space and DEL) and the characters git reserves for revision syntax and globbing.
-  if (/[\x00-\x20\x7f~^:?*[\\]/.test(name)) return false;
+  if (/[\x00-\x20\x7f~^:?*[\\]/u.test(name)) return false;
   if (name.includes("..") || name.includes("@{") || name.includes("//")) return false;
   if (name.endsWith("/") || name.endsWith(".")) return false;
   // Every component: non-empty, no leading `.`, no `.lock` suffix.
@@ -15,7 +15,7 @@ export function checkRefFormat(name: string): boolean {
 
 export type BaseRef = { ok: true; kind: "sha" | "ref" | "name"; value: string } | { ok: false; reason: string };
 
-const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
 /** Refs the workspace machinery owns or that never name a branch tip: never a base. */
 function reserved(full: string): string | null {

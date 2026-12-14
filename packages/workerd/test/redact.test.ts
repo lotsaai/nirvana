@@ -52,7 +52,7 @@ describe("redaction", () => {
     const b = `Bearer ${tok(32)}`;
     const out = JSON.stringify(redact({ result: { summary: `k=${a}`, log: [`${g}`, { h: `Authorization: ${b}` }, p] } }));
     for (const s of [a, g, p, b, b.slice(7)]) expect(out).not.toContain(s);
-    expect(out.match(/\[redacted\]/g)?.length).toBe(4);
+    expect(out.match(/\[redacted\]/gu)?.length).toBe(4);
     expect(out).toContain("Authorization: [redacted]");
   });
 

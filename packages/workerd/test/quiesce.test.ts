@@ -75,9 +75,9 @@ describe("process-group quiescence", () => {
   });
 
   test("refuses pgids that would signal everything, init, or this process's own group", async () => {
-    for (const bad of [0, 1, -1, 1.5, NaN]) await expect(quiesceGroup(bad)).rejects.toThrow(/refusing/);
+    for (const bad of [0, 1, -1, 1.5, NaN]) await expect(quiesceGroup(bad)).rejects.toThrow(/refusing/u);
     const own = Number(readFileSync("/proc/self/stat", "utf8").split(") ")[1]!.split(" ")[2]);
-    await expect(quiesceGroup(own)).rejects.toThrow(/own process group/);
+    await expect(quiesceGroup(own)).rejects.toThrow(/own process group/u);
   });
 
   test("members that parse oddly (command name with spaces and parentheses) are still found", async () => {

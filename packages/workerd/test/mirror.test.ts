@@ -24,7 +24,7 @@ afterAll(async () => home?.restore());
 describe.skipIf(!!noGit)("mirror and fetch", () => {
   test("the mirror lives at <root>/mirrors/<sha256(repo)[:16]>.git and ensureMirror is idempotent", async () => {
     expect(mirror).toBe(mirrorPath(data, up.bare));
-    expect(mirror).toMatch(/\/mirrors\/[0-9a-f]{16}\.git$/);
+    expect(mirror).toMatch(/\/mirrors\/[0-9a-f]{16}\.git$/u);
     expect(await ensureMirror(data, up.bare)).toBe(mirror);
     const specs = (await git(mirror, "config", "--get-all", "remote.origin.fetch")).split("\n");
     expect(specs).toEqual(["+refs/heads/*:refs/heads/*", "^refs/heads/agent", "^refs/heads/agent/*", "+refs/tags/*:refs/tags/*"]);
@@ -156,8 +156,8 @@ describe.skipIf(!!noGit)("mirror and fetch", () => {
   });
 
   test("rejects repository strings that could be read as options", async () => {
-    await expect(ensureMirror(data, "--upload-pack=x")).rejects.toThrow(/invalid repository/);
-    await expect(ensureMirror(data, "")).rejects.toThrow(/invalid repository/);
+    await expect(ensureMirror(data, "--upload-pack=x")).rejects.toThrow(/invalid repository/u);
+    await expect(ensureMirror(data, "")).rejects.toThrow(/invalid repository/u);
   });
 });
 
@@ -181,7 +181,7 @@ describe.skipIf(!!noGit)("#13 base ref resolution", () => {
     await git(mirror, "update-ref", "refs/tags/dup", up.c1);
     expect(await ok("dup")).toBe(up.c1);
     await git(mirror, "update-ref", "refs/tags/dup", up.c2);
-    await expect(resolveBase(mirror, "dup")).rejects.toThrow(/ambiguous/);
+    await expect(resolveBase(mirror, "dup")).rejects.toThrow(/ambiguous/u);
     expect(await ok("refs/heads/dup")).toBe(up.c1);
     expect(await ok("refs/tags/dup")).toBe(up.c2);
     await git(mirror, "update-ref", "-d", "refs/heads/dup");
@@ -198,10 +198,10 @@ describe.skipIf(!!noGit)("#13 base ref resolution", () => {
     const tree = await git(mirror, "rev-parse", `${up.c2}^{tree}`);
     const hidden = await git(mirror, "commit-tree", tree, "-p", up.c2, "-m", "only on an agent branch");
     await git(mirror, "update-ref", "refs/heads/agent/x", hidden);
-    await expect(resolveBase(mirror, hidden)).rejects.toThrow(/not reachable from any branch or tag/);
+    await expect(resolveBase(mirror, hidden)).rejects.toThrow(/not reachable from any branch or tag/u);
     await git(mirror, "update-ref", "-d", "refs/heads/agent/x");
     await git(mirror, "update-ref", "refs/heads/agent", hidden); // the exact `agent` ref is reserved too
-    await expect(resolveBase(mirror, hidden)).rejects.toThrow(/not reachable/);
+    await expect(resolveBase(mirror, hidden)).rejects.toThrow(/not reachable/u);
     await git(mirror, "update-ref", "refs/tags/now-public", hidden);
     expect(await ok(hidden)).toBe(hidden);
     await git(mirror, "update-ref", "-d", "refs/tags/now-public");
@@ -224,7 +224,7 @@ describe.skipIf(!!noGit)("#13 base ref resolution", () => {
     try {
       expect(await ok(up.c1)).toBe(up.c1); // reachable from main/light too, but listed after every agent ref
     } finally {
-      const del = lines.map((l) => l.replace(/^create (\S+) .*$/, "delete $1"));
+      const del = lines.map((l) => l.replace(/^create (\S+) .*$/u, "delete $1"));
       const p2 = Bun.spawn(["git", "update-ref", "--stdin"], {
         cwd: mirror,
         stdin: new TextEncoder().encode(`${del.join("\n")}\n`),
@@ -235,11 +235,11 @@ describe.skipIf(!!noGit)("#13 base ref resolution", () => {
   });
 
   test("short or upper-case commit ids, tag objects and unknown names are rejected", async () => {
-    await expect(resolveBase(mirror, up.c2.slice(0, 12))).rejects.toThrow(/not found/);
-    await expect(resolveBase(mirror, up.c2.toUpperCase())).rejects.toThrow(/not found/);
-    await expect(resolveBase(mirror, up.tagObject)).rejects.toThrow(/not a commit/);
-    await expect(resolveBase(mirror, "nope")).rejects.toThrow(/not found/);
-    await expect(resolveBase(mirror, "0".repeat(40))).rejects.toThrow(/not a commit/);
+    await expect(resolveBase(mirror, up.c2.slice(0, 12))).rejects.toThrow(/not found/u);
+    await expect(resolveBase(mirror, up.c2.toUpperCase())).rejects.toThrow(/not found/u);
+    await expect(resolveBase(mirror, up.tagObject)).rejects.toThrow(/not a commit/u);
+    await expect(resolveBase(mirror, "nope")).rejects.toThrow(/not found/u);
+    await expect(resolveBase(mirror, "0".repeat(40))).rejects.toThrow(/not a commit/u);
   });
 
   test("revision expressions and reserved or foreign refs are rejected before any lookup", async () => {
@@ -270,7 +270,7 @@ describe.skipIf(!!noGit)("#13 base ref resolution", () => {
       "main:other",
       "ma*",
     ]) {
-      await expect(resolveBase(mirror, bad), JSON.stringify(bad)).rejects.toThrow(/invalid base ref/);
+      await expect(resolveBase(mirror, bad), JSON.stringify(bad)).rejects.toThrow(/invalid base ref/u);
     }
     for (const r of ["refs/heads/agent/x", "refs/jj/keep/k", "refs/pull/1/head"]) await git(mirror, "update-ref", "-d", r);
   });

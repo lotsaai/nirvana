@@ -30,11 +30,11 @@ async function startMain(env: Record<string, string> = {}, dir = mkdtempSync(joi
   };
   let seen!: () => void;
   const listening = new Promise<void>((r) => (seen = r));
-  const outDone = drain(proc.stdout, (t) => ((out += t), /listening ws:\/\/\S+\n/.test(out) && seen()));
+  const outDone = drain(proc.stdout, (t) => ((out += t), /listening ws:\/\/\S+\n/u.test(out) && seen()));
   const errDone = drain(proc.stderr, (t) => (err += t));
   void proc.exited.then(() => seen());
   await listening;
-  const url = /listening (ws:\/\/\S+)\n/.exec(out)?.[1];
+  const url = /listening (ws:\/\/\S+)\n/u.exec(out)?.[1];
   if (!url) throw new Error(`main exited before listening: ${err}`);
   const m: Main = {
     url,
@@ -90,7 +90,7 @@ describe("main", () => {
 
   test("never prints the admin token, listens on loopback, exits 0 on SIGTERM and keeps its data across a restart", async () => {
     const m = await startMain();
-    expect(m.url).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/ws$/);
+    expect(m.url).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/ws$/u);
     const created = await cli(m, ["task", "create", "--title", "keep", "--prompt", "p", "--repo", "/r"]);
     expect(created.code).toBe(0);
     const id = created.lines[0].id as string;
@@ -159,7 +159,7 @@ describe("nirvana CLI", () => {
     expect((await cli(m, ["task", "list", "--status", "cancelled"])).lines[0].tasks).toHaveLength(1);
     const w = (await cli(m, ["worker", "add", "--tag", "linux", "--runner", "claude", "--slots", "2"])).lines[0];
     expect(w).toMatchObject({ ok: true });
-    expect(w.token).toMatch(/^[0-9a-f]{64}$/);
+    expect(w.token).toMatch(/^[0-9a-f]{64}$/u);
   });
 });
 

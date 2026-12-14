@@ -8,7 +8,7 @@ import { readdirSync, readFileSync } from "node:fs";
 export function liveGroupMembers(pgid: number): number[] {
   const members: number[] = [];
   for (const entry of readdirSync("/proc")) {
-    if (!/^\d+$/.test(entry)) continue;
+    if (!/^\d+$/u.test(entry)) continue;
     let stat: string;
     try {
       stat = readFileSync(`/proc/${entry}/stat`, "utf8");

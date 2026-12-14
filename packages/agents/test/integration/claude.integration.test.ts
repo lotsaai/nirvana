@@ -136,7 +136,7 @@ describe.skipIf(!INTEGRATION)(`claude adapter (real model ${MODEL})`, () => {
       expect(c2.status, c2.summary).toBe("completed");
       const f = join(ws.path, "color.txt");
       const content = existsSync(f) ? (await readFile(f, "utf8")).trim() : "";
-      expect(content).toMatch(/blue/i); // the answer took effect
+      expect(content).toMatch(/blue/iu); // the answer took effect
       // usage across the pause/answer: both legs report usage
       expectUsage(c1);
       expectUsage(c2);

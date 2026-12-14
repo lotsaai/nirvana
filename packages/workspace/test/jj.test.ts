@@ -95,14 +95,14 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
     const f = fresh();
     const ws = await f.create();
     await writeFile(join(ws.path, "keep.txt"), "x\n");
-    await expect(f.create()).rejects.toThrow(/workspace path already exists/);
+    await expect(f.create()).rejects.toThrow(/workspace path already exists/u);
     expect(existsSync(join(ws.path, "keep.txt"))).toBe(true);
 
     // triage 4: a branch left by an earlier attempt holds someone's commits; create must not reuse or delete it.
     const g = fresh();
     const sha = await git(mirror, "rev-parse", "main");
     await git(mirror, "update-ref", `refs/heads/agent/${g.id}`, sha);
-    await expect(g.create()).rejects.toThrow(/branch agent\/.* already exists/);
+    await expect(g.create()).rejects.toThrow(/branch agent\/.* already exists/u);
     expect(await ref(mirror, `refs/heads/agent/${g.id}`)).toBe(sha);
     expect(existsSync(join(g.root, g.id))).toBe(false);
   });
@@ -131,7 +131,7 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
     await mkdir(join(mirror, "refs", "heads", "agent"), { recursive: true });
     await writeFile(lock, ""); // git's own lock file: jj cannot write this ref, and may still exit 0
     try {
-      await expect(f.create(id)).rejects.toThrow(/exported ref refs\/heads\/agent\/.* is absent/);
+      await expect(f.create(id)).rejects.toThrow(/exported ref refs\/heads\/agent\/.* is absent/u);
     } finally {
       await rm(lock, { force: true });
     }
@@ -143,12 +143,12 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
 
   test("refuses a non-bare repo, unsafe ids and option-like base refs", async () => {
     const f = fresh();
-    await expect(f.driver.create({ taskId: f.id, repoPath: seed, baseRef: "main" })).rejects.toThrow(/bare mirror/);
+    await expect(f.driver.create({ taskId: f.id, repoPath: seed, baseRef: "main" })).rejects.toThrow(/bare mirror/u);
     for (const bad of ["../x", "a/b", "", "-x", "x.lock"]) {
-      await expect(f.driver.create({ taskId: bad, repoPath: mirror, baseRef: "main" })).rejects.toThrow(/invalid task id/);
+      await expect(f.driver.create({ taskId: bad, repoPath: mirror, baseRef: "main" })).rejects.toThrow(/invalid task id/u);
     }
-    await expect(f.create(f.id, "--output=/tmp/x")).rejects.toThrow(/rev-parse.*failed/);
-    await expect(f.create(f.id, "nope")).rejects.toThrow(/rev-parse.*failed/);
+    await expect(f.create(f.id, "--output=/tmp/x")).rejects.toThrow(/rev-parse.*failed/u);
+    await expect(f.create(f.id, "nope")).rejects.toThrow(/rev-parse.*failed/u);
     expect(existsSync(join(f.root, f.id))).toBe(false);
   });
 
@@ -324,7 +324,7 @@ describe.skipIf(!!unsupported)("jj driver: checkpoint", () => {
     await jj(ws.path, "commit", "-m", "B"); // B is a sibling of A
     await f.driver.checkpoint(ws);
     expect(await ref(mirror, `refs/heads/${ws.branch}`)).toBe(a);
-    await expect(f.driver.destroy(ws)).rejects.toThrow(/not reachable from agent\//);
+    await expect(f.driver.destroy(ws)).rejects.toThrow(/not reachable from agent\//u);
     expect(existsSync(ws.path)).toBe(true);
     const b = await git(ws.path, "rev-parse", "HEAD");
     await jj(ws.path, "bookmark", "set", ws.branch, "--allow-backwards", "-r", "@-");
@@ -373,22 +373,22 @@ describe.skipIf(!!unsupported)("jj driver: destroy", () => {
 
   describe("refuses and keeps every file", () => {
     const cases: Array<[string, (ws: Workspace) => Promise<void>, RegExp]> = [
-      ["a modified tracked file", (ws) => writeFile(join(ws.path, "README.md"), "edit\n"), /uncommitted, untracked or ignored/],
+      ["a modified tracked file", (ws) => writeFile(join(ws.path, "README.md"), "edit\n"), /uncommitted, untracked or ignored/u],
       [
         "a staged-only file",
         async (ws) => {
           await writeFile(join(ws.path, "s.txt"), "s\n");
           await git(ws.path, "add", "s.txt");
         },
-        /uncommitted, untracked or ignored/,
+        /uncommitted, untracked or ignored/u,
       ],
-      ["an untracked file", (ws) => writeFile(join(ws.path, "u.txt"), "u\n"), /uncommitted, untracked or ignored/],
+      ["an untracked file", (ws) => writeFile(join(ws.path, "u.txt"), "u\n"), /uncommitted, untracked or ignored/u],
       [
         "a large untracked file jj refuses to snapshot",
         (ws) => writeFile(join(ws.path, "big.bin"), Buffer.alloc(2 * 1024 * 1024, 1)),
-        /big\.bin/,
+        /big\.bin/u,
       ],
-      ["an ignored-only file", (ws) => writeFile(join(ws.path, "local.ignored"), "secret\n"), /local\.ignored/],
+      ["an ignored-only file", (ws) => writeFile(join(ws.path, "local.ignored"), "secret\n"), /local\.ignored/u],
     ];
     for (const [name, setup, re] of cases) {
       test(name, async () => {
@@ -414,7 +414,7 @@ describe.skipIf(!!unsupported)("jj driver: destroy", () => {
         await git(ws.path, "update-index", flag, file);
         await writeFile(join(ws.path, file), "hidden edit\n");
         expect(await git(ws.path, "status", "--porcelain")).toBe("");
-        await expect(f.driver.destroy(ws)).rejects.toThrow(/skip-worktree|assume-unchanged/);
+        await expect(f.driver.destroy(ws)).rejects.toThrow(/skip-worktree|assume-unchanged/u);
         expect(await Bun.file(join(ws.path, file)).text()).toBe("hidden edit\n");
         await git(ws.path, "update-index", flag.replace("--", "--no-"), file);
         await git(ws.path, "checkout", "--", file);
@@ -426,7 +426,7 @@ describe.skipIf(!!unsupported)("jj driver: destroy", () => {
   test("a file that appears right before removal survives (removal is not forced)", async () => {
     const f = fresh({ beforeRemove: async (w) => void (await writeFile(join(w.path, "late.txt"), "raced in\n")) });
     const ws = await f.create();
-    await expect(f.driver.destroy(ws)).rejects.toThrow(/worktree remove.*failed/);
+    await expect(f.driver.destroy(ws)).rejects.toThrow(/worktree remove.*failed/u);
     expect(existsSync(join(ws.path, "late.txt"))).toBe(true);
   });
 
@@ -456,7 +456,7 @@ describe.skipIf(!!unsupported)("jj driver: destroy", () => {
     const lock = `${join(mirror, "refs", "heads", ws.branch)}.lock`;
     await writeFile(lock, ""); // jj cannot delete the ref while git's lock file exists
     try {
-      await expect(f.driver.destroy(ws, { deleteBranch: true })).rejects.toThrow(/exported ref .* is [0-9a-f]{40}, expected absent/);
+      await expect(f.driver.destroy(ws, { deleteBranch: true })).rejects.toThrow(/exported ref .* is [0-9a-f]{40}, expected absent/u);
     } finally {
       await rm(lock, { force: true });
     }
@@ -493,8 +493,8 @@ describe.skipIf(!!unsupported)("jj driver: exec", () => {
       repoPath: mirror,
       baseSha: "0".repeat(40),
     } as const;
-    await expect(f.driver.destroy(alien)).rejects.toThrow(/cannot destroy a worktree workspace/);
-    await expect(f.driver.checkpoint(alien)).rejects.toThrow(/cannot checkpoint a worktree workspace/);
+    await expect(f.driver.destroy(alien)).rejects.toThrow(/cannot destroy a worktree workspace/u);
+    await expect(f.driver.checkpoint(alien)).rejects.toThrow(/cannot checkpoint a worktree workspace/u);
   });
 });
 
@@ -508,8 +508,8 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     const lock = `${join(mirror, "refs", "heads", ws.branch)}.lock`;
     await writeFile(lock, "");
     try {
-      await expect(f.driver.checkpoint(ws)).rejects.toThrow(/exported ref/);
-      await expect(f.driver.checkpoint(ws)).rejects.toThrow(/exported ref/);
+      await expect(f.driver.checkpoint(ws)).rejects.toThrow(/exported ref/u);
+      await expect(f.driver.checkpoint(ws)).rejects.toThrow(/exported ref/u);
     } finally {
       await rm(lock, { force: true });
     }
@@ -588,7 +588,7 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     const lock = `${join(mirror, "refs", "heads", ws.branch)}.lock`;
     await writeFile(lock, ""); // export blocked: the jj bookmark moves, the git branch stays at the base
     try {
-      await expect(f.driver.checkpoint(ws)).rejects.toThrow(/exported ref/);
+      await expect(f.driver.checkpoint(ws)).rejects.toThrow(/exported ref/u);
     } finally {
       await rm(lock, { force: true });
     }
@@ -599,12 +599,12 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
 
   test("fix A: checkpoint throws, naming the bookmark, when it has more than one target", async () => {
     const { f, ws } = await conflictedBookmark();
-    await expect(f.driver.checkpoint(ws)).rejects.toThrow(new RegExp(`${ws.branch}.*conflict`));
+    await expect(f.driver.checkpoint(ws)).rejects.toThrow(new RegExp(`${ws.branch}.*conflict`, "u"));
   });
 
   test("fix A: non-discard destroy refuses a conflicted task bookmark and keeps the workspace", async () => {
     const { f, ws } = await conflictedBookmark();
-    await expect(f.driver.destroy(ws)).rejects.toThrow(new RegExp(`${ws.branch}.*conflict`));
+    await expect(f.driver.destroy(ws)).rejects.toThrow(new RegExp(`${ws.branch}.*conflict`, "u"));
     expect(existsSync(ws.path)).toBe(true);
   });
 
@@ -620,8 +620,8 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     }
     const other = await git(mirror, "commit-tree", "-p", ws.baseSha, "-m", "elsewhere", `${ws.baseSha}^{tree}`);
     await git(mirror, "update-ref", `refs/heads/${ws.branch}`, other); // plain git advances the branch jj deleted
-    await expect(f.driver.checkpoint(ws)).rejects.toThrow(new RegExp(`bookmark ${ws.branch} is conflicted`));
-    await expect(f.driver.destroy(ws)).rejects.toThrow(new RegExp(`bookmark ${ws.branch} is conflicted`));
+    await expect(f.driver.checkpoint(ws)).rejects.toThrow(new RegExp(`bookmark ${ws.branch} is conflicted`, "u"));
+    await expect(f.driver.destroy(ws)).rejects.toThrow(new RegExp(`bookmark ${ws.branch} is conflicted`, "u"));
     expect(existsSync(ws.path)).toBe(true);
   });
 });

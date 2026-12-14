@@ -56,7 +56,7 @@ for (const d of drivers) {
       expect(await git(ws.path, "status", "--porcelain")).toBe(""); // stopped at `edit`, tree clean, edit stashed
       const gitDir = await git(ws.path, "rev-parse", "--absolute-git-dir");
       expect(existsSync(join(gitDir, "rebase-merge", "autostash"))).toBe(true);
-      await expect(driver.destroy(ws)).rejects.toThrow(/rebase in progress/);
+      await expect(driver.destroy(ws)).rejects.toThrow(/rebase in progress/u);
       expect(existsSync(join(gitDir, "rebase-merge", "autostash"))).toBe(true);
       expect(existsSync(ws.path)).toBe(true);
       await git(ws.path, "rebase", "--abort"); // restores the autostash: the edit is back in the tree
@@ -82,7 +82,7 @@ for (const d of drivers) {
       // merge -s ours --no-commit: MERGE_HEAD set, tree identical to HEAD.
       await git(ws.path, "merge", "-q", "-s", "ours", "--no-commit", "--no-ff", side);
       expect(await git(ws.path, "status", "--porcelain")).toBe("");
-      await expect(driver.destroy(ws)).rejects.toThrow(/merge in progress/);
+      await expect(driver.destroy(ws)).rejects.toThrow(/merge in progress/u);
       await git(ws.path, "merge", "--abort");
 
       // cherry-pick that conflicts, resolved by taking HEAD's tree: CHERRY_PICK_HEAD stays, status is clean.
@@ -94,7 +94,7 @@ for (const d of drivers) {
       await git(ws.path, "checkout", "HEAD", "--", ".");
       await git(ws.path, "clean", "-fdq");
       expect(await git(ws.path, "status", "--porcelain")).toBe("");
-      await expect(driver.destroy(ws)).rejects.toThrow(/cherry-pick in progress/);
+      await expect(driver.destroy(ws)).rejects.toThrow(/cherry-pick in progress/u);
       expect(existsSync(ws.path)).toBe(true);
       await git(ws.path, "cherry-pick", "--abort");
       await driver.destroy(ws);
@@ -110,7 +110,7 @@ for (const d of drivers) {
       const lost = await git(ws.path, "rev-parse", "HEAD");
       await git(ws.path, "checkout", "-q", ws.branch); // moves away: HEAD is clean and on the branch
       expect(await git(ws.path, "status", "--porcelain")).toBe("");
-      await expect(driver.destroy(ws)).rejects.toThrow(/HEAD reflog[\s\S]*not reachable from any branch/);
+      await expect(driver.destroy(ws)).rejects.toThrow(/HEAD reflog[\s\S]*not reachable from any branch/u);
       expect(existsSync(ws.path)).toBe(true);
       // Putting the commit on a branch makes destroy safe.
       await git(ws.path, "branch", "rescue", lost);
@@ -127,7 +127,7 @@ for (const d of drivers) {
       await git(ws.path, "commit", "-q", "-m", "work");
       const tip = await git(ws.path, "rev-parse", "HEAD");
       await expect(driver.destroy(ws, { deleteBranch: true })).rejects.toThrow(
-        /refusing to delete agent\/[\s\S]*not reachable from any other/,
+        /refusing to delete agent\/[\s\S]*not reachable from any other/u,
       );
       expect(existsSync(ws.path)).toBe(true); // refused before removing anything
       expect(await git(mirror, "rev-parse", ws.branch)).toBe(tip);
@@ -168,7 +168,7 @@ for (const d of drivers) {
         await git(wsA.path, "commit", "-q", "-m", "work");
         const work = await git(wsA.path, "rev-parse", "HEAD");
         await driver.destroy(wsB); // B's branch stays; point it at the same commit: each branch is the other's only keeper
-        await git(mirror, "update-ref", wsB.branch.replace(/^/, "refs/heads/"), work);
+        await git(mirror, "update-ref", wsB.branch.replace(/^/u, "refs/heads/"), work);
         const results = await Promise.allSettled([
           driver.destroy(wsA, { deleteBranch: true }),
           driver.destroy(wsB, { deleteBranch: true }),

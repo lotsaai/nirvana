@@ -105,7 +105,7 @@ async function unlockRegistration(mirror: string, path: string): Promise<void> {
   }
 }
 
-const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
+const SAFE_NAME = /^[A-Za-z0-9._-]+$/u;
 
 export function createWorkspaceManager(opts: WorkspaceManagerOptions): WorkspaceManager {
   const dataDir = resolve(opts.dataDir);

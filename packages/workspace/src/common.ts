@@ -3,7 +3,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { run, runChecked, safeEnv, type RunOptions } from "./exec.ts";
 
 // Task ids become directory names and branch names, so keep them boring.
-const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 
 export function assertTaskId(taskId: string): void {
   if (!TASK_ID.test(taskId) || taskId.includes("..") || taskId.endsWith(".lock")) {
@@ -64,7 +64,7 @@ export async function assertWorktreeClean(taskId: string, wsPath: string, ignore
   const listed = await gitChecked(["ls-files", "-v", "-z"], wsPath, LISTING);
   const hidden = listed
     .split("\0")
-    .filter((e) => e !== "" && (/^[a-z]/.test(e) || e.startsWith("S")))
+    .filter((e) => e !== "" && (/^[a-z]/u.test(e) || e.startsWith("S")))
     .map((e) => e.slice(2));
   if (hidden.length > 0) {
     throw new Error(

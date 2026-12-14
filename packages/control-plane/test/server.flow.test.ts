@@ -425,7 +425,7 @@ describe("admin", () => {
       .from(workers)
       .where(eq(workers.id, r.worker_id as string))
       .get()!;
-    expect(row.tokenHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(row.tokenHash).toMatch(/^[0-9a-f]{64}$/u);
     expect(row.tokenHash).not.toBe(r.token);
     expect(JSON.stringify(row)).not.toContain(r.token as string);
     expect(row).toMatchObject({ tags: ["a"], runners: ["pi"], capacity: { slots: 3 }, status: "offline" });

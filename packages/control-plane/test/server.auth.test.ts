@@ -51,7 +51,7 @@ describe("auth", () => {
 
   test("a wrong token is refused for both roles; the admin token is not a worker token and vice versa", async () => {
     h = await startHarness();
-    await expect(AdminClient.connect(h.url, "wrong")).rejects.toThrow(/4401/);
+    await expect(AdminClient.connect(h.url, "wrong")).rejects.toThrow(/4401/u);
     const w = await FakeWorker.open(h.url, { token: "wrong" });
     expect((await w.whenClosed(), w.closed!.code)).toBe(4401);
     // admin token presented as a worker
@@ -60,7 +60,7 @@ describe("auth", () => {
     expect(w2.closed!.code).toBe(4401);
     // worker token presented as admin
     const { token } = await h.addWorker();
-    await expect(AdminClient.connect(h.url, token)).rejects.toThrow(/4401/);
+    await expect(AdminClient.connect(h.url, token)).rejects.toThrow(/4401/u);
   });
 
   test("a worker token cannot send admin frames (4403) and an admin token cannot send worker frames (4403)", async () => {

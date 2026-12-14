@@ -263,7 +263,7 @@ describe("claude adapter", () => {
     for (const out of [await hook(), await hook({ questionId: tu.id, text: "Blue" })]) {
       const o = out.hookSpecificOutput;
       expect(o.permissionDecision).toBe("deny");
-      expect(o.permissionDecisionReason).toMatch(/one question at a time/);
+      expect(o.permissionDecisionReason).toMatch(/one question at a time/u);
     }
   });
 
@@ -516,7 +516,7 @@ describe("claude adapter", () => {
     await steerSeen;
     expect(got).toEqual(["do the thing", "go left"]);
     await run.abort();
-    await expect(run.steer("too late")).rejects.toThrow(/settled/);
+    await expect(run.steer("too late")).rejects.toThrow(/settled/u);
     await consumer;
 
     const done = adapterFor(fakeQuery(base)).start(spec, ws);

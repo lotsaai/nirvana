@@ -28,7 +28,7 @@ export const mirrorPath = (root: string, repo: string): string =>
   join(resolve(root), "mirrors", `${createHash("sha256").update(normalizeRepo(repo)).digest("hex").slice(0, 16)}.git`);
 
 function assertRepo(repo: string): void {
-  if (repo === "" || repo.startsWith("-") || /[\0\n]/.test(repo)) throw new Error(`invalid repository: ${JSON.stringify(repo)}`);
+  if (repo === "" || repo.startsWith("-") || /[\0\n]/u.test(repo)) throw new Error(`invalid repository: ${JSON.stringify(repo)}`);
 }
 
 const initializing = new Map<string, Promise<void>>();

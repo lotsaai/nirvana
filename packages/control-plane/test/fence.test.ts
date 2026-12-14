@@ -152,7 +152,7 @@ test("tag mismatch, runner mismatch, capacity, and the attempts cap", () => {
 test("the database allows at most one active lease per task; released rows are history", () => {
   const { db, wa, wb, T1 } = setup();
   leaseOf(claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(0) }));
-  expect(() => db.insert(leases).values({ id: newId(), taskId: T1, workerId: wb, expiresAt: 9, createdAt: 0 }).run()).toThrow(/UNIQUE/);
+  expect(() => db.insert(leases).values({ id: newId(), taskId: T1, workerId: wb, expiresAt: 9, createdAt: 0 }).run()).toThrow(/UNIQUE/u);
   cancel(db, { taskId: T1, now: at(1) });
   db.insert(leases).values({ id: newId(), taskId: T1, workerId: wb, expiresAt: 9, createdAt: 2 }).run();
 });
@@ -161,7 +161,7 @@ test("release columns must agree (CHECK)", () => {
   const { db, wa, T1 } = setup();
   expect(() =>
     db.insert(leases).values({ id: newId(), taskId: T1, workerId: wa, expiresAt: 9, createdAt: 0, releasedAt: 1 }).run(),
-  ).toThrow(/CHECK/);
+  ).toThrow(/CHECK/u);
 });
 
 test("createTask: only lowercase UUID v7 ids, replay and conflict by id", () => {
@@ -171,8 +171,8 @@ test("createTask: only lowercase UUID v7 ids, replay and conflict by id", () => 
   expect(createTask(db, { ...base, id })).toEqual({ ok: true, id });
   expect(createTask(db, { ...base, id })).toEqual({ ok: true, replay: true, id });
   expect(createTask(db, { ...base, id, prompt: "other" })).toMatchObject({ ok: false, reason: "conflict" });
-  for (const bad of [crypto.randomUUID(), id.toUpperCase(), id.replace(/-/g, ""), "x", ""]) {
-    expect(() => createTask(db, { ...base, id: bad })).toThrow(/UUID v7/);
+  for (const bad of [crypto.randomUUID(), id.toUpperCase(), id.replace(/-/gu, ""), "x", ""]) {
+    expect(() => createTask(db, { ...base, id: bad })).toThrow(/UUID v7/u);
   }
   const generated = createTask(db, base);
   expect(generated.ok && isUuidV7((generated as { id: string }).id)).toBe(true);

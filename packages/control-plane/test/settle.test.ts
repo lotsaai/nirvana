@@ -71,7 +71,7 @@ for (const [name, run] of [
   test(`${name}: lease release, session change and task transition are one transaction (fault injected on the task update)`, () => {
     const { db, sqlite, t, leaseId, s } = withSession();
     sqlite.run("CREATE TRIGGER boom BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'injected'); END");
-    expect(() => run(db, t)).toThrow(/injected/);
+    expect(() => run(db, t)).toThrow(/injected/u);
     sqlite.run("DROP TRIGGER boom");
     expect(state(db, s, t, leaseId)).toEqual({ session: "running", task: "leased", lease: null, events: [1, 2, 3] });
     run(db, t); // and it works once the fault is gone

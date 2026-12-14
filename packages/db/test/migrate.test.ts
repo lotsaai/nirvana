@@ -24,10 +24,10 @@ test("migrating an empty file creates the tables, indexes, partial indexes and C
     "tasks_status_created",
   ]);
   const sqlOf = (n: string) => (sqlite.query("select sql from sqlite_master where name = ?").get(n) as { sql: string }).sql;
-  expect(sqlOf("leases_one_active")).toMatch(/CREATE UNIQUE INDEX .*\(`task_id`\) WHERE .*released_at.* IS NULL/);
-  expect(sqlOf("leases_expiry")).toMatch(/WHERE .*released_at.* IS NULL/);
-  expect(sqlOf("events_session_seq")).toMatch(/CREATE UNIQUE INDEX .*\(`session_id`,`seq`\)/);
-  expect(sqlOf("sessions_lease")).toMatch(/CREATE UNIQUE INDEX .*\(`lease_id`\)/);
+  expect(sqlOf("leases_one_active")).toMatch(/CREATE UNIQUE INDEX .*\(`task_id`\) WHERE .*released_at.* IS NULL/u);
+  expect(sqlOf("leases_expiry")).toMatch(/WHERE .*released_at.* IS NULL/u);
+  expect(sqlOf("events_session_seq")).toMatch(/CREATE UNIQUE INDEX .*\(`session_id`,`seq`\)/u);
+  expect(sqlOf("sessions_lease")).toMatch(/CREATE UNIQUE INDEX .*\(`lease_id`\)/u);
   for (const [table, ck] of [
     ["tasks", "tasks_status_ck"],
     ["sessions", "sessions_status_ck"],
@@ -42,7 +42,7 @@ test("no integer fencing: no fencing_token or lease_seq column anywhere", () => 
   const sqlite = openSqlite(":memory:");
   migrateDb(createDb(sqlite));
   const all = (sqlite.query("select sql from sqlite_master where sql is not null").all() as { sql: string }[]).map((r) => r.sql).join("\n");
-  expect(all).not.toMatch(/fencing_token|lease_seq|fencing/i);
+  expect(all).not.toMatch(/fencing_token|lease_seq|fencing/iu);
   const cols = names(sqlite, "table").flatMap((t) =>
     (sqlite.query(`pragma table_info(${t})`).all() as { name: string }[]).map((c) => c.name),
   );
@@ -61,13 +61,13 @@ test("migrating twice is a no-op", () => {
 test("CHECK constraints and foreign keys reject bad rows", () => {
   const sqlite = openSqlite(":memory:");
   migrateDb(createDb(sqlite));
-  const bad = (sql: string) => expect(() => sqlite.run(sql)).toThrow(/CHECK constraint failed/);
+  const bad = (sql: string) => expect(() => sqlite.run(sql)).toThrow(/CHECK constraint failed/u);
   bad("insert into tasks (id,title,prompt,repo,base_ref,status,created_at,updated_at) values ('a','t','p','r','m','bogus',0,0)");
   sqlite.run("insert into tasks (id,title,prompt,repo,base_ref,created_at,updated_at) values ('a','t','p','r','m',0,0)");
   sqlite.run("insert into workers (id,host,capacity) values ('w','h','{\"slots\":1}')");
   bad("insert into leases (id,task_id,worker_id,expires_at,release_reason,released_at,created_at) values ('l','a','w',1,'bogus',1,0)");
   expect(() => sqlite.run("insert into leases (id,task_id,worker_id,expires_at,created_at) values ('l','nope','w',1,0)")).toThrow(
-    /FOREIGN KEY/,
+    /FOREIGN KEY/u,
   );
 });
 
@@ -81,11 +81,11 @@ test("events are unique per (session_id, seq)", () => {
     "insert into sessions (id,task_id,lease_id,worker_id,runner,last_activity_at,created_at) values ('s','t','l','w','claude',0,0)",
   );
   sqlite.run("insert into events (id,session_id,seq,type,ts,payload) values ('e1','s',1,'x','t','{}')");
-  expect(() => sqlite.run("insert into events (id,session_id,seq,type,ts,payload) values ('e2','s',1,'x','t','{}')")).toThrow(/UNIQUE/);
+  expect(() => sqlite.run("insert into events (id,session_id,seq,type,ts,payload) values ('e2','s',1,'x','t','{}')")).toThrow(/UNIQUE/u);
   sqlite.run("insert into events (id,session_id,seq,type,ts,payload) values ('e3','s',2,'x','t','{}')");
   expect(() =>
     sqlite.run(
       "insert into sessions (id,task_id,lease_id,worker_id,runner,last_activity_at,created_at) values ('s2','t','l','w','claude',0,0)",
     ),
-  ).toThrow(/UNIQUE/);
+  ).toThrow(/UNIQUE/u);
 });

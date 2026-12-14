@@ -55,7 +55,7 @@ describe("#2 a dropped reply closes the socket", () => {
     let dropping = false;
     h = await startHarness({ dropFrame: (f) => dropping && f.t === "res" });
     dropping = true;
-    await expect(h.admin.request({ t: "task.list" })).rejects.toThrow(/4413/);
+    await expect(h.admin.request({ t: "task.list" })).rejects.toThrow(/4413/u);
     expect(h.admin.closed!.code).toBe(4413);
     dropping = false;
     const again = h.track(await AdminClient.connect(h.url, h.adminToken));
@@ -158,7 +158,7 @@ describe("#6/#7 AdminClient", () => {
     const c = await AdminClient.connect(h.url, h.adminToken);
     c.close();
     await c.whenClosed();
-    await expect(c.request({ t: "task.list" })).rejects.toThrow(/closed/);
+    await expect(c.request({ t: "task.list" })).rejects.toThrow(/closed/u);
   });
   test("a request in flight when the socket closes rejects; replies leave nothing behind", async () => {
     h = await startHarness();
@@ -171,7 +171,7 @@ describe("#6/#7 AdminClient", () => {
     // either the reply won the race or the close rejected it; it must settle
     await inflight.then(
       () => {},
-      (e) => expect(String(e)).toMatch(/closed/),
+      (e) => expect(String(e)).toMatch(/closed/u),
     );
     expect((c as any).pending.size).toBe(0);
   });
@@ -208,7 +208,7 @@ describe("#8 duplicate seq inside a batch is dropped, not a gap", () => {
 describe("#10 admin token length", () => {
   test("a token no hello can carry fails at start", () => {
     const { db } = memDb();
-    expect(() => createControlServer({ db, adminToken: "a".repeat(257), sweepIntervalMs: 0 })).toThrow(/256/);
+    expect(() => createControlServer({ db, adminToken: "a".repeat(257), sweepIntervalMs: 0 })).toThrow(/256/u);
     const s = createControlServer({ db, adminToken: "a".repeat(256), sweepIntervalMs: 0 });
     return s.stop();
   });

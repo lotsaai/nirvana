@@ -69,7 +69,7 @@ describe("openSession", () => {
       replay: true,
     });
     expect(() => openSession(db, { sessionId: crypto.randomUUID(), taskId: T, workerId: w, leaseId: L, runner: "claude" })).toThrow(
-      /UUID v7/,
+      /UUID v7/u,
     );
   });
   test("a second session id for the same lease is a conflict", () => {

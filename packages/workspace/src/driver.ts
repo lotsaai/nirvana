@@ -17,7 +17,7 @@ export interface ToolVersions {
 }
 
 export function parseVersion(output: string): Version | null {
-  const m = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(output);
+  const m = /(\d+)\.(\d+)(?:\.(\d+))?/u.exec(output);
   return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : null;
 }
 

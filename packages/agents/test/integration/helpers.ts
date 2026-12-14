@@ -99,7 +99,7 @@ export async function makeSandbox(prefix: string): Promise<Sandbox> {
 export async function liveProcs(dir: string, known: Set<number>) {
   const found: { pid: number; cmd: string }[] = [];
   for (const p of await readdir("/proc")) {
-    if (!/^\d+$/.test(p) || +p === process.pid) continue;
+    if (!/^\d+$/u.test(p) || +p === process.pid) continue;
     try {
       let inside = known.has(+p);
       if (!inside) {
@@ -109,7 +109,7 @@ export async function liveProcs(dir: string, known: Set<number>) {
       if (!inside) continue;
       const stat = await readFile(`/proc/${p}/stat`, "utf8");
       if (stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) === "Z") continue; // zombie: already dead
-      const cmd = (await readFile(`/proc/${p}/cmdline`, "utf8")).replace(/\0/g, " ").trim();
+      const cmd = (await readFile(`/proc/${p}/cmdline`, "utf8")).replace(/\0/gu, " ").trim();
       found.push({ pid: +p, cmd: cmd.slice(0, 100) });
     } catch {
       /* gone or not ours */
@@ -122,7 +122,7 @@ export async function liveProcs(dir: string, known: Set<number>) {
 export async function descendantsOf(root: number): Promise<Set<number>> {
   const parent = new Map<number, number>();
   for (const p of await readdir("/proc")) {
-    if (!/^\d+$/.test(p)) continue;
+    if (!/^\d+$/u.test(p)) continue;
     try {
       const stat = await readFile(`/proc/${p}/stat`, "utf8");
       parent.set(+p, +stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]!);

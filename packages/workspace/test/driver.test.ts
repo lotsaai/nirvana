@@ -52,9 +52,9 @@ describe("version probe (triage 7, amendment 4)", () => {
   });
 
   test("reasons: jj too old, jj missing, git too old, all fine", () => {
-    expect(jjUnsupportedReason(T("jj 0.45.0", "git version 2.47.3"))).toMatch(/jj 0\.45\.0 found, need >= 0\.46/);
-    expect(jjUnsupportedReason(T(null, "git version 2.47.3"))).toMatch(/jj missing/);
-    expect(jjUnsupportedReason(T("jj 0.48.0", "git version 2.41.0"))).toMatch(/git 2\.41\.0 found, need >= 2\.42/);
+    expect(jjUnsupportedReason(T("jj 0.45.0", "git version 2.47.3"))).toMatch(/jj 0\.45\.0 found, need >= 0\.46/u);
+    expect(jjUnsupportedReason(T(null, "git version 2.47.3"))).toMatch(/jj missing/u);
+    expect(jjUnsupportedReason(T("jj 0.48.0", "git version 2.41.0"))).toMatch(/git 2\.41\.0 found, need >= 2\.42/u);
     expect(jjUnsupportedReason(T("jj 0.48.0", "git version 2.47.3"))).toBeUndefined();
   });
 
@@ -126,9 +126,9 @@ describe("driver selection", () => {
 
   test("explicit prefer: jj never silently falls back: it throws when jj is unusable or the repo is not a mirror", async () => {
     const old = createWorkspaceDriver({ root: root(), prefer: "jj", probe: async () => T("jj 0.45.0", "git version 2.47.3") });
-    await expect(create(old)).rejects.toThrow(/jj driver requested but unavailable: jj 0\.45\.0 found/);
+    await expect(create(old)).rejects.toThrow(/jj driver requested but unavailable: jj 0\.45\.0 found/u);
     const nonBare = createWorkspaceDriver({ root: root(), prefer: "jj", probe: async () => T("jj 0.48.0", "git version 2.47.3") });
-    await expect(create(nonBare, seed)).rejects.toThrow(/bare mirror/);
+    await expect(create(nonBare, seed)).rejects.toThrow(/bare mirror/u);
   });
 
   test.skipIf(!realSupported)(
