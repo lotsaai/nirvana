@@ -2,7 +2,7 @@ import { and, asc, count, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-
 import { leases, sessions, tasks, workers } from "@nirvana/db";
 import { assertUuidV7, newId, validateBaseRef } from "@nirvana/protocol";
 import { holder } from "./holder.ts";
-import { IMMEDIATE, readClock, type Clock, type Db, type Fail, type Ok } from "./types.ts";
+import { IMMEDIATE, must, readClock, type Clock, type Db, type Fail, type Ok } from "./types.ts";
 
 type Task = typeof tasks.$inferSelect;
 type Lease = typeof leases.$inferSelect;
@@ -103,11 +103,14 @@ export function claim(
     // `any` still needs a worker that can run something.
     const runs = t.runner === "any" ? w.runners.some((r) => r === "claude" || r === "pi") : w.runners.includes(t.runner);
     if (!runs) return { ok: false, reason: "worker_mismatch", detail: `runner ${t.runner}` } as Fail;
-    const used = tx
-      .select({ n: count() })
-      .from(leases)
-      .where(and(eq(leases.workerId, w.id), isNull(leases.releasedAt)))
-      .get()!.n;
+    const used = must(
+      tx
+        .select({ n: count() })
+        .from(leases)
+        .where(and(eq(leases.workerId, w.id), isNull(leases.releasedAt)))
+        .get(),
+      "lease count row",
+    ).n;
     if (used >= w.capacity.slots) return { ok: false, reason: "no_capacity" } as Fail;
     const leaseId = newId();
     const expiresAt = now + a.ttlMs;
@@ -186,7 +189,7 @@ export function sweep(db: Db, a: { now?: Clock; maxAttempts?: number }): { reque
       .where(and(isNull(leases.releasedAt), lte(leases.expiresAt, now)))
       .all();
     for (const l of dead) {
-      const t = tx.select().from(tasks).where(eq(tasks.id, l.taskId)).get()!;
+      const t = must(tx.select().from(tasks).where(eq(tasks.id, l.taskId)).get(), "task of an expired lease");
       tx.update(leases).set({ releasedAt: now, releaseReason: "expired" }).where(eq(leases.id, l.id)).run();
       tx.update(sessions)
         .set({ status: "interrupted" })

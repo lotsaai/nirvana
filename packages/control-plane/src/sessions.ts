@@ -1,16 +1,17 @@
 import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import { events, leases, sessions, tasks, workers } from "@nirvana/db";
-import { assertUuidV7, newId } from "@nirvana/protocol";
+import { assertUuidV7, newId, type Json } from "@nirvana/protocol";
 import { holder } from "./holder.ts";
 import { IMMEDIATE, readClock, type Clock, type Db, type Fail, type Ok } from "./types.ts";
 
-export type InEvent = { seq: number; ts: string; type: string; payload: unknown };
+export type InEvent = { seq: number; ts: string; type: string; payload: Json };
 
 const TERMINAL = ["completed", "failed", "aborted"] as const;
 type Terminal = (typeof TERMINAL)[number];
-const terminalStatus = (payload: unknown): Terminal | null => {
-  const s = (payload as { status?: unknown } | null)?.status;
-  return typeof s === "string" && (TERMINAL as readonly string[]).includes(s) ? (s as Terminal) : null;
+const terminalStatus = (payload: Json): Terminal | null => {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const s = payload.status;
+  return TERMINAL.find((t) => t === s) ?? null;
 };
 
 /**
@@ -20,7 +21,7 @@ const terminalStatus = (payload: unknown): Terminal | null => {
  */
 export function openSession(
   db: Db,
-  a: { sessionId: string; taskId: string; workerId: string; leaseId: string; runner: "claude" | "pi"; workspace?: unknown; now?: Clock },
+  a: { sessionId: string; taskId: string; workerId: string; leaseId: string; runner: "claude" | "pi"; workspace?: Json; now?: Clock },
 ): Ok | Fail {
   assertUuidV7(a.sessionId, "session id");
   return db.transaction((tx) => {

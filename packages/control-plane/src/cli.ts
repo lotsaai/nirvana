@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
-import { AdminClient, transcriptPages } from "./client.ts";
+import type { Json } from "@nirvana/protocol";
+import { AdminClient, transcriptPages, type AdminRequest } from "./client.ts";
 
 // `nirvana`: a thin admin client. Output is JSON, one object per line. Exit 0 on success, 1 on a refused request,
 // 2 on bad usage. Environment: NIRVANA_ADMIN_TOKEN (required), NIRVANA_URL (default ws://127.0.0.1:7878/ws).
@@ -15,8 +16,8 @@ const USAGE = `usage:
 
 class Usage extends Error {}
 
-function main(argv: string[]): Promise<number> {
-  const { positionals, values } = parseArgs({
+const parse = (argv: string[]) =>
+  parseArgs({
     args: argv,
     allowPositionals: true,
     strict: false,
@@ -37,24 +38,29 @@ function main(argv: string[]): Promise<number> {
       after: { type: "string" },
     },
   });
-  return run(positionals, values as Record<string, any>);
+/** What `parseArgs` yields for these options (non-strict: a bare `--opt` is `true`). */
+type Values = ReturnType<typeof parse>["values"];
+
+function main(argv: string[]): Promise<number> {
+  const { positionals, values } = parse(argv);
+  return run(positionals, values);
 }
 
-const int = (v: unknown, name: string): number | undefined => {
+const int = (v: Json | undefined, name: string): number | undefined => {
   if (v === undefined) return undefined;
   const n = Number(v);
   if (!Number.isInteger(n)) throw new Usage(`${name} must be an integer`);
   return n;
 };
-const opt = <T>(o: Record<string, T | undefined>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
-const out = (o: unknown) => console.log(JSON.stringify(o));
+const opt = (o: { [k: string]: Json | undefined }) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+const out = (o: Json | undefined) => console.log(JSON.stringify(o));
 
-async function run(pos: string[], v: Record<string, any>): Promise<number> {
+async function run(pos: string[], v: Values): Promise<number> {
   let after = 0;
   const [cmd, sub, arg] = pos;
   const token = process.env.NIRVANA_ADMIN_TOKEN;
   if (!token) throw new Usage("NIRVANA_ADMIN_TOKEN is required");
-  let frame: { t: string; [k: string]: unknown };
+  let frame: AdminRequest;
   if (cmd === "task" && sub === "create") {
     if (!v.title || !v.prompt || !v.repo) throw new Usage("task create needs --title, --prompt and --repo");
     frame = {
@@ -96,7 +102,7 @@ async function run(pos: string[], v: Record<string, any>): Promise<number> {
       let first = true;
       for await (const page of transcriptPages(
         c,
-        "session_id" in frame ? { session_id: frame.session_id as string } : { task_id: frame.task_id as string },
+        "session_id" in frame ? { session_id: frame.session_id } : { task_id: frame.task_id },
         after,
         1000,
       )) {
@@ -109,10 +115,10 @@ async function run(pos: string[], v: Record<string, any>): Promise<number> {
     }
     if (frame.t === "task.list") {
       // Follow `next` so no task is unreachable; one output line with every task.
-      const all: unknown[] = [];
+      const all: Json[] = [];
       let r = await c.request(frame);
       while (r.ok) {
-        all.push(...(r.tasks as unknown[]));
+        if (Array.isArray(r.tasks)) all.push(...r.tasks);
         if (!r.next) break;
         r = await c.request({ ...frame, after: r.next });
       }
@@ -134,7 +140,7 @@ async function run(pos: string[], v: Record<string, any>): Promise<number> {
 }
 
 /** Print the transcript as it is written: one JSON line per event, then a final line when the session ends. */
-async function follow(token: string, frame: { t: string; [k: string]: unknown }): Promise<number> {
+async function follow(token: string, frame: AdminRequest): Promise<number> {
   const c = await AdminClient.connect(process.env.NIRVANA_URL || "ws://127.0.0.1:7878/ws", token);
   const ended = new Promise<void>((resolve) => {
     c.onFrame((f) => {
