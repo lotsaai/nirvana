@@ -7,7 +7,7 @@ export { EnqueueError, boundPayload, createOutbox, type Outbox, type OutboxEvent
 export { EVENTS_FILE, createTail, type Tail, type TailOptions } from "./tail.ts";
 export { DEFAULT_TIMING, createTransport, type SocketLike, type Timing, type Transport, type TransportHooks, type TransportOptions } from "./transport.ts";
 export { createRedactor, type Redactor } from "./redact.ts";
-export { liveGroupMembers, quiesceGroup, type QuiesceOptions, type QuiesceResult } from "./quiesce.ts";
+export { SESSION_ENV, liveGroupMembers, markedMembers, markedProcesses, quiesceGroup, quiesceSession, type QuiesceOptions, type QuiesceResult } from "./quiesce.ts";
 export { ensureMirror, fetchMirror, mirrorPath, normalizeRepo, resolveBase, MIRROR_REFSPECS, type ResolvedBase } from "./mirror.ts";
 export {
   createWorkspaceManager,
