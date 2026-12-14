@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { appendFile, mkdir, rename, rm, stat, utimes } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -16,6 +16,7 @@ import {
   refSha,
   withRepoLock,
 } from "./common.ts";
+import { jjHubPath } from "./handle.ts";
 import type { CreateWorkspaceOptions, DestroyWorkspaceOptions, ExecOptions, Workspace, WorkspaceDriver } from "./types.ts";
 
 export interface JjDriverOptions {
@@ -103,7 +104,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
     await appendFile(configPath, ""); // creates it empty if absent
   }
 
-  const hubPathFor = (repo: string) => join(root, ".hub", createHash("sha256").update(repo).digest("hex").slice(0, 16));
+  const hubPathFor = (repo: string) => jjHubPath(root, repo);
 
   /** Create the hub once per source repo, even with concurrent creators in this or another process. */
   async function ensureHub(repo: string): Promise<string> {
