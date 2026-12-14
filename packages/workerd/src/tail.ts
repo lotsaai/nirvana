@@ -1,6 +1,7 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
+import type { Json } from "@nirvana/protocol";
 import { IMMEDIATE, type WorkerDb } from "./db.ts";
 import { EnqueueError, type Outbox } from "./outbox.ts";
 import { FINAL_STATES, sessions } from "./schema.ts";
@@ -26,23 +27,23 @@ export type TailOptions = {
 
 const decoder = new TextDecoder();
 
-type Parsed = { type: string; payload: unknown; ts?: string } | { invalid: string; bytes: number };
+type Parsed = { type: string; payload: Json | undefined; ts?: string } | { invalid: string; bytes: number };
 
 function parseLine(bytes: Uint8Array): Parsed {
   let end = bytes.length;
   if (end > 0 && bytes[end - 1] === 13) end--; // CRLF
   const text = decoder.decode(bytes.subarray(0, end));
-  let v: unknown;
+  let v: Json;
   try {
     v = JSON.parse(text);
   } catch {
     return { invalid: "not valid JSON", bytes: bytes.length };
   }
   if (v === null || typeof v !== "object" || Array.isArray(v)) return { invalid: "not a JSON object", bytes: bytes.length };
-  const o = v as { type?: unknown; payload?: unknown; ts?: unknown };
-  if (typeof o.type !== "string" || o.type.length < 1 || o.type.length > 64) return { invalid: "type must be 1-64 characters", bytes: bytes.length };
-  const ts = typeof o.ts === "string" && o.ts.length <= 64 && !Number.isNaN(Date.parse(o.ts)) ? o.ts : undefined;
-  return { type: o.type, payload: o.payload, ...(ts === undefined ? {} : { ts }) };
+  if (typeof v.type !== "string" || v.type.length < 1 || v.type.length > 64)
+    return { invalid: "type must be 1-64 characters", bytes: bytes.length };
+  const ts = typeof v.ts === "string" && v.ts.length <= 64 && !Number.isNaN(Date.parse(v.ts)) ? v.ts : undefined;
+  return { type: v.type, payload: v.payload, ...(ts === undefined ? {} : { ts }) };
 }
 
 /**
@@ -180,7 +181,10 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
             invalid(e.message.slice(0, 200), line.length);
           }
         }
-        tx.update(sessions).set({ logOffset: s.logOffset + consumed }).where(eq(sessions.id, sessionId)).run();
+        tx.update(sessions)
+          .set({ logOffset: s.logOffset + consumed })
+          .where(eq(sessions.id, sessionId))
+          .run();
         return n;
       }, IMMEDIATE);
       if (count > 0) outbox.notify(sessionId);

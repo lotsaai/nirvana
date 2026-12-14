@@ -1,10 +1,11 @@
-import { ServerFrame, isUuidV7, newId } from "@nirvana/protocol";
+import { ServerFrame, isUuidV7, newId, type Json } from "@nirvana/protocol";
 import { sessionDir, type Runner, type WorkerdConfig } from "./config.ts";
 import type { Outbox } from "./outbox.ts";
+import { must } from "./must.ts";
 import { FINAL_STATES, type SessionState } from "./schema.ts";
 import type { SessionRow, SessionStore } from "./store.ts";
 
-type Frame = { t: string } & Record<string, any>;
+type Frame = { t: string } & { [key: string]: Json };
 
 export type Timing = {
   backoffMinMs: number;
@@ -54,13 +55,13 @@ export type TransportHooks = {
 
 /** The part of the WebSocket API the transport uses (tests wrap it to inject failures). */
 export type SocketLike = {
-  send(data: string): unknown;
+  send(data: string): void;
   close(code?: number, reason?: string): void;
   readonly bufferedAmount: number;
-  onopen: ((ev: unknown) => void) | null;
-  onmessage: ((ev: { data: unknown }) => void) | null;
-  onclose: ((ev: unknown) => void) | null;
-  onerror: ((ev: unknown) => void) | null;
+  onopen: ((ev: Event) => void) | null;
+  onmessage: ((ev: MessageEvent) => void) | null;
+  onclose: ((ev: CloseEvent) => void) | null;
+  onerror: ((ev: Event) => void) | null;
 };
 
 export type TransportOptions = {
@@ -111,7 +112,7 @@ export function createTransport(opts: TransportOptions) {
   const now = opts.now ?? Date.now;
   const random = opts.random ?? Math.random;
   const log = opts.log ?? ((m: string) => console.error(m));
-  const createSocket = opts.createSocket ?? ((url: string) => new WebSocket(url) as unknown as SocketLike);
+  const createSocket = opts.createSocket ?? ((url: string): SocketLike => new WebSocket(url));
   const hooks = opts.hooks ?? {};
 
   let stopped = true;
@@ -136,7 +137,7 @@ export function createTransport(opts: TransportOptions) {
   };
   const send = (c: Conn, frame: object) => rawSend(c, JSON.stringify(frame));
 
-  function request(c: Conn, frame: { t: string } & Record<string, unknown>): Promise<Frame> {
+  function request(c: Conn, frame: { t: string } & { [key: string]: Json }): Promise<Frame> {
     const rid = newId();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -184,18 +185,20 @@ export function createTransport(opts: TransportOptions) {
   }
 
   /** The runner a task runs under here: the one it names if this worker runs it, the first configured one for `any` (or none named); null if it names one this worker does not run. */
-  const runnerFor = (task: Record<string, unknown>): Runner | null => {
-    const r = task.runner;
+  const runnerFor = (task: object): Runner | null => {
+    const r = "runner" in task ? task.runner : undefined;
     if (r === "claude" || r === "pi") return config.runners.includes(r) ? r : null;
     return config.runners[0] ?? null;
   };
 
-  function journal(lease: { leaseId: string; taskId: string; task: Record<string, unknown>; sessionId?: string | null }): void {
+  function journal(lease: { leaseId: string; taskId: string; task: object; sessionId?: string | null }): void {
     // Never journal a substitute runner: the control plane rejects a session whose runner differs from the task's. There is
     // no release frame for a held lease, so it is neither journaled nor renewed and simply expires back to the queue.
     const runner = runnerFor(lease.task);
     if (runner === null) {
-      log(`lease ${lease.leaseId}: task ${lease.taskId} needs runner ${String(lease.task.runner)}, which this worker does not run: left to expire`);
+      log(
+        `lease ${lease.leaseId}: task ${lease.taskId} needs runner ${String("runner" in lease.task ? lease.task.runner : undefined)}, which this worker does not run: left to expire`,
+      );
       return;
     }
     const { row, created } = store.journalClaim({
@@ -219,13 +222,17 @@ export function createTransport(opts: TransportOptions) {
   const freeSlots = () => config.slots - store.live().length - claiming.size;
 
   function onOffer(c: Conn, f: Frame): void {
-    const taskId = f.task_id as string;
+    const taskId = f.task_id;
+    const runner = f.runner;
+    const tags = f.required_tags;
+    if (typeof taskId !== "string" || !Array.isArray(tags)) return;
     const decline = (reason: string) => send(c, { t: "decline", task_id: taskId, reason });
     // A task that already has a local session keeps its workspace here; re-claiming into it is not supported.
     if (store.forTask(taskId).length > 0) return void decline("workspace retained by an earlier session on this worker");
     if (claiming.has(taskId)) return;
-    if (f.runner !== "any" && !config.runners.includes(f.runner)) return void decline(`runner ${f.runner} is not offered by this worker`);
-    if (!(f.required_tags as string[]).every((x) => config.tags.includes(x))) return void decline("missing required tags");
+    if (runner !== "any" && !config.runners.some((r) => r === runner))
+      return void decline(`runner ${runner} is not offered by this worker`);
+    if (!tags.every((x) => typeof x === "string" && config.tags.includes(x))) return void decline("missing required tags");
     if (freeSlots() <= 0) return; // the server repeats an unclaimed offer
     claiming.add(taskId);
     request(c, { t: "claim", task_id: taskId })
@@ -262,7 +269,7 @@ export function createTransport(opts: TransportOptions) {
         log(`lease ${l.lease_id} has a control-plane session this worker has no record of: not adopting it`);
         continue;
       }
-      journal({ leaseId: l.lease_id, taskId: l.task_id, task: l.task as Record<string, unknown> });
+      journal({ leaseId: l.lease_id, taskId: l.task_id, task: l.task });
     }
     // 2. the server's cursor is the truth: drop acked rows with acked_seq in one transaction; a queued result it
     //    already holds closes the session. 3. a session whose lease is no longer live and whose result is not in is lost.
@@ -273,7 +280,7 @@ export function createTransport(opts: TransportOptions) {
         if (!s.opened) store.update(s.id, { opened: true });
         outbox.ack(s.id, cur);
       }
-      const after = store.get(s.id)!;
+      const after = must(store.get(s.id), "the session");
       if (FINAL_STATES.includes(after.state)) continue;
       if (!live.has(after.leaseId)) interrupt(after.id, "lease is no longer held");
     }
@@ -298,7 +305,8 @@ export function createTransport(opts: TransportOptions) {
       if (s.terminalSeq !== null) continue;
       request(c, { t: "lease_renew", task_id: s.taskId, lease_id: s.leaseId })
         .then((r) => {
-          if (!r.ok && (LOST.has(r.reason) || r.reason === "no_such_task")) leaseLost(s.id, r.reason);
+          const reason = typeof r.reason === "string" ? r.reason : "";
+          if (!r.ok && (LOST.has(reason) || reason === "no_such_task")) leaseLost(s.id, reason);
         })
         .catch(() => {});
     }
@@ -310,13 +318,19 @@ export function createTransport(opts: TransportOptions) {
     if (s.opened || !OPENABLE.includes(s.state) || c.opening.has(s.id) || c.blocked.has(s.id)) return;
     c.opening.add(s.id);
     request(c, {
-      t: "session_open", session_id: s.id, task_id: s.taskId, lease_id: s.leaseId, runner: s.runner, workspace: s.workspace ?? null,
+      t: "session_open",
+      session_id: s.id,
+      task_id: s.taskId,
+      lease_id: s.leaseId,
+      runner: s.runner,
+      workspace: s.workspace ?? null,
     })
       .then((r) => {
         if (r.ok) return void store.update(s.id, { opened: true });
         c.blocked.add(s.id);
-        if (LOST.has(r.reason)) leaseLost(s.id, r.reason);
-        else log(`session_open for ${s.id} refused: ${r.reason}`);
+        const reason = typeof r.reason === "string" ? r.reason : "";
+        if (LOST.has(reason)) leaseLost(s.id, reason);
+        else log(`session_open for ${s.id} refused: ${String(r.reason)}`);
       })
       .catch(() => {})
       .finally(() => {
@@ -358,7 +372,7 @@ export function createTransport(opts: TransportOptions) {
       }
       if (p.sent === p.acked) p.progressAt = now();
       p.fifo.push(p.gen);
-      p.sent = page[encoded.length - 1]!.seq;
+      p.sent = must(page[encoded.length - 1], "the last encoded event").seq;
     }
   }
 
@@ -412,7 +426,7 @@ export function createTransport(opts: TransportOptions) {
     c.blocked.add(sessionId);
   }
 
-  function onFrame(c: Conn, raw: unknown): void {
+  function onFrame(c: Conn, raw: string | ArrayBuffer | Uint8Array | Blob): void {
     c.lastFrameAt = now();
     let f: Frame;
     try {
@@ -426,16 +440,17 @@ export function createTransport(opts: TransportOptions) {
     switch (f.t) {
       case "res":
       case "error": {
-        const p = typeof f.rid === "string" ? c.pending.get(f.rid) : undefined;
-        if (p) {
+        const rid = typeof f.rid === "string" ? f.rid : undefined;
+        const p = rid === undefined ? undefined : c.pending.get(rid);
+        if (rid !== undefined && p) {
           clearTimeout(p.timer);
-          c.pending.delete(f.rid);
+          c.pending.delete(rid);
           p.resolve(f.t === "res" ? f : { ...f, ok: false });
         }
         return;
       }
       case "ack":
-        if (typeof f.session_id === "string" && Number.isInteger(f.seq)) onAck(c, f.session_id, f.seq);
+        if (typeof f.session_id === "string" && typeof f.seq === "number" && Number.isInteger(f.seq)) onAck(c, f.session_id, f.seq);
         return;
       case "nack":
         if (typeof f.session_id === "string") onNack(c, f.session_id, String(f.reason));
@@ -461,8 +476,17 @@ export function createTransport(opts: TransportOptions) {
       try {
         const ws = createSocket(config.cpUrl);
         c = {
-          ws, ready: false, lastFrameAt: now(), pending: new Map(), timers: [], connectTimer: null, leaseTtlMs: 30_000,
-          pumps: new Map(), blocked: new Set(), opening: new Set(), reopened: new Set(),
+          ws,
+          ready: false,
+          lastFrameAt: now(),
+          pending: new Map(),
+          timers: [],
+          connectTimer: null,
+          leaseTtlMs: 30_000,
+          pumps: new Map(),
+          blocked: new Set(),
+          opening: new Set(),
+          reopened: new Set(),
         };
       } catch (e) {
         log(`connect: ${(e as Error).message}`);
@@ -491,18 +515,27 @@ export function createTransport(opts: TransportOptions) {
         finish();
       }, t.connectTimeoutMs);
       c.timers.push(
-        setInterval(() => {
-          if (c.ready) send(c, { t: "heartbeat" });
-          if (now() - c.lastFrameAt > t.watchdogMs) {
-            log(`no frame for ${t.watchdogMs} ms: reconnecting`);
-            finish();
-          }
-        }, Math.max(10, Math.min(t.heartbeatMs, Math.floor(t.watchdogMs / 3)))),
+        setInterval(
+          () => {
+            if (c.ready) send(c, { t: "heartbeat" });
+            if (now() - c.lastFrameAt > t.watchdogMs) {
+              log(`no frame for ${t.watchdogMs} ms: reconnecting`);
+              finish();
+            }
+          },
+          Math.max(10, Math.min(t.heartbeatMs, Math.floor(t.watchdogMs / 3))),
+        ),
       );
       c.ws.onopen = () => {
         send(c, {
-          t: "hello", role: "worker", token: config.token, tags: config.tags, runners: config.runners,
-          capacity: { slots: config.slots }, version: config.version, sessions: store.live().map((s) => s.id),
+          t: "hello",
+          role: "worker",
+          token: config.token,
+          tags: config.tags,
+          runners: config.runners,
+          capacity: { slots: config.slots },
+          version: config.version,
+          sessions: store.live().map((s) => s.id),
         });
       };
       c.ws.onmessage = (ev) => {
@@ -520,7 +553,10 @@ export function createTransport(opts: TransportOptions) {
   const sleep = (ms: number) =>
     new Promise<void>((r) => {
       const timer = setTimeout(r, ms);
-      wake = () => (clearTimeout(timer), r());
+      wake = () => {
+        clearTimeout(timer);
+        r();
+      };
     });
 
   async function run(): Promise<void> {

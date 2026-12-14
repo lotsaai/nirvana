@@ -10,7 +10,7 @@ export type Clock = () => number;
 export type JournalInput = {
   leaseId: string;
   taskId: string;
-  task: Record<string, unknown>;
+  task: object;
   runner: Runner;
   /** The control plane's session id when it already has one for the lease (adoption); otherwise a new UUID v7. */
   sessionId?: string | null;
@@ -32,7 +32,12 @@ export function createSessionStore(db: WorkerDb, now: Clock = Date.now) {
     all: (): SessionRow[] => db.select().from(sessions).orderBy(asc(sessions.createdAt), asc(sessions.id)).all(),
     /** Sessions that are not `closed` or `interrupted`. */
     live: (): SessionRow[] =>
-      db.select().from(sessions).where(notInArray(sessions.state, [...FINAL_STATES])).orderBy(asc(sessions.createdAt), asc(sessions.id)).all(),
+      db
+        .select()
+        .from(sessions)
+        .where(notInArray(sessions.state, [...FINAL_STATES]))
+        .orderBy(asc(sessions.createdAt), asc(sessions.id))
+        .all(),
     /**
      * Journal a claim reply (or an adopted lease) as `claimed`. UNIQUE(lease_id) makes it idempotent: a duplicate
      * reply, or an adoption of a lease that was journaled in the meantime, returns the existing row (`created: false`).
@@ -46,8 +51,15 @@ export function createSessionStore(db: WorkerDb, now: Clock = Date.now) {
         const row = tx
           .insert(sessions)
           .values({
-            id, taskId: a.taskId, leaseId: a.leaseId, runner: a.runner, task: a.task, dir: a.dirFor(id), opened: a.opened ?? false,
-            createdAt: t, updatedAt: t,
+            id,
+            taskId: a.taskId,
+            leaseId: a.leaseId,
+            runner: a.runner,
+            task: a.task,
+            dir: a.dirFor(id),
+            opened: a.opened ?? false,
+            createdAt: t,
+            updatedAt: t,
           })
           .returning()
           .get();

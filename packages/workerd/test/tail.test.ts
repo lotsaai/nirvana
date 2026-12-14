@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { createTail } from "../src/index.ts";
 import { canary, logLine, logRaw, makeDaemon, waitFor } from "./utils.ts";
+import { must } from "../src/must.ts";
 
 const types = (d: ReturnType<typeof makeDaemon>, id: string) =>
   (d.sqlite.query("select type from outbox where session_id = ? order by seq").all(id) as { type: string }[]).map((r) => r.type);
@@ -18,14 +19,14 @@ test("lines are enqueued in order and log_offset advances; a partial trailing li
   logRaw(s.dir, '{"type":"c","payload":{"n":');
   expect(d.tail.drain(s.id)).toBe(2);
   expect(types(d, s.id)).toEqual(["a", "b"]);
-  const first = Buffer.byteLength(JSON.stringify({ type: "a", payload: { n: 1 } }) + "\n");
-  expect(d.store.get(s.id)!.logOffset).toBeGreaterThan(first);
+  const first = Buffer.byteLength(`${JSON.stringify({ type: "a", payload: { n: 1 } })}\n`);
+  expect(must(d.store.get(s.id), "the session").logOffset).toBeGreaterThan(first);
   expect(d.tail.drain(s.id)).toBe(0); // still partial
   logRaw(s.dir, "3}}\n");
   expect(d.tail.drain(s.id)).toBe(1);
   expect(types(d, s.id)).toEqual(["a", "b", "c"]);
   expect((d.sqlite.query("select ts from outbox where seq = 2").get() as { ts: string }).ts).toBe("2026-02-03T04:05:06.000Z");
-  expect(d.store.get(s.id)!.logOffset).toBe(Buffer.byteLength(readFileSync(join(s.dir, "events.jsonl"), "utf8")));
+  expect(must(d.store.get(s.id), "the session").logOffset).toBe(Buffer.byteLength(readFileSync(join(s.dir, "events.jsonl"), "utf8")));
 });
 
 test("a restarted tail resumes from log_offset: every line exactly once", () => {
@@ -35,7 +36,9 @@ test("a restarted tail resumes from log_offset: every line exactly once", () => 
   for (let i = 7; i < 12; i++) logLine(s.dir, "e", { i });
   const again = createTail({ db: d.db, outbox: d.outbox, store: d.store }); // a new process: no memory of the first
   expect(again.drain(s.id)).toBe(5);
-  const payloads = (d.sqlite.query("select payload from outbox order by seq").all() as { payload: string }[]).map((r) => JSON.parse(r.payload).i);
+  const payloads = (d.sqlite.query("select payload from outbox order by seq").all() as { payload: string }[]).map(
+    (r) => JSON.parse(r.payload).i,
+  );
   expect(payloads).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 });
 
@@ -44,7 +47,7 @@ test("log_offset and the enqueue are one transaction (fault injection: the offse
   logLine(s.dir, "a");
   logLine(s.dir, "b");
   d.sqlite.run("create trigger boom before update of log_offset on sessions begin select raise(abort, 'injected'); end");
-  expect(() => d.tail.drain(s.id)).toThrow(/injected/);
+  expect(() => d.tail.drain(s.id)).toThrow(/injected/u);
   expect(types(d, s.id)).toEqual([]);
   expect(d.store.get(s.id)).toMatchObject({ logOffset: 0, lastSeq: 0 });
   d.sqlite.run("drop trigger boom");
@@ -91,8 +94,8 @@ test("a restart in the middle of an over-long line yields exactly one event for 
   logLine(s.dir, "before");
   logRaw(s.dir, `{"type":"huge","payload":"${"x".repeat(5000)}`);
   createTail(opts).drain(s.id);
-  const start = d.store.get(s.id)!.logOffset;
-  expect(start).toBe(Buffer.byteLength(JSON.stringify({ type: "before", payload: {} }) + "\n")); // still at the start of the long line
+  const start = must(d.store.get(s.id), "the session").logOffset;
+  expect(start).toBe(Buffer.byteLength(`${JSON.stringify({ type: "before", payload: {} })}\n`)); // still at the start of the long line
   logRaw(s.dir, `${"y".repeat(3000)}`);
   createTail(opts).drain(s.id); // a new process
   logRaw(s.dir, `"}\n`);
@@ -107,7 +110,9 @@ test("a line spanning several read windows is read whole", () => {
   logLine(s.dir, "long", { text: "z".repeat(1000) });
   logLine(s.dir, "next");
   expect(tail.drain(s.id)).toBe(2);
-  expect(JSON.parse((d.sqlite.query("select payload from outbox where seq = 1").get() as { payload: string }).payload).text).toHaveLength(1000);
+  expect(JSON.parse((d.sqlite.query("select payload from outbox where seq = 1").get() as { payload: string }).payload).text).toHaveLength(
+    1000,
+  );
 });
 
 test("a canary credential in a tailed event never reaches the outbox", () => {
@@ -145,7 +150,7 @@ test("watch polls until stopped", async () => {
 test("a tailed ts with a credential in a date comment is stored canonically, never verbatim", () => {
   const { d, s } = setup();
   const secret = canary("secret");
-  logRaw(s.dir, JSON.stringify({ ts: `Thu, 01 Jan 2026 00:00:00 GMT (${secret})`, type: "a", payload: {} }) + "\n");
+  logRaw(s.dir, `${JSON.stringify({ ts: `Thu, 01 Jan 2026 00:00:00 GMT (${secret})`, type: "a", payload: {} })}\n`);
   d.tail.drain(s.id);
   expect(JSON.stringify(d.sqlite.query("select ts, payload from outbox").all())).not.toContain(secret);
   expect(types(d, s.id)).toEqual(["a"]);
@@ -154,7 +159,7 @@ test("a tailed ts with a credential in a date comment is stored canonically, nev
 test("a tailed line of type `result` becomes an invalid_line (no content), never a wire result; the session stays open", () => {
   const { d, s } = setup();
   const secret = canary("secret");
-  logRaw(s.dir, JSON.stringify({ type: "result", payload: { status: "completed", note: secret } }) + "\n");
+  logRaw(s.dir, `${JSON.stringify({ type: "result", payload: { status: "completed", note: secret } })}\n`);
   logLine(s.dir, "after");
   d.tail.drain(s.id);
   expect(types(d, s.id)).toEqual(["invalid_line", "after"]);
@@ -180,7 +185,7 @@ test("watch drains a big backlog across several turns of the event loop instead 
   stop();
   const partial = [...seen].filter((n) => n > 0 && n < N);
   expect(partial.length).toBeGreaterThan(2); // the loop ran while the backlog was still being drained
-  expect(d.store.get(s.id)!.lastSeq).toBe(N);
+  expect(must(d.store.get(s.id), "the session").lastSeq).toBe(N);
 });
 
 test("a tailed line whose payload overflows to Infinity becomes an invalid_line and does not block the session", () => {
@@ -189,7 +194,7 @@ test("a tailed line whose payload overflows to Infinity becomes an invalid_line 
   logLine(s.dir, "after");
   d.tail.drain(s.id);
   expect(types(d, s.id)).toEqual(["invalid_line", "after"]);
-  expect(d.store.get(s.id)!.lastSeq).toBe(2);
+  expect(must(d.store.get(s.id), "the session").lastSeq).toBe(2);
 });
 
 test("skipping over-long lines counts against the poll budget: many short turns, offset stays until the newline", () => {
@@ -204,23 +209,23 @@ test("skipping over-long lines counts against the poll budget: many short turns,
   const first = tail.pass(s.id, 4096);
   expect(first.more).toBe(true); // one budget, not the whole 80 KB backlog
   expect(types(d, s.id)).toEqual(["before"]);
-  const lineStart = d.store.get(s.id)!.logOffset;
+  const lineStart = must(d.store.get(s.id), "the session").logOffset;
   let turns = 1;
   for (let r = first; r.more; turns++) {
     r = tail.pass(s.id, 4096);
-    if (types(d, s.id).length === 1) expect(d.store.get(s.id)!.logOffset).toBe(lineStart); // not past the line before its newline
+    if (types(d, s.id).length === 1) expect(must(d.store.get(s.id), "the session").logOffset).toBe(lineStart); // not past the line before its newline
     if (turns > 1000) throw new Error("no progress");
   }
   expect(turns).toBeGreaterThan(10);
   expect(types(d, s.id)).toEqual(["before", "invalid_line", "invalid_line", "after"]);
-  expect(d.store.get(s.id)!.logOffset).toBe(total);
+  expect(must(d.store.get(s.id), "the session").logOffset).toBe(total);
 });
 
 test("detecting over-long lines counts the window it read against the poll budget", () => {
   const { d, s } = setup();
   const tail = createTail({ db: d.db, outbox: d.outbox, store: d.store, chunkBytes: 1024, maxLineBytes: 2048, pollBytes: 4096 });
   const N = 10;
-  for (let i = 0; i < N; i++) logRaw(s.dir, "x".repeat(2048 + 9) + "\n"); // each line is maxLine + 10 bytes with its newline
+  for (let i = 0; i < N; i++) logRaw(s.dir, `${"x".repeat(2048 + 9)}\n`); // each line is maxLine + 10 bytes with its newline
   logLine(s.dir, "after");
   const first = tail.pass(s.id, 4096);
   expect(first.more).toBe(true);
@@ -231,5 +236,5 @@ test("detecting over-long lines counts the window it read against the poll budge
     if (turns > 100) throw new Error("no progress");
   }
   expect(turns).toBeGreaterThan(3);
-  expect(types(d, s.id)).toEqual([...Array(N).fill("invalid_line"), "after"]);
+  expect(types(d, s.id)).toEqual([...Array.from({ length: N }, () => "invalid_line"), "after"]);
 });

@@ -8,7 +8,9 @@ const mem = () => {
   return { sqlite, db };
 };
 const names = (sqlite: ReturnType<typeof mem>["sqlite"], type: string) =>
-  (sqlite.query("select name from sqlite_master where type = ? and name not like 'sqlite_%' order by name").all(type) as { name: string }[]).map((r) => r.name);
+  (
+    sqlite.query("select name from sqlite_master where type = ? and name not like 'sqlite_%' order by name").all(type) as { name: string }[]
+  ).map((r) => r.name);
 const ins = (id = newId(), lease = newId(), state = "claimed") =>
   `insert into sessions (id,task_id,lease_id,runner,task,state,dir,created_at,updated_at) values ('${id}','t','${lease}','claude','{}','${state}','/d',0,0)`;
 
@@ -37,36 +39,58 @@ test("sessions: the state CHECK and UNIQUE(lease_id); outbox: UNIQUE(session_id,
   const lease = newId();
   const sid = newId();
   sqlite.run(ins(sid, lease));
-  expect(() => sqlite.run(ins(newId(), lease))).toThrow(/UNIQUE/);
-  expect(() => sqlite.run(ins(newId(), newId(), "bogus"))).toThrow(/CHECK constraint failed/);
+  expect(() => sqlite.run(ins(newId(), lease))).toThrow(/UNIQUE/u);
+  expect(() => sqlite.run(ins(newId(), newId(), "bogus"))).toThrow(/CHECK constraint failed/u);
   const row = (seq: number) => `insert into outbox (id,session_id,seq,type,ts,payload) values ('${newId()}','${sid}',${seq},'x','t','{}')`;
   sqlite.run(row(1));
-  expect(() => sqlite.run(row(1))).toThrow(/UNIQUE/);
+  expect(() => sqlite.run(row(1))).toThrow(/UNIQUE/u);
   sqlite.run(row(2));
-  expect(() => sqlite.run(`insert into outbox (id,session_id,seq,type,ts,payload) values ('${newId()}','${newId()}',1,'x','t','{}')`)).toThrow(/FOREIGN KEY/);
+  expect(() =>
+    sqlite.run(`insert into outbox (id,session_id,seq,type,ts,payload) values ('${newId()}','${newId()}',1,'x','t','{}')`),
+  ).toThrow(/FOREIGN KEY/u);
 });
 
 test("no fencing number anywhere: lease ids are compared for equality", () => {
   const { sqlite } = mem();
   const all = (sqlite.query("select sql from sqlite_master where sql is not null").all() as { sql: string }[]).map((r) => r.sql).join("\n");
-  expect(all).not.toMatch(/fencing|lease_seq/i);
+  expect(all).not.toMatch(/fencing|lease_seq/iu);
 });
 
 test("config: required values, validation, paths and the redaction secrets", () => {
   const token = canary("tok");
   const base = { NIRVANA_WORKER_NAME: "w1", NIRVANA_WORKER_TOKEN: token, NIRVANA_DATA_DIR: "/tmp/nv" };
-  const c = loadConfig({ ...base, NIRVANA_WORKER_SLOTS: "3", NIRVANA_WORKER_TAGS: "a, b", NIRVANA_WORKER_RUNNERS: "pi", NIRVANA_CREDENTIAL_ENV: "API_KEY,OTHER" });
-  expect(c).toMatchObject({ name: "w1", slots: 3, tags: ["a", "b"], runners: ["pi"], credentialEnv: ["API_KEY", "OTHER"], cpUrl: "ws://127.0.0.1:7878/ws", dataDir: "/tmp/nv" });
+  const c = loadConfig({
+    ...base,
+    NIRVANA_WORKER_SLOTS: "3",
+    NIRVANA_WORKER_TAGS: "a, b",
+    NIRVANA_WORKER_RUNNERS: "pi",
+    NIRVANA_CREDENTIAL_ENV: "API_KEY,OTHER",
+  });
+  expect(c).toMatchObject({
+    name: "w1",
+    slots: 3,
+    tags: ["a", "b"],
+    runners: ["pi"],
+    credentialEnv: ["API_KEY", "OTHER"],
+    cpUrl: "ws://127.0.0.1:7878/ws",
+    dataDir: "/tmp/nv",
+  });
   expect(workerDir(c)).toBe("/tmp/nv/worker-w1");
   expect(workerDbPath(c)).toBe("/tmp/nv/worker-w1/worker.db");
   expect(sessionDir(c, "abc")).toBe("/tmp/nv/worker-w1/sessions/abc");
   const key = canary("key");
   expect(secretsOf(c, { API_KEY: key })).toEqual([token, key]);
   for (const bad of [
-    { ...base, NIRVANA_WORKER_NAME: "../x" }, { ...base, NIRVANA_WORKER_TOKEN: "" }, { ...base, NIRVANA_WORKER_TOKEN: "x".repeat(257) },
-    { ...base, NIRVANA_CP_URL: "http://x" }, { ...base, NIRVANA_WORKER_SLOTS: "0" }, { ...base, NIRVANA_WORKER_SLOTS: "1001" }, { ...base, NIRVANA_WORKER_RUNNERS: "gpt" },
+    { ...base, NIRVANA_WORKER_NAME: "../x" },
+    { ...base, NIRVANA_WORKER_TOKEN: "" },
+    { ...base, NIRVANA_WORKER_TOKEN: "x".repeat(257) },
+    { ...base, NIRVANA_CP_URL: "http://x" },
+    { ...base, NIRVANA_WORKER_SLOTS: "0" },
+    { ...base, NIRVANA_WORKER_SLOTS: "1001" },
+    { ...base, NIRVANA_WORKER_RUNNERS: "gpt" },
     { ...base, NIRVANA_CREDENTIAL_ENV: "BAD NAME" },
-  ]) expect(() => loadConfig(bad)).toThrow();
+  ])
+    expect(() => loadConfig(bad)).toThrow();
   // an error never echoes the token
   try {
     loadConfig({ ...base, NIRVANA_WORKER_SLOTS: "zero", NIRVANA_WORKER_TOKEN: token });

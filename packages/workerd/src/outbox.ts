@@ -1,6 +1,7 @@
 import { and, asc, eq, gt, lte, notInArray, sql } from "drizzle-orm";
-import { MAX_EVENT_BYTES, MAX_STRING_BYTES, ResultPayload, newId } from "@nirvana/protocol";
+import { MAX_EVENT_BYTES, MAX_STRING_BYTES, ResultPayload, newId, type Json } from "@nirvana/protocol";
 import { IMMEDIATE, type WorkerDb, type WorkerTx } from "./db.ts";
+import { must } from "./must.ts";
 import { outbox, sessions } from "./schema.ts";
 import { FINAL_STATES } from "./schema.ts";
 import type { Redactor } from "./redact.ts";
@@ -11,13 +12,16 @@ import type { Clock, SessionRow } from "./store.ts";
  * is final or already has its result queued, so nothing more may enter its outbox.
  */
 export class EnqueueError extends Error {
-  constructor(readonly code: "bad_event" | "closed" | "no_such_session", message: string) {
+  constructor(
+    readonly code: "bad_event" | "closed" | "no_such_session",
+    message: string,
+  ) {
     super(message);
     this.name = "EnqueueError";
   }
 }
 
-export type OutboxEvent = { seq: number; ts: string; type: string; payload: unknown };
+export type OutboxEvent = { seq: number; ts: string; type: string; payload: Json };
 
 const encoder = new TextEncoder();
 const bytesOf = (s: string) => Buffer.byteLength(s);
@@ -32,11 +36,11 @@ function cutString(s: string, max: number): string {
 class KeyTooLong extends Error {}
 
 /** Cut every string leaf at `max` bytes (a key that long cannot be cut without merging fields: `KeyTooLong`). */
-function cutLeaves(value: unknown, max: number): unknown {
+function cutLeaves(value: Json, max: number): Json {
   if (typeof value === "string") return cutString(value, max);
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map((v) => cutLeaves(v, max));
-  const out: Record<string, unknown> = {};
+  const out: { [key: string]: Json } = {};
   for (const [k, v] of Object.entries(value)) {
     if (k.length * 3 > max && bytesOf(k) > max) throw new KeyTooLong();
     // defineProperty, not assignment: an own `__proto__` key must stay a plain field
@@ -45,7 +49,7 @@ function cutLeaves(value: unknown, max: number): unknown {
   return out;
 }
 
-const encodedBytes = (v: unknown): number => {
+const encodedBytes = (v: Json): number => {
   const s = JSON.stringify(v);
   if (s === undefined) throw new EnqueueError("bad_event", "payload is not JSON-encodable");
   return bytesOf(s);
@@ -56,10 +60,10 @@ const encodedBytes = (v: unknown): number => {
  * still exceeds 256 KiB, the payload is replaced by `{truncated:true, bytes:N}` (N = the encoded payload size). A
  * result keeps its `status` so the control plane still accepts it as the terminal item.
  */
-export function boundPayload(type: string, ts: string, payload: unknown, opts: { maxString?: number; maxEvent?: number } = {}): unknown {
+export function boundPayload(type: string, ts: string, payload: Json, opts: { maxString?: number; maxEvent?: number } = {}): Json {
   const maxString = opts.maxString ?? MAX_STRING_BYTES;
   const maxEvent = opts.maxEvent ?? MAX_EVENT_BYTES;
-  let cut: unknown;
+  let cut: Json | undefined;
   let originalBytes: number | null = null;
   try {
     cut = cutLeaves(payload, maxString);
@@ -74,7 +78,7 @@ export function boundPayload(type: string, ts: string, payload: unknown, opts: {
     if (size <= maxEvent) return cut;
     originalBytes = encodedBytes(cut);
   }
-  const status = (payload as { status?: unknown } | null)?.status;
+  const status = payload !== null && typeof payload === "object" && !Array.isArray(payload) ? payload.status : undefined;
   return { ...(type === "result" && typeof status === "string" ? { status } : {}), truncated: true, bytes: originalBytes };
 }
 
@@ -90,7 +94,13 @@ export function createOutbox(db: WorkerDb, o: OutboxOptions) {
    * in the same one). The only way a row enters the outbox. `opts.terminal` also records `terminal_seq` and the
    * state `settled`. Returns the seq. Throws `EnqueueError`; nothing is written when it throws.
    */
-  function enqueueIn(tx: WorkerTx, sessionId: string, type: string, payload: unknown, opts: { ts?: string; terminal?: boolean } = {}): number {
+  function enqueueIn(
+    tx: WorkerTx,
+    sessionId: string,
+    type: string,
+    payload: Json | undefined,
+    opts: { ts?: string; terminal?: boolean } = {},
+  ): number {
     const s = tx.select().from(sessions).where(eq(sessions.id, sessionId)).get();
     if (!s) throw new EnqueueError("no_such_session", `no session ${sessionId}`);
     if (FINAL_STATES.includes(s.state)) throw new EnqueueError("closed", `session is ${s.state}`);
@@ -102,10 +112,11 @@ export function createOutbox(db: WorkerDb, o: OutboxOptions) {
     if (!Number.isFinite(ms)) throw new EnqueueError("bad_event", "ts is not a date");
     const ts = new Date(ms).toISOString();
     let safeType: string;
-    let safe: unknown;
+    let safe: Json;
     try {
       safeType = o.redact(type);
-      if (typeof safeType !== "string" || safeType.length < 1 || safeType.length > 64) throw new EnqueueError("bad_event", "type must be 1-64 characters");
+      if (typeof safeType !== "string" || safeType.length < 1 || safeType.length > 64)
+        throw new EnqueueError("bad_event", "type must be 1-64 characters");
       safe = o.redact(payload === undefined || payload === null ? {} : payload);
       if (opts.terminal && !ResultPayload.safeParse(safe).success) {
         throw new EnqueueError("bad_event", "a result needs status completed, failed or aborted");
@@ -130,7 +141,7 @@ export function createOutbox(db: WorkerDb, o: OutboxOptions) {
   return {
     enqueueIn,
     /** `enqueueIn` in its own transaction. */
-    enqueue(sessionId: string, type: string, payload: unknown, opts: { ts?: string } = {}): number {
+    enqueue(sessionId: string, type: string, payload: Json | undefined, opts: { ts?: string } = {}): number {
       const seq = db.transaction((tx) => enqueueIn(tx, sessionId, type, payload, opts), IMMEDIATE);
       notify(sessionId);
       return seq;
@@ -139,7 +150,7 @@ export function createOutbox(db: WorkerDb, o: OutboxOptions) {
      * Queue the session's terminal `result` item: enqueue, `terminal_seq` and the state `settled` in one transaction
      * (`inTx` runs in it too, for the settle path's own writes). After it nothing more can be enqueued.
      */
-    enqueueResult(sessionId: string, payload: unknown, inTx?: (tx: WorkerTx) => void): number {
+    enqueueResult(sessionId: string, payload: Json | undefined, inTx?: (tx: WorkerTx) => void): number {
       const seq = db.transaction((tx) => {
         const n = enqueueIn(tx, sessionId, "result", payload, { terminal: true });
         inTx?.(tx);
@@ -157,20 +168,29 @@ export function createOutbox(db: WorkerDb, o: OutboxOptions) {
         const s = tx.select().from(sessions).where(eq(sessions.id, sessionId)).get();
         if (!s) return null;
         if (seq <= s.ackedSeq) return s;
-        tx.delete(outbox).where(and(eq(outbox.sessionId, sessionId), lte(outbox.seq, seq))).run();
+        tx.delete(outbox)
+          .where(and(eq(outbox.sessionId, sessionId), lte(outbox.seq, seq)))
+          .run();
         const done = s.terminalSeq !== null && seq >= s.terminalSeq && !FINAL_STATES.includes(s.state);
-        return tx
-          .update(sessions)
-          .set({ ackedSeq: seq, updatedAt: now(), ...(done ? { state: "closed" as const } : {}) })
-          .where(eq(sessions.id, sessionId))
-          .returning()
-          .get()!;
+        return must(
+          tx
+            .update(sessions)
+            .set({ ackedSeq: seq, updatedAt: now(), ...(done ? { state: "closed" as const } : {}) })
+            .where(eq(sessions.id, sessionId))
+            .returning()
+            .get(),
+          "the acked session",
+        );
       }, IMMEDIATE);
     },
     /** Mark the session `interrupted` and drop its outbox in one transaction. Returns the row as it was, or null if it was already final. */
     interrupt(sessionId: string): SessionRow | null {
       return db.transaction((tx) => {
-        const s = tx.select().from(sessions).where(and(eq(sessions.id, sessionId), notInArray(sessions.state, [...FINAL_STATES]))).get();
+        const s = tx
+          .select()
+          .from(sessions)
+          .where(and(eq(sessions.id, sessionId), notInArray(sessions.state, [...FINAL_STATES])))
+          .get();
         if (!s) return null;
         tx.delete(outbox).where(eq(outbox.sessionId, sessionId)).run();
         tx.update(sessions).set({ state: "interrupted", updatedAt: now() }).where(eq(sessions.id, sessionId)).run();
@@ -188,7 +208,14 @@ export function createOutbox(db: WorkerDb, o: OutboxOptions) {
         .all();
     },
     count: (sessionId: string): number =>
-      db.select({ n: sql<number>`count(*)` }).from(outbox).where(eq(outbox.sessionId, sessionId)).get()!.n,
+      must(
+        db
+          .select({ n: sql<number>`count(*)` })
+          .from(outbox)
+          .where(eq(outbox.sessionId, sessionId))
+          .get(),
+        "the count row",
+      ).n,
     /** Called after each committed enqueue, so the transport can pump without polling. */
     onEnqueue(fn: (sessionId: string) => void): () => void {
       listeners.add(fn);
