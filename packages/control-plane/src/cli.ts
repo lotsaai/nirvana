@@ -1,0 +1,125 @@
+#!/usr/bin/env bun
+import { parseArgs } from "node:util";
+import { AdminClient } from "./client.ts";
+
+// `nirvana`: a thin admin client. Output is JSON, one object per line. Exit 0 on success, 1 on a refused request,
+// 2 on bad usage. Environment: NIRVANA_ADMIN_TOKEN (required), NIRVANA_URL (default ws://127.0.0.1:7878/ws).
+
+const USAGE = `usage:
+  nirvana task create --title T --prompt P --repo R [--base-ref REF] [--tag X]... [--runner claude|pi|any] [--id UUID]
+  nirvana task get <task-id>
+  nirvana task list [--status S] [--limit N]
+  nirvana task cancel <task-id>
+  nirvana worker add [--host H] [--tag X]... [--runner claude|pi]... [--slots N]
+  nirvana transcript <task-id> | --session <session-id> [--follow] [--after SEQ]`;
+
+class Usage extends Error {}
+
+function main(argv: string[]): Promise<number> {
+  const { positionals, values } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    strict: false,
+    options: {
+      title: { type: "string" }, prompt: { type: "string" }, repo: { type: "string" }, "base-ref": { type: "string" },
+      tag: { type: "string", multiple: true }, runner: { type: "string", multiple: true }, id: { type: "string" },
+      status: { type: "string" }, limit: { type: "string" }, host: { type: "string" }, slots: { type: "string" },
+      session: { type: "string" }, follow: { type: "boolean" }, after: { type: "string" },
+    },
+  });
+  return run(positionals, values as Record<string, any>);
+}
+
+const int = (v: unknown, name: string): number | undefined => {
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  if (!Number.isInteger(n)) throw new Usage(`${name} must be an integer`);
+  return n;
+};
+const opt = <T>(o: Record<string, T | undefined>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+const out = (o: unknown) => console.log(JSON.stringify(o));
+
+async function run(pos: string[], v: Record<string, any>): Promise<number> {
+  const [cmd, sub, arg] = pos;
+  const token = process.env.NIRVANA_ADMIN_TOKEN;
+  if (!token) throw new Usage("NIRVANA_ADMIN_TOKEN is required");
+  let frame: { t: string; [k: string]: unknown };
+  if (cmd === "task" && sub === "create") {
+    if (!v.title || !v.prompt || !v.repo) throw new Usage("task create needs --title, --prompt and --repo");
+    frame = { t: "task.create", ...opt({ id: v.id, title: v.title, prompt: v.prompt, repo: v.repo, base_ref: v["base-ref"], runner: v.runner?.[0], required_tags: v.tag }) };
+  } else if (cmd === "task" && (sub === "get" || sub === "cancel") && arg) {
+    frame = { t: `task.${sub}`, task_id: arg };
+  } else if (cmd === "task" && sub === "list") {
+    frame = { t: "task.list", ...opt({ status: v.status, limit: int(v.limit, "--limit") }) };
+  } else if (cmd === "worker" && sub === "add") {
+    frame = { t: "worker.add", ...opt({ host: v.host }), tags: v.tag ?? [], runners: v.runner ?? ["claude"], capacity: { slots: int(v.slots, "--slots") ?? 1 } };
+  } else if (cmd === "transcript" && (sub || v.session) && pos.length <= 2) {
+    const target = v.session ? { session_id: v.session } : { task_id: sub };
+    const after = int(v.after, "--after") ?? 0;
+    if (!v.follow) frame = { t: "transcript.read", ...target, after_seq: after, limit: 1000 };
+    else return follow(token, { t: "transcript.follow", ...target, after_seq: after });
+  } else {
+    throw new Usage("unknown command");
+  }
+  const c = await AdminClient.connect(process.env.NIRVANA_URL || "ws://127.0.0.1:7878/ws", token);
+  try {
+    const r = await c.request(frame);
+    const { t: _t, rid: _rid, ...rest } = r;
+    out(rest);
+    if (!r.ok) return 1;
+    // A transcript read pages by seq: keep going until the server has nothing more.
+    if (frame.t === "transcript.read") {
+      let last = (r.events as { seq: number }[]).at(-1)?.seq;
+      let page = r;
+      while (last !== undefined && (page.events as unknown[]).length === 1000) {
+        page = await c.request({ ...frame, after_seq: last });
+        out({ ok: true, events: page.events });
+        last = (page.events as { seq: number }[]).at(-1)?.seq;
+      }
+    }
+    return 0;
+  } finally {
+    c.close();
+  }
+}
+
+/** Print the transcript as it is written: one JSON line per event, then a final line when the session ends. */
+async function follow(token: string, frame: { t: string; [k: string]: unknown }): Promise<number> {
+  const c = await AdminClient.connect(process.env.NIRVANA_URL || "ws://127.0.0.1:7878/ws", token);
+  const ended = new Promise<void>((resolve) => {
+    c.onFrame((f) => {
+      if (f.t === "event") out({ session_id: f.session_id, seq: f.seq, ts: f.ts, type: f.type, payload: f.payload });
+      else if (f.t === "follow_end") {
+        out({ end: f.reason, session_id: f.session_id });
+        resolve();
+      }
+    });
+    void c.whenClosed().then(resolve);
+  });
+  const r = await c.request(frame);
+  if (!r.ok) {
+    const { t: _t, rid: _rid, ...rest } = r;
+    out(rest);
+    c.close();
+    return 1;
+  }
+  await ended;
+  const dropped = c.closed !== null;
+  c.close();
+  if (dropped) {
+    console.error("connection closed before the session ended");
+    return 1;
+  }
+  return 0;
+}
+
+try {
+  process.exit(await main(process.argv.slice(2)));
+} catch (e) {
+  if (e instanceof Usage) {
+    console.error(`${e.message}\n${USAGE}`);
+    process.exit(2);
+  }
+  console.error((e as Error).message);
+  process.exit(1);
+}
