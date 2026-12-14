@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { leases } from "@nirvana/db";
 import { addTask, addWorker, fileDb } from "./helpers.ts";
 
@@ -26,7 +27,7 @@ export async function runClaimRace(o: { procs: number; rounds: number; stepMs: n
   const t0 = Date.now() + Math.max(1500, o.procs * 150);
   const started = performance.now();
   const children = workerIds.map((w) =>
-    Bun.spawn(["bun", new URL("./fixtures/claim-child.ts", import.meta.url).pathname, path, w, taskIds.join(","), String(t0), String(o.stepMs), o.mode], {
+    Bun.spawn(["bun", join(import.meta.dir, "fixtures/claim-child.ts"), path, w, taskIds.join(","), String(t0), String(o.stepMs), o.mode], {
       stdout: "pipe",
       stderr: "pipe",
     }),

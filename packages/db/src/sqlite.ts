@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { join } from "node:path";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import * as schema from "./schema.ts";
@@ -22,7 +23,8 @@ export function createDb(sqlite: Database) {
   return drizzle({ client: sqlite, schema, casing: "snake_case" });
 }
 
-export const MIGRATIONS_FOLDER = new URL("../drizzle", import.meta.url).pathname;
+// A native path (not `new URL(..).pathname`, which leaves spaces as %20).
+export const MIGRATIONS_FOLDER = join(import.meta.dir, "../drizzle");
 
 /**
  * Apply the committed migrations. Run it from exactly one process per database (the control plane's
