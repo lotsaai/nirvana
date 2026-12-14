@@ -196,4 +196,17 @@ describe("#10 admin token length", () => {
     expect(await new Response(p.stderr).text()).toContain("at most 256");
   });
 });
+describe("a dropped follow_end closes the follower's socket", () => {
+  test("the follower's connection closes with 4413 instead of waiting forever", async () => {
+    let dropping = false;
+    const { worker, lease, sid } = await running({ dropFrame: (f) => dropping && f.t === "follow_end" });
+    await worker.events(sid, lease, [{ seq: 1 }]);
+    expect(await h.admin.request({ t: "transcript.follow", session_id: sid, after_seq: 0 })).toMatchObject({ ok: true });
+    dropping = true;
+    await worker.events(sid, lease, [{ seq: 2, type: "result", payload: { status: "failed" } }]);
+    await Promise.race([h.admin.whenClosed(), new Promise((_, rej) => setTimeout(() => rej(new Error("follower left hanging")), 3000))]);
+    expect(h.admin.closed!.code).toBe(4413);
+  });
+});
+
 void sweep;
