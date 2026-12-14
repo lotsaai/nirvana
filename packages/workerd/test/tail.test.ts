@@ -183,6 +183,15 @@ test("watch drains a big backlog across several turns of the event loop instead 
   expect(d.store.get(s.id)!.lastSeq).toBe(N);
 });
 
+test("a tailed line whose payload overflows to Infinity becomes an invalid_line and does not block the session", () => {
+  const { d, s } = setup();
+  logRaw(s.dir, '{"type":"metric","payload":1e400}\n');
+  logLine(s.dir, "after");
+  d.tail.drain(s.id);
+  expect(types(d, s.id)).toEqual(["invalid_line", "after"]);
+  expect(d.store.get(s.id)!.lastSeq).toBe(2);
+});
+
 test("skipping over-long lines counts against the poll budget: many short turns, offset stays until the newline", () => {
   const { d, s } = setup();
   const tail = createTail({ db: d.db, outbox: d.outbox, store: d.store, chunkBytes: 1024, maxLineBytes: 2048, pollBytes: 4096 });

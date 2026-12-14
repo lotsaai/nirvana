@@ -158,3 +158,20 @@ test("type `result` is only accepted through enqueueResult", () => {
   expect(rows(d, s.id)).toEqual([]);
   expect(d.store.get(s.id)!.lastSeq).toBe(0);
 });
+
+test("a top-level non-finite or non-JSON payload is rejected as bad_event and nothing is written", () => {
+  const { d, s } = setup();
+  for (const bad of [Infinity, -Infinity, NaN, () => 1, Symbol("x"), { toJSON: () => null }]) {
+    expect(() => d.outbox.enqueue(s.id, "metric", bad)).toThrow(EnqueueError);
+    try {
+      d.outbox.enqueue(s.id, "metric", bad);
+    } catch (e) {
+      expect((e as EnqueueError).code).toBe("bad_event");
+    }
+  }
+  expect(() => d.outbox.enqueueResult(s.id, Infinity)).toThrow(EnqueueError);
+  expect(rows(d, s.id)).toEqual([]);
+  expect(d.store.get(s.id)).toMatchObject({ lastSeq: 0, terminalSeq: null });
+  // a nested non-finite number becomes a null leaf, which the control plane's Event schema accepts
+  expect(d.outbox.enqueue(s.id, "metric", { v: Infinity })).toBe(1);
+});
