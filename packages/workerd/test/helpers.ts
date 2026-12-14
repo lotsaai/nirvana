@@ -47,9 +47,9 @@ export interface Upstream {
 
 /**
  * Upstream with: main (c1 <- c2), tags `v2` (annotated, c2) and `light` (lightweight, c1), a branch literally named
- * `agent`, a branch `agent/old` and a branch `feature/x`. The .gitignore ignores build output and `.env`.
+ * `agent` (or `agent/old`) and a branch `feature/x`. The .gitignore ignores build output and `.env`.
  */
-export async function makeUpstream(dir: string, name = "up"): Promise<Upstream> {
+export async function makeUpstream(dir: string, name = "up", agentBranch: "agent" | "agent/old" = "agent"): Promise<Upstream> {
   const seed = join(dir, `${name}-seed`);
   const bare = join(dir, `${name}.git`);
   await runChecked(["git", "init", "-q", "-b", "main", seed], dir, safeEnv());
@@ -64,8 +64,7 @@ export async function makeUpstream(dir: string, name = "up"): Promise<Upstream> 
   const c2 = await git(seed, "rev-parse", "HEAD");
   await git(seed, "tag", "-a", "v2", "-m", "annotated");
   const tagObject = await git(seed, "rev-parse", "refs/tags/v2");
-  await git(seed, "branch", "agent");
-  await git(seed, "branch", "agent/old");
+  await git(seed, "branch", agentBranch); // `agent` and `agent/*` cannot coexist in one repository
   await git(seed, "branch", "feature/x");
   await runChecked(["git", "init", "-q", "--bare", bare], dir, safeEnv());
   await git(seed, "push", "-q", bare, "--all");
