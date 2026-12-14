@@ -5,3 +5,6 @@ export { IMMEDIATE } from "./types.ts";
 export type { Clock, Db, Fail, FailReason, Ok, Tx } from "./types.ts";
 export { cursorsFor, getSession, ingestEvents, liveLeasesFor, openSession, readTranscript, sessionForTask } from "./sessions.ts";
 export type { InEvent } from "./sessions.ts";
+export { createControlServer, taskSpec } from "./server.ts";
+export type { ControlServer, ServerOptions } from "./server.ts";
+export { AdminClient } from "./client.ts";

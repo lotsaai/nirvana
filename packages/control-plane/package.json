@@ -4,11 +4,15 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./test-utils": "./test/utils/index.ts"
   },
   "dependencies": {
     "@nirvana/db": "workspace:*",
     "@nirvana/protocol": "workspace:*",
     "drizzle-orm": "0.45.4"
+  },
+  "bin": {
+    "nirvana": "./src/cli.ts"
   }
 }
