@@ -72,16 +72,32 @@ test("an event that cannot be queued is reported as invalid_line and the tail go
   expect(types(d, s.id)).toEqual(["invalid_line", "after"]);
 });
 
-test("a line longer than the limit is skipped with one invalid_line, and reading resumes after its newline", () => {
+test("a line longer than the limit is skipped with one invalid_line once its newline arrives, and reading resumes after it", () => {
   const { d, s } = setup();
   const tail = createTail({ db: d.db, outbox: d.outbox, store: d.store, chunkBytes: 256, maxLineBytes: 1024 });
   logLine(s.dir, "before");
   logRaw(s.dir, `{"type":"huge","payload":"${"x".repeat(5000)}`); // no newline yet: the line is still being written
   tail.drain(s.id);
-  expect(types(d, s.id)).toEqual(["before", "invalid_line"]);
+  expect(types(d, s.id)).toEqual(["before"]);
   logRaw(s.dir, `${"y".repeat(3000)}"}\n`);
   logLine(s.dir, "after");
   tail.drain(s.id);
+  expect(types(d, s.id)).toEqual(["before", "invalid_line", "after"]);
+});
+
+test("a restart in the middle of an over-long line yields exactly one event for it", () => {
+  const { d, s } = setup();
+  const opts = { db: d.db, outbox: d.outbox, store: d.store, chunkBytes: 256, maxLineBytes: 1024 };
+  logLine(s.dir, "before");
+  logRaw(s.dir, `{"type":"huge","payload":"${"x".repeat(5000)}`);
+  createTail(opts).drain(s.id);
+  const start = d.store.get(s.id)!.logOffset;
+  expect(start).toBe(Buffer.byteLength(JSON.stringify({ type: "before", payload: {} }) + "\n")); // still at the start of the long line
+  logRaw(s.dir, `${"y".repeat(3000)}`);
+  createTail(opts).drain(s.id); // a new process
+  logRaw(s.dir, `"}\n`);
+  logLine(s.dir, "after");
+  createTail(opts).drain(s.id); // and another
   expect(types(d, s.id)).toEqual(["before", "invalid_line", "after"]);
 });
 

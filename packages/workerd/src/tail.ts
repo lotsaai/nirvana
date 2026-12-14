@@ -54,8 +54,11 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
   const maxLine = deps.maxLineBytes ?? 8 * 1024 * 1024;
   const perTx = deps.linesPerTx ?? 500;
   const log = deps.log ?? ((m: string) => console.error(m));
-  /** Sessions in the middle of skipping an over-long line (in memory: after a restart the rest is read as a line and reported as invalid). */
-  const skipping = new Set<string>();
+  /**
+   * Sessions in the middle of an over-long line: the absolute offset scanned so far for its newline. Only a hint: the
+   * persisted `log_offset` stays at the start of the line until the newline is found, so a restart simply scans again.
+   */
+  const skipScan = new Map<string, number>();
 
   /** Read up to `len` bytes at `off`; returns the bytes and the file size. */
   function read(path: string, off: number, len: number): { bytes: Uint8Array; size: number } {
@@ -98,11 +101,30 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
         got = read(path, s.logOffset, want);
       }
       const bytes = got.bytes;
-      if (skipping.has(sessionId)) {
-        const nl = bytes.indexOf(10);
-        const used = nl < 0 ? bytes.length : nl + 1;
-        if (nl >= 0) skipping.delete(sessionId);
-        db.update(sessions).set({ logOffset: s.logOffset + used }).where(eq(sessions.id, sessionId)).run();
+      const scanFrom = skipScan.get(sessionId);
+      if (scanFrom !== undefined) {
+        // Look for the end of the over-long line; one invalid_line and the offset past it commit together.
+        let pos = scanFrom;
+        for (;;) {
+          const r = read(path, pos, chunk);
+          if (r.bytes.length === 0) {
+            skipScan.set(sessionId, pos);
+            return total;
+          }
+          const nl = r.bytes.indexOf(10);
+          if (nl >= 0) {
+            const end = pos + nl + 1;
+            db.transaction((tx) => {
+              outbox.enqueueIn(tx, sessionId, "invalid_line", { error: "line too long", bytes: end - s.logOffset });
+              tx.update(sessions).set({ logOffset: end }).where(eq(sessions.id, sessionId)).run();
+            }, IMMEDIATE);
+            skipScan.delete(sessionId);
+            outbox.notify(sessionId);
+            total++;
+            break;
+          }
+          pos += r.bytes.length;
+        }
         continue;
       }
       // Cut the window into complete lines.
@@ -114,16 +136,18 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
         lines.push(bytes.subarray(pos, nl));
         pos = nl + 1;
       }
-      const tooLong = lines.length === 0 && bytes.length >= maxLine;
-      if (lines.length === 0 && !tooLong) return total; // a partial trailing line waits
-      const consumed = tooLong ? bytes.length : pos;
+      if (lines.length === 0) {
+        if (bytes.length < maxLine) return total; // a partial trailing line waits
+        skipScan.set(sessionId, s.logOffset + bytes.length); // over-long: find its end without moving log_offset
+        continue;
+      }
+      const consumed = pos;
       const count = db.transaction((tx) => {
         let n = 0;
         const invalid = (why: string, size: number) => {
           outbox.enqueueIn(tx, sessionId, "invalid_line", { error: why, bytes: size });
           n++;
         };
-        if (tooLong) invalid("line too long", bytes.length);
         for (const line of lines) {
           if (line.length === 0) continue;
           const p = parseLine(line);
@@ -142,7 +166,6 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
         tx.update(sessions).set({ logOffset: s.logOffset + consumed }).where(eq(sessions.id, sessionId)).run();
         return n;
       }, IMMEDIATE);
-      if (tooLong) skipping.add(sessionId);
       if (count > 0) outbox.notify(sessionId);
       total += count;
     }
