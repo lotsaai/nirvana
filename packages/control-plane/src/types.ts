@@ -1,0 +1,21 @@
+import type { ControlDb } from "@nirvana/db";
+
+export type Db = ControlDb;
+export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+/** Every mutation is one BEGIN IMMEDIATE transaction: the write lock is taken up front, so a reader-turned-writer never hits SQLITE_BUSY_SNAPSHOT. */
+export const IMMEDIATE = { behavior: "immediate" } as const;
+
+export type FailReason =
+  | "no_such_task"
+  | "not_queued"
+  | "worker_mismatch"
+  | "no_capacity"
+  | "stale_lease"
+  | "lease_expired"
+  | "bad_state"
+  | "conflict";
+
+/** Expected outcomes are values, never exceptions. */
+export type Fail = { ok: false; reason: FailReason; detail?: string };
+export type Ok<T = {}> = { ok: true; replay?: boolean } & T;

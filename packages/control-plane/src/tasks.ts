@@ -1,0 +1,186 @@
+import { and, asc, count, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { leases, sessions, tasks, workers } from "@nirvana/db";
+import { assertUuidV7, newId } from "@nirvana/protocol";
+import { holder } from "./holder.ts";
+import { IMMEDIATE, type Db, type Fail, type Ok } from "./types.ts";
+
+type Task = typeof tasks.$inferSelect;
+type Lease = typeof leases.$inferSelect;
+
+export type CreateTaskInput = {
+  /** Optional client-chosen UUID v7: the idempotency key. */
+  id?: string;
+  title: string;
+  prompt: string;
+  repo: string;
+  baseRef?: string;
+  requiredTags?: string[];
+  runner?: "claude" | "pi" | "any";
+  now: number;
+};
+
+export function createTask(db: Db, a: CreateTaskInput): Ok<{ id: string }> | Fail {
+  const id = a.id === undefined ? newId() : assertUuidV7(a.id, "task id");
+  return db.transaction((tx) => {
+    const row = {
+      id,
+      title: a.title,
+      prompt: a.prompt,
+      repo: a.repo,
+      baseRef: a.baseRef ?? "main",
+      requiredTags: a.requiredTags ?? [],
+      runner: a.runner ?? ("any" as const),
+    };
+    const existing = tx.select().from(tasks).where(eq(tasks.id, id)).get();
+    if (existing) {
+      const same = (Object.keys(row) as (keyof typeof row)[]).every(
+        (k) => JSON.stringify(existing[k]) === JSON.stringify(row[k]),
+      );
+      return same
+        ? { ok: true, replay: true, id }
+        : ({ ok: false, reason: "conflict", detail: "id exists with a different payload" } as Fail);
+    }
+    tx.insert(tasks).values({ ...row, createdAt: a.now, updatedAt: a.now }).run();
+    return { ok: true, id };
+  }, IMMEDIATE);
+}
+
+/** The task, its active lease (if any) and its lease history, oldest first. */
+export function getTask(db: Db, id: string): { task: Task; activeLease: Lease | null; leases: Lease[] } | null {
+  const task = db.select().from(tasks).where(eq(tasks.id, id)).get();
+  if (!task) return null;
+  const history = db.select().from(leases).where(eq(leases.taskId, id)).orderBy(asc(leases.createdAt), asc(leases.id)).all();
+  return { task, activeLease: history.find((l) => l.releasedAt === null) ?? null, leases: history };
+}
+
+/** Keyset pagination on (created_at, id), oldest first. `after` is the last row of the previous page. */
+export function listTasks(
+  db: Db,
+  a: { status?: Task["status"]; limit: number; after?: { createdAt: number; id: string } },
+): Task[] {
+  const where = and(
+    a.status ? eq(tasks.status, a.status) : undefined,
+    a.after
+      ? or(gt(tasks.createdAt, a.after.createdAt), and(eq(tasks.createdAt, a.after.createdAt), gt(tasks.id, a.after.id)))
+      : undefined,
+  );
+  return db.select().from(tasks).where(where).orderBy(asc(tasks.createdAt), asc(tasks.id)).limit(a.limit).all();
+}
+
+export function claim(
+  db: Db,
+  a: { taskId: string; workerId: string; ttlMs: number; now: number },
+): Ok<{ leaseId: string; expiresAt: number }> | Fail {
+  return db.transaction((tx) => {
+    const t = tx.select().from(tasks).where(eq(tasks.id, a.taskId)).get();
+    if (!t) return { ok: false, reason: "no_such_task" } as Fail;
+    const active = tx
+      .select()
+      .from(leases)
+      .where(and(eq(leases.taskId, a.taskId), isNull(leases.releasedAt)))
+      .get();
+    if (active && active.workerId === a.workerId && (t.status === "leased" || t.status === "running")) {
+      // A retried claim replays only while the lease is live: an expired lease is never handed back.
+      if (active.expiresAt <= a.now) return { ok: false, reason: "lease_expired" } as Fail;
+      return { ok: true, replay: true, leaseId: active.id, expiresAt: active.expiresAt };
+    }
+    if (t.status !== "queued") return { ok: false, reason: "not_queued", detail: t.status } as Fail;
+    const w = tx.select().from(workers).where(eq(workers.id, a.workerId)).get();
+    if (!w || w.status !== "online") return { ok: false, reason: "worker_mismatch", detail: "unknown or offline worker" } as Fail;
+    const missing = t.requiredTags.filter((x) => !w.tags.includes(x));
+    if (missing.length) return { ok: false, reason: "worker_mismatch", detail: `missing tags ${missing.join(",")}` } as Fail;
+    if (t.runner !== "any" && !w.runners.includes(t.runner)) {
+      return { ok: false, reason: "worker_mismatch", detail: `runner ${t.runner}` } as Fail;
+    }
+    const used = tx
+      .select({ n: count() })
+      .from(leases)
+      .where(and(eq(leases.workerId, w.id), isNull(leases.releasedAt)))
+      .get()!.n;
+    if (used >= w.capacity.slots) return { ok: false, reason: "no_capacity" } as Fail;
+    const leaseId = newId();
+    const expiresAt = a.now + a.ttlMs;
+    tx.insert(leases)
+      .values({
+        id: leaseId,
+        taskId: t.id,
+        workerId: w.id,
+        expiresAt,
+        createdAt: a.now,
+        placementReason: { via: "pull", matchedTags: t.requiredTags, runner: t.runner },
+      })
+      .run();
+    tx.update(tasks)
+      .set({ status: "leased", attempts: sql`${tasks.attempts} + 1`, updatedAt: a.now })
+      .where(eq(tasks.id, t.id))
+      .run();
+    return { ok: true, leaseId, expiresAt };
+  }, IMMEDIATE);
+}
+
+/** Extend a lease. Idempotent and monotonic: a duplicate or reordered renew never shortens it. */
+export function renew(
+  db: Db,
+  a: { taskId: string; workerId: string; leaseId: string; ttlMs: number; now: number },
+): Ok<{ expiresAt: number }> | Fail {
+  return db.transaction((tx) => {
+    const h = holder(tx, a);
+    if (h.fail) return h.fail;
+    const expiresAt = Math.max(h.lease.expiresAt, a.now + a.ttlMs);
+    tx.update(leases).set({ expiresAt }).where(eq(leases.id, a.leaseId)).run();
+    return { ok: true, expiresAt };
+  }, IMMEDIATE);
+}
+
+/** Cancel a task. A live lease is released (`cancelled`) and its open session becomes `aborted`, all in one transaction. */
+export function cancel(db: Db, a: { taskId: string; now: number }): Ok | Fail {
+  return db.transaction((tx) => {
+    const t = tx.select().from(tasks).where(eq(tasks.id, a.taskId)).get();
+    if (!t) return { ok: false, reason: "no_such_task" } as Fail;
+    if (t.status === "cancelled") return { ok: true, replay: true };
+    if (t.status === "done" || t.status === "failed") return { ok: false, reason: "bad_state", detail: t.status } as Fail;
+    const active = tx
+      .select()
+      .from(leases)
+      .where(and(eq(leases.taskId, a.taskId), isNull(leases.releasedAt)))
+      .get();
+    if (active) {
+      tx.update(sessions)
+        .set({ status: "aborted" })
+        .where(and(eq(sessions.leaseId, active.id), inArray(sessions.status, ["running", "waiting"])))
+        .run();
+      tx.update(leases).set({ releasedAt: a.now, releaseReason: "cancelled" }).where(eq(leases.id, active.id)).run();
+    }
+    tx.update(tasks).set({ status: "cancelled", updatedAt: a.now }).where(eq(tasks.id, a.taskId)).run();
+    return { ok: true };
+  }, IMMEDIATE);
+}
+
+/**
+ * Expire dead leases. Each one is released (`expired`), its open session becomes `interrupted`, and the task is
+ * requeued, or failed once its attempts reach `maxAttempts`, all in one transaction. Committed events stay.
+ * Idempotent; safe to run from any process.
+ */
+export function sweep(db: Db, a: { now: number; maxAttempts?: number }): { requeued: string[]; failed: string[] } {
+  const max = a.maxAttempts ?? 3;
+  return db.transaction((tx) => {
+    const out = { requeued: [] as string[], failed: [] as string[] };
+    const dead = tx
+      .select()
+      .from(leases)
+      .where(and(isNull(leases.releasedAt), lte(leases.expiresAt, a.now)))
+      .all();
+    for (const l of dead) {
+      const t = tx.select().from(tasks).where(eq(tasks.id, l.taskId)).get()!;
+      tx.update(leases).set({ releasedAt: a.now, releaseReason: "expired" }).where(eq(leases.id, l.id)).run();
+      tx.update(sessions)
+        .set({ status: "interrupted" })
+        .where(and(eq(sessions.leaseId, l.id), inArray(sessions.status, ["running", "waiting"])))
+        .run();
+      const next = t.attempts >= max ? "failed" : "queued";
+      tx.update(tasks).set({ status: next, updatedAt: a.now }).where(eq(tasks.id, l.taskId)).run();
+      (next === "failed" ? out.failed : out.requeued).push(l.taskId);
+    }
+    return out;
+  }, IMMEDIATE);
+}
