@@ -96,6 +96,8 @@ export function createOutbox(db: WorkerDb, o: OutboxOptions) {
     if (FINAL_STATES.includes(s.state)) throw new EnqueueError("closed", `session is ${s.state}`);
     if (s.terminalSeq !== null) throw new EnqueueError("closed", "the session's result is already queued");
     // `ts` is never stored as given (it would bypass redaction, and Date.parse accepts trailing text): only the canonical form.
+    // `result` is the terminal item and goes through `enqueueResult` only, which records terminal_seq with it.
+    if (type === "result" && !opts.terminal) throw new EnqueueError("bad_event", "type result is reserved for the terminal item");
     const ms = opts.ts === undefined ? now() : Date.parse(opts.ts);
     if (!Number.isFinite(ms)) throw new EnqueueError("bad_event", "ts is not a date");
     const ts = new Date(ms).toISOString();

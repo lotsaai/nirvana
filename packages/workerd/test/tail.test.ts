@@ -134,3 +134,14 @@ test("a tailed ts with a credential in a date comment is stored canonically, nev
   expect(JSON.stringify(d.sqlite.query("select ts, payload from outbox").all())).not.toContain(secret);
   expect(types(d, s.id)).toEqual(["a"]);
 });
+
+test("a tailed line of type `result` becomes an invalid_line (no content), never a wire result; the session stays open", () => {
+  const { d, s } = setup();
+  const secret = canary("secret");
+  logRaw(s.dir, JSON.stringify({ type: "result", payload: { status: "completed", note: secret } }) + "\n");
+  logLine(s.dir, "after");
+  d.tail.drain(s.id);
+  expect(types(d, s.id)).toEqual(["invalid_line", "after"]);
+  expect(JSON.stringify(d.sqlite.query("select payload from outbox").all())).not.toContain(secret);
+  expect(d.store.get(s.id)).toMatchObject({ terminalSeq: null, state: "running" });
+});

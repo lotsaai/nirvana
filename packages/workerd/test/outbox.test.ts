@@ -151,3 +151,10 @@ test("ts is canonicalized at the boundary: text trailing a date never reaches th
   expect(JSON.stringify(rows(d, s.id))).not.toContain(secret);
   expect(() => d.outbox.enqueue(s.id, "b", {}, { ts: `not a date ${secret}` })).toThrow(EnqueueError);
 });
+
+test("type `result` is only accepted through enqueueResult", () => {
+  const { d, s } = setup();
+  expect(() => d.outbox.enqueue(s.id, "result", { status: "completed" })).toThrow(/reserved/);
+  expect(rows(d, s.id)).toEqual([]);
+  expect(d.store.get(s.id)!.lastSeq).toBe(0);
+});
