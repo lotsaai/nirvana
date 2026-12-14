@@ -1,4 +1,5 @@
-import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { dlopen, read } from "bun:ffi";
+import { constants, closeSync, ftruncateSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { secretsOf, workerDbPath, workerDir, type WorkerdConfig } from "./config.ts";
 import { readProcStat } from "./identity.ts";
@@ -68,46 +69,37 @@ export function createDaemon(o: DaemonOptions) {
 }
 export type Daemon = ReturnType<typeof createDaemon>;
 
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+const EWOULDBLOCK = 11;
+let libc: ReturnType<typeof loadLibc> | undefined;
+function loadLibc() {
+  return dlopen(`libc.so.6`, {
+    flock: { args: ["i32", "i32"], returns: "i32" },
+    __errno_location: { args: [], returns: "ptr" },
+  }).symbols;
+}
+
 /**
- * One daemon per data directory: `daemon.pid` holds `{pid, pid_start}` and is created with `link()` (whole or not at
- * all). A file whose process is gone, or whose pid now belongs to another process, is stale and is replaced.
- * Returns a release function.
+ * One daemon per data directory: `daemon.lock` is opened once and held with `flock(LOCK_EX | LOCK_NB)` for the life of
+ * the process. The kernel drops the lock when the process exits or is killed, so there is no stale lock to take over
+ * and no check-then-act window. Bun opens files close-on-exec, so session children do not inherit the lock (a test checks it). The
+ * file's content, `{pid, pid_start}`, is for people reading it; it is never consulted. The file is never deleted (a
+ * deleted-and-recreated file would be a different lock). Returns a release function. Linux only (libc via bun:ffi).
  */
 export function acquireDataLock(dir: string): () => void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const path = join(dir, "daemon.pid");
-  const me = readProcStat(process.pid);
-  if (!me) throw new Error("cannot read /proc/self/stat");
-  const tmp = `${path}.tmp.${process.pid}`;
-  writeFileSync(tmp, JSON.stringify({ pid: process.pid, pid_start: me.start }), { mode: 0o600 });
-  try {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        linkSync(tmp, path);
-        return () => {
-          try {
-            unlinkSync(path);
-          } catch {}
-        };
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      }
-      let held: { pid?: number; pid_start?: number } = {};
-      try {
-        held = JSON.parse(readFileSync(path, "utf8"));
-      } catch {}
-      const st = typeof held.pid === "number" ? readProcStat(held.pid) : null;
-      if (st && st.start === held.pid_start && st.state !== "Z") {
-        throw new Error(`another daemon (pid ${held.pid}) already uses ${dir}`);
-      }
-      try {
-        unlinkSync(path); // stale
-      } catch {}
-    }
-    throw new Error(`cannot take the data directory lock ${path}`);
-  } finally {
-    try {
-      unlinkSync(tmp);
-    } catch {}
+  const path = join(dir, "daemon.lock");
+  const fd = openSync(path, constants.O_RDWR | constants.O_CREAT, 0o600);
+  const { flock, __errno_location } = (libc ??= loadLibc());
+  if (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
+    const errno = read.i32(__errno_location()!);
+    closeSync(fd);
+    if (errno === EWOULDBLOCK) throw new Error(`another daemon already uses ${dir}`);
+    throw new Error(`cannot lock ${path} (errno ${errno})`);
   }
+  const me = readProcStat(process.pid);
+  ftruncateSync(fd);
+  writeSync(fd, JSON.stringify({ pid: process.pid, pid_start: me?.start ?? null }), 0);
+  return () => closeSync(fd); // releases the lock
 }
