@@ -511,6 +511,70 @@ describe("pid reuse: identity is checked before any signal", () => {
   });
 });
 
+describe("finding 3: a child published during an interrupted spawn is reaped after a crash", () => {
+  const sleeper = () => {
+    const p = Bun.spawn(["sleep", "300"], { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true });
+    cleanup.push(() => {
+      try {
+        process.kill(p.pid, "SIGKILL"); // our own sleeper
+      } catch {}
+    });
+    return { pid: p.pid, start: readProcStat(p.pid)!.start };
+  };
+  /** A final row as the transport leaves it when the lease is lost during `spawning`: interrupted, nothing recorded. */
+  const finalRow = async (s: ReturnType<typeof setup>, publish: { pid: number; start: number }) => {
+    const d0 = s.boot({ workspaces: s.workspaces });
+    const taskId = newId();
+    const { row } = d0.store.journalClaim({
+      leaseId: newId(), taskId, task: s.cp.taskSpec(taskId), runner: "claude", dirFor: (sid) => join(s.dir, "worker-w1", "sessions", sid),
+    });
+    d0.store.update(row.id, { state: "spawning" });
+    d0.outbox.interrupt(row.id);
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    mkdirSync(row.dir, { recursive: true });
+    writeFileSync(join(row.dir, "child.pid"), JSON.stringify({ pid: publish.pid, pgid: publish.pid, pid_start: publish.start }));
+    await d0.crash();
+    return row.id;
+  };
+
+  test("a final row with no recorded group and a live published child: recovery kills it through the identity, and records that the group ended", async () => {
+    const s = setup();
+    const who = sleeper();
+    const id = await finalRow(s, who);
+    const d = s.boot({ workspaces: s.workspaces });
+    expect(d.store.get(id)).toMatchObject({ state: "interrupted", pid: null, pgid: null });
+    await d.supervisor.recover();
+    await gone(who.pid);
+    expect(d.store.get(id)).toMatchObject({ pid: who.pid, pidStart: who.start, pgid: null }); // "ended"
+  });
+
+  test("positive control: the published identity with a wrong pid_start is never signalled", async () => {
+    const s = setup();
+    const who = sleeper();
+    const killed: number[] = [];
+    const id = await finalRow(s, { pid: who.pid, start: who.start + 1 });
+    const d = s.boot({ workspaces: s.workspaces, quiesce: async (pgid) => (killed.push(pgid), { quiescent: true, remaining: [] }) });
+    await d.supervisor.recover();
+    expect(killed).toEqual([]);
+    expect(alive(who.pid)).toBe(true);
+    expect(d.store.get(id)!.pid).toBe(who.pid);
+  });
+
+  test("a row whose group already ended (pid set, pgid cleared) is left alone even if child.pid names a live group", async () => {
+    const s = setup();
+    const who = sleeper();
+    const killed: number[] = [];
+    const id = await finalRow(s, who);
+    const d0 = s.boot({ workspaces: s.workspaces });
+    d0.store.clearGroup(id, undefined, { pid: who.pid, pidStart: who.start }); // the group ended once; the number may be reused since
+    await d0.crash();
+    const d = s.boot({ workspaces: s.workspaces, quiesce: async (pgid) => (killed.push(pgid), { quiescent: true, remaining: [] }) });
+    await d.supervisor.recover();
+    expect(killed).toEqual([]);
+    expect(alive(who.pid)).toBe(true);
+  });
+});
+
 describe("lease lost", () => {
   test("a stale-lease nack interrupts the session, kills its group and sends nothing more", async () => {
     const s = setup();

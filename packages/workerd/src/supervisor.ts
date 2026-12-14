@@ -107,8 +107,15 @@ export function createSupervisor(o: SupervisorOptions) {
       return id.pgid;
     }
   }
-  /** The group is known quiescent: forget the number (in `tx` when given). */
-  const forgetGroup = (row: SessionRow, tx?: WorkerTx) => void (row.pgid !== null && store.clearGroup(row.id, tx));
+  /**
+   * The group is known quiescent: forget the number (in `tx` when given). A row that never recorded its identity gets
+   * the published one now, so that "pid set, pgid null" always means "this group has ended".
+   */
+  const forgetGroup = (row: SessionRow, tx?: WorkerTx) => {
+    if (row.pid !== null && row.pgid === null) return; // already ended
+    const known = row.pid === null ? identityOf(row) : null;
+    store.clearGroup(row.id, tx, known ? { pid: known.id.pid, pidStart: known.id.pid_start } : undefined);
+  };
   /** End the group and forget it. Returns false if it did not empty. */
   async function killGroup(row: SessionRow): Promise<boolean> {
     if ((await endGroup(row)) !== null) return false;
@@ -355,7 +362,10 @@ export function createSupervisor(o: SupervisorOptions) {
     async recover(): Promise<void> {
       for (const row of store.all()) {
         if (isFinal(row.state)) {
-          if (row.pgid !== null) await killGroup(row).catch((e) => log(`session ${row.id}: ${msg(e)}`));
+          // A group still recorded, or one that was never recorded (interrupted while the child was starting, so the
+          // row has no pid but the child may have published one). A row with a pid and no pgid has ended its group:
+          // its number may belong to someone else by now, so it is left alone.
+          if (row.pgid !== null || row.pid === null) await killGroup(row).catch((e) => log(`session ${row.id}: ${msg(e)}`));
           continue;
         }
         if (row.state === "preparing") recovered.add(row.id);

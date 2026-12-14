@@ -57,9 +57,15 @@ export function createSessionStore(db: WorkerDb, now: Clock = Date.now) {
     /**
      * The session's process group is known to be quiescent: forget it, so nothing ever signals the number again
      * (and `cleanup` no longer sees a group). Works in any state, a final one included, inside `tx` if given.
+     * `identity` records the child's pid and start time when the row never had them (a group found through the
+     * published `child.pid`): a row with a pid and no pgid means "ended", a row with neither means "never recorded".
      */
-    clearGroup(id: string, tx?: WorkerTx): void {
-      (tx ?? db).update(sessions).set({ pgid: null, updatedAt: now() }).where(eq(sessions.id, id)).run();
+    clearGroup(id: string, tx?: WorkerTx, identity?: { pid: number; pidStart: number }): void {
+      (tx ?? db)
+        .update(sessions)
+        .set({ pgid: null, updatedAt: now(), ...(identity ? { pid: identity.pid, pidStart: identity.pidStart } : {}) })
+        .where(eq(sessions.id, id))
+        .run();
     },
     /** Change columns of a non-final session (never resurrects a `closed`/`interrupted` one). */
     update(id: string, patch: Partial<Omit<typeof sessions.$inferInsert, "id" | "leaseId" | "createdAt">>): SessionRow | null {
