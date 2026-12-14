@@ -50,6 +50,7 @@ export function createDaemon(o: DaemonOptions) {
     hooks: {
       onSession: (row) => supervisor.adopt(row),
       onInterrupt: (row) => supervisor.release(row),
+      onReady: () => supervisor.leasesConfirmed(),
     },
   });
   kick = (id) => transport.kick(id);

@@ -137,3 +137,51 @@ describe("stale writer", () => {
     expect(frames.length).toBeGreaterThan(0);
   });
 });
+
+describe("finding 4: recovered work starts only after the control plane confirms the lease", () => {
+  /** A daemon that died in `spawning`, before it spawned anything. */
+  async function diedBeforeSpawn(s: Awaited<ReturnType<typeof setup>>, startsLog: string) {
+    const { fakeWorkspaces } = await import("./daemon-utils.ts");
+    let hit!: () => void;
+    const reached = new Promise<void>((r) => (hit = r));
+    const d1 = s.boot({
+      workspaces: fakeWorkspaces(s.dir),
+      faults: { at: (p) => (p === "spawning" ? (hit(), new Promise<void>(() => {})) : undefined) },
+    });
+    await d1.start();
+    const taskId = await s.h.createTask({ prompt: prompt({ events: 2, startsLog }) });
+    await reached;
+    const row = d1.store.forTask(taskId)[0]!;
+    expect(row.state).toBe("spawning");
+    await d1.crash();
+    return { taskId, row, fakeWorkspaces };
+  }
+
+  test("a lease the control plane still holds: the recovered spawning row spawns exactly once and finishes", async () => {
+    const s = await setup();
+    const startsLog = join(s.dir, "starts.log");
+    const { taskId, row, fakeWorkspaces } = await diedBeforeSpawn(s, startsLog);
+    expect(existsSync(join(row.dir, "child.pid"))).toBe(false);
+    const d2 = s.boot({ workspaces: fakeWorkspaces(s.dir) });
+    await d2.start();
+    await waitFor(() => cpTask(s.h, taskId) === "done", "done");
+    expect(readFileSync(startsLog, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  test("a lease the control plane has swept: the recovered spawning row is interrupted and no child is ever spawned", async () => {
+    let clock = Date.now();
+    const s = await setup({ cp: { now: () => clock } });
+    const startsLog = join(s.dir, "starts.log");
+    const { taskId, row, fakeWorkspaces } = await diedBeforeSpawn(s, startsLog);
+    clock += 31_000;
+    s.h.server.tick(); // the lease expires and the task is requeued
+    expect(cpTask(s.h, taskId)).toBe("queued");
+    const d2 = s.boot({ workspaces: fakeWorkspaces(s.dir) });
+    await d2.start();
+    await waitFor(() => d2.store.get(row.id)!.state === "interrupted", "the row to be interrupted");
+    await Bun.sleep(150); // (not for correctness: gives a wrongly started child time to appear)
+    expect(existsSync(startsLog)).toBe(false);
+    expect(existsSync(join(row.dir, "child.pid"))).toBe(false);
+    expect(d2.store.get(row.id)).toMatchObject({ state: "interrupted", pid: null });
+  });
+});

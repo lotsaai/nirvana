@@ -74,6 +74,15 @@ export function createSupervisor(o: SupervisorOptions) {
   /** Rows found `preparing` at daemon start: their first create attempt recovers first. */
   const recovered = new Set<string>();
 
+  /**
+   * Recovered rows that would start NEW work (a workspace, a child) wait for the control plane to confirm their lease:
+   * the first processed hello_ok interrupts every session whose lease is gone, and only then are they driven on.
+   * Rows whose child already runs are not held back.
+   */
+  const unconfirmed = new Set<string>();
+  let confirm!: () => void;
+  const confirmed = new Promise<void>((r) => (confirm = r));
+
   /** The row if the session can still change: not final and no result queued. */
   const open = (id: string): SessionRow | null => {
     const r = store.get(id);
@@ -130,6 +139,11 @@ export function createSupervisor(o: SupervisorOptions) {
       if (stopped) return;
       const row = open(id);
       if (!row) return;
+      if (unconfirmed.has(id) && (row.state !== "spawning" || !readChildIdentity(row.dir)) && row.state !== "running") {
+        await confirmed; // then look at the row again: an unconfirmed lease has interrupted it by now
+        unconfirmed.delete(id);
+        continue;
+      }
       try {
         switch (row.state) {
           case "claimed":
@@ -348,6 +362,10 @@ export function createSupervisor(o: SupervisorOptions) {
   }
 
   return {
+    /** The control plane has answered a hello: recovered rows may start new work (those without a lease were interrupted). */
+    leasesConfirmed(): void {
+      confirm();
+    },
     /** A claim or adoption created this row (the transport's `onSession`). */
     adopt(row: SessionRow): void {
       if (stopped || driving.has(row.id)) return;
@@ -369,6 +387,7 @@ export function createSupervisor(o: SupervisorOptions) {
           continue;
         }
         if (row.state === "preparing") recovered.add(row.id);
+        unconfirmed.add(row.id);
         this.adopt(row);
       }
     },

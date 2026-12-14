@@ -50,6 +50,11 @@ export type TransportHooks = {
    * session as it was just before.
    */
   onInterrupt?(row: SessionRow, reason: string): void | Promise<void>;
+  /**
+   * A `hello_ok` was processed: every local session whose lease the control plane no longer holds has been interrupted.
+   * The supervisor starts recovered work (a workspace, a child) only after the first one.
+   */
+  onReady?(): void;
 };
 
 /** The part of the WebSocket API the transport uses (tests wrap it to inject failures). */
@@ -267,6 +272,11 @@ export function createTransport(opts: TransportOptions) {
       const after = store.get(s.id)!;
       if (FINAL_STATES.includes(after.state)) continue;
       if (!live.has(after.leaseId)) interrupt(after.id, "lease is no longer held");
+    }
+    try {
+      hooks.onReady?.();
+    } catch (e) {
+      log(`onReady: ${(e as Error).message}`);
     }
     c.ready = true;
     if (c.connectTimer) clearTimeout(c.connectTimer);
