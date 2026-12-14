@@ -8,6 +8,7 @@ import { validateBaseRef } from "./ref.ts";
 export const MAX_STRING_BYTES = 128 * 1024; // per string leaf of an event payload
 export const MAX_EVENT_BYTES = 256 * 1024; // whole encoded event
 export const MAX_BATCH_EVENTS = 100;
+export const MAX_TOKEN_CHARS = 256; // hello.token
 export const MAX_FRAME_BYTES = 4 * 1024 * 1024; // server maxPayloadLength
 
 const id = z.string().refine(isUuidV7, "must be a lowercase UUID v7");
@@ -35,7 +36,8 @@ const Event = z
     seq: z.number().int().min(1),
     ts: text(64),
     type: text(64),
-    payload: z.unknown(),
+    // JSON null (or a missing payload) is not a payload: the column is NOT NULL, so one would wedge the session.
+    payload: z.unknown().refine((v) => v !== null && v !== undefined, "payload must not be null"),
   })
   .refine((e) => stringsFit(e.payload, MAX_STRING_BYTES), "a string in the payload exceeds 128 KiB")
   .refine((e) => Buffer.byteLength(JSON.stringify(e) ?? "") <= MAX_EVENT_BYTES, "event exceeds 256 KiB");
@@ -53,11 +55,11 @@ export const Workspace = z.looseObject({
 // ---- hello (first frame, both roles)
 
 export const HelloFrame = z.discriminatedUnion("role", [
-  z.strictObject({ t: z.literal("hello"), role: z.literal("admin"), token: text(256) }),
+  z.strictObject({ t: z.literal("hello"), role: z.literal("admin"), token: text(MAX_TOKEN_CHARS) }),
   z.strictObject({
     t: z.literal("hello"),
     role: z.literal("worker"),
-    token: text(256),
+    token: text(MAX_TOKEN_CHARS),
     tags,
     runners: z.array(RUNNER).max(2),
     capacity: z.strictObject({ slots: z.number().int().min(1).max(1024) }),

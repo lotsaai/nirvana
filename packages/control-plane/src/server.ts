@@ -3,7 +3,7 @@ import type { ServerWebSocket } from "bun";
 import { and, asc, count, eq, isNull } from "drizzle-orm";
 import { leases, tasks, workers } from "@nirvana/db";
 import {
-  ADMIN_FRAME_TYPES, AdminFrame, CLOSE, HelloFrame, MAX_FRAME_BYTES, WORKER_FRAME_TYPES, WorkerFrame, isUuidV7, newId,
+  ADMIN_FRAME_TYPES, AdminFrame, CLOSE, HelloFrame, MAX_FRAME_BYTES, MAX_TOKEN_CHARS, WORKER_FRAME_TYPES, WorkerFrame, isUuidV7, newId,
 } from "@nirvana/protocol";
 import {
   cancel, claim, createTask, cursorsFor, getSession, getTask, ingestEvents, liveLeasesFor, listTasks, openSession, readTranscript,
@@ -27,6 +27,8 @@ export type ServerOptions = {
   sweepIntervalMs?: number;
   maxAttempts?: number;
   log?: (msg: string) => void;
+  /** Test seam: return true to make a frame count as dropped by the socket (as Bun does past its backpressure limit). */
+  dropFrame?: (frame: { t: string }) => boolean;
 };
 
 type Task = typeof tasks.$inferSelect;
@@ -74,6 +76,9 @@ const leaseView = (l: typeof leases.$inferSelect) => ({
 
 export function createControlServer(opts: ServerOptions) {
   if (!opts.adminToken) throw new Error("adminToken is required");
+  if (opts.adminToken.length > MAX_TOKEN_CHARS) {
+    throw new Error(`adminToken is longer than ${MAX_TOKEN_CHARS} characters; no hello could carry it`);
+  }
   const { db } = opts;
   const now: Clock = opts.now ?? Date.now;
   const leaseTtlMs = opts.leaseTtlMs ?? 30_000;
@@ -90,13 +95,20 @@ export function createControlServer(opts: ServerOptions) {
   const declines = new Map<string, Map<string, string>>();
   const conns = new Set<Conn>();
 
-  // A restart forgets every socket: nobody is online until they say hello.
-  db.update(workers).set({ status: "offline" }).run();
-
-  const send = (c: Conn, frame: object): number => c.ws?.send(JSON.stringify(frame)) ?? 0;
-  const res = (c: Conn, rid: string, fields: object = {}) => send(c, { t: "res", rid, ok: true, ...fields });
+  const send = (c: Conn, frame: { t: string; [k: string]: unknown }): number =>
+    opts.dropFrame?.(frame) ? 0 : (c.ws?.send(JSON.stringify(frame)) ?? 0);
+  /**
+   * A reply the socket dropped (Bun returns 0 past its backpressure limit) would leave the client waiting forever, so
+   * the connection is closed instead; the client's pending requests then reject and it reconnects and retries.
+   */
+  const reply = (c: Conn, frame: { t: string; [k: string]: unknown }): number => {
+    const n = send(c, frame);
+    if (n === 0) c.ws?.close(CLOSE.SLOW, "backpressure");
+    return n;
+  };
+  const res = (c: Conn, rid: string, fields: object = {}) => reply(c, { t: "res", rid, ok: true, ...fields });
   const fail = (c: Conn, rid: string, reason: string, detail?: string) =>
-    send(c, { t: "res", rid, ok: false, reason, ...(detail === undefined ? {} : { detail }) });
+    reply(c, { t: "res", rid, ok: false, reason, ...(detail === undefined ? {} : { detail }) });
   const failOf = (c: Conn, rid: string, f: Fail) => fail(c, rid, f.reason, f.detail);
 
   // ---- followers
@@ -260,7 +272,7 @@ export function createControlServer(opts: ServerOptions) {
     switch (f.t) {
       case "heartbeat":
         db.update(workers).set({ lastSeenAt: now() }).where(eq(workers.id, workerId)).run();
-        send(c, { t: "hb_ack" });
+        reply(c, { t: "hb_ack" });
         return;
       case "claim": {
         const r = claim(db, { taskId: f.task_id, workerId, ttlMs: leaseTtlMs, now });
@@ -281,8 +293,8 @@ export function createControlServer(opts: ServerOptions) {
       }
       case "session_events": {
         const r = ingestEvents(db, { sessionId: f.session_id, workerId, leaseId: f.lease_id, events: f.events, now });
-        if (!r.ok) return void send(c, { t: "nack", session_id: f.session_id, reason: r.reason });
-        send(c, { t: "ack", session_id: f.session_id, seq: r.ack });
+        if (!r.ok) return void reply(c, { t: "nack", session_id: f.session_id, reason: r.reason });
+        reply(c, { t: "ack", session_id: f.session_id, seq: r.ack });
         if (r.inserted > 0) pump(f.session_id);
         if (r.settled) dispatch();
         return;
@@ -451,6 +463,10 @@ export function createControlServer(opts: ServerOptions) {
       },
     },
   });
+
+  // A restart forgets every socket: nobody is online until they say hello. Only after the bind succeeded: a second
+  // launch that fails to listen must not knock out the workers of the server that is running.
+  db.update(workers).set({ status: "offline" }).run();
 
   const interval = opts.sweepIntervalMs === 0 ? null : setInterval(tick, opts.sweepIntervalMs ?? 5000);
   interval?.unref();

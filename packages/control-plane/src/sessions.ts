@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
-import { events, leases, sessions, tasks } from "@nirvana/db";
+import { events, leases, sessions, tasks, workers } from "@nirvana/db";
 import { assertUuidV7, newId } from "@nirvana/protocol";
 import { holder } from "./holder.ts";
 import { IMMEDIATE, readClock, type Clock, type Db, type Fail, type Ok } from "./types.ts";
@@ -32,6 +32,14 @@ export function openSession(
     const h = holder(tx, { taskId: a.taskId, workerId: a.workerId, leaseId: a.leaseId, now });
     if (h.fail) return h.fail;
     if (ex) return { ok: true, replay: true };
+    // The session's runner must be the one the task asks for, and for `any` one the worker advertised.
+    if (h.task.runner !== "any" && a.runner !== h.task.runner) {
+      return { ok: false, reason: "bad_request", detail: `task runs on ${h.task.runner}, not ${a.runner}` } as Fail;
+    }
+    const w = tx.select().from(workers).where(eq(workers.id, a.workerId)).get();
+    if (w && !w.runners.includes(a.runner)) {
+      return { ok: false, reason: "bad_request", detail: `worker does not run ${a.runner}` } as Fail;
+    }
     // One session per lease (UNIQUE lease_id): a second session id for the same lease is a conflict, not a crash.
     if (tx.select({ id: sessions.id }).from(sessions).where(eq(sessions.leaseId, a.leaseId)).get()) {
       return { ok: false, reason: "conflict", detail: "lease already has a session" } as Fail;
@@ -78,7 +86,8 @@ export function ingestEvents(
     const todo: InEvent[] = [];
     let want = cur + 1;
     for (const e of fresh) {
-      if (e.seq !== want) break; // a gap: nothing past it is taken; the cursor tells the worker where to resume
+      if (e.seq < want) continue; // a duplicate inside the batch: dropped
+      if (e.seq > want) break; // a gap: nothing past it is taken; the cursor tells the worker where to resume
       todo.push(e);
       want++;
       if (e.type === "result") break; // nothing after the first terminal item

@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { openControlDb } from "@nirvana/db";
+import { MAX_TOKEN_CHARS } from "@nirvana/protocol";
 import { createControlServer } from "./server.ts";
 
 // The control plane process: migrate control.db, listen on 127.0.0.1, sweep. Configuration is environment only:
@@ -13,6 +14,10 @@ import { createControlServer } from "./server.ts";
 const adminToken = process.env.NIRVANA_ADMIN_TOKEN;
 if (!adminToken) {
   console.error("NIRVANA_ADMIN_TOKEN is required");
+  process.exit(1);
+}
+if (adminToken.length > MAX_TOKEN_CHARS) {
+  console.error(`NIRVANA_ADMIN_TOKEN must be at most ${MAX_TOKEN_CHARS} characters`);
   process.exit(1);
 }
 const num = (name: string, dflt: number): number => {
