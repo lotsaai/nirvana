@@ -466,4 +466,15 @@ describe("opaque event payloads", () => {
     const read = await h.admin.request({ t: "transcript.read", session_id: sid });
     expect(JSON.stringify(pluck(read.events, "payload")[0])).toBe(payload);
   });
+
+  test("a deeply nested payload within the size limits is acked, not an internal error", async () => {
+    const { worker, sid, lease } = await openSession();
+    const depth = 20_000;
+    const payload = `${"[".repeat(depth)}${"]".repeat(depth)}`;
+    const ack = worker.next((f) => f.t === "ack" || f.t === "nack" || f.t === "error", "ack/nack/error");
+    worker.sendRaw(
+      `{"t":"session_events","session_id":"${sid}","lease_id":"${lease}","events":[{"seq":1,"ts":"t","type":"msg","payload":${payload}}]}`,
+    );
+    expect(await ack).toMatchObject({ t: "ack", seq: 1 });
+  });
 });
