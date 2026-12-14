@@ -1,0 +1,530 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { newId } from "@nirvana/protocol";
+import { RESULT_FILE, leaderStatus, quiesceGroup, readChildIdentity, readProcStat, type FaultPoint } from "../src/index.ts";
+import { boot, fakeWorkspaces, prompt, reapAndRemove, type Booted, type BootOptions } from "./daemon-utils.ts";
+import type { FakeConfig } from "./fake-adapter.ts";
+import { FakeCp } from "./fake-cp.ts";
+import { alive, canary, gone, waitFor } from "./utils.ts";
+
+// The supervisor, session child and settle path against a scripted control plane (offline, loopback only).
+
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const f of cleanup.splice(0).reverse()) await f();
+});
+
+/** A FakeCp whose claims carry the fake adapter's behaviour as the task prompt, and a data directory. */
+function setup() {
+  const cp = new FakeCp();
+  const dir = mkdtempSync(join(tmpdir(), "nirvana-sup-"));
+  const configs = new Map<string, FakeConfig>();
+  cp.claimReply = (taskId) => ({
+    ok: true, lease_id: newId(), expires_at: Date.now() + 30_000, replay: false,
+    task: cp.taskSpec(taskId, { prompt: prompt(configs.get(taskId) ?? {}) }),
+  });
+  const booted: Booted[] = [];
+  cleanup.push(async () => {
+    for (const d of booted) await d.crash().catch(() => {});
+    await cp.stop();
+    await reapAndRemove(dir);
+  });
+  return {
+    cp, dir, workspaces: fakeWorkspaces(dir),
+    boot(o: Partial<BootOptions> = {}) {
+      const d = boot({ cpUrl: cp.url, dir, ...o });
+      booted.push(d);
+      return d;
+    },
+    /** Offer a task to the connected daemon; resolves with its id once the daemon has claimed it. */
+    async offer(d: Booted, cfg: FakeConfig = {}) {
+      const taskId = newId();
+      configs.set(taskId, cfg);
+      await waitFor(() => cp.sockets.size > 0 && cp.of("hello").length > 0, "the daemon to connect");
+      cp.offer(taskId);
+      const row = await waitFor(() => d.store.forTask(taskId)[0], "the claim");
+      return { taskId, id: row.id };
+    },
+    types: (id: string) => (cp.events.get(id) ?? []).map((e) => e.type),
+  };
+}
+
+describe("a session from claim to closed", () => {
+  test("claimed -> preparing -> spawning -> running -> settled -> closed; events, then the result, exactly once", async () => {
+    const s = setup();
+    const d = s.boot({ workspaces: s.workspaces });
+    await d.start();
+    const { taskId, id } = await s.offer(d, { events: 5, startsLog: join(s.dir, "starts.log") });
+    await waitFor(() => d.store.get(id)!.state === "closed", "the session to close");
+    const ev = s.cp.events.get(id)!;
+    expect(ev.map((e) => e.seq)).toEqual(ev.map((_, i) => i + 1));
+    expect(s.types(id)).toEqual(["assistant_text", "assistant_text", "assistant_text", "assistant_text", "assistant_text", "settled", "result"]);
+    expect(ev.at(-1)!.payload).toMatchObject({ status: "completed", summary: "done" });
+    expect(readFileSync(join(s.dir, "starts.log"), "utf8").trim().split("\n")).toHaveLength(1);
+    expect(s.workspaces.calls).toEqual([`create:${taskId}`, `checkpoint:${taskId}`]);
+    const row = d.store.get(id)!;
+    expect(row.workspace).toMatchObject({ path: join(s.dir, "ws", taskId), baseRef: "main" }); // what session_open reports
+    expect(row).toMatchObject({ pgid: null, terminalSeq: ev.length });
+    expect(existsSync(join(row.dir, RESULT_FILE))).toBe(true); // the session directory is kept
+  });
+
+  test("the child's identity is published whole, and its environment holds the credentials but never the worker token", async () => {
+    const s = setup();
+    const credential = canary("cred");
+    const saved = process.env.NIRVANA_WORKER_TOKEN;
+    process.env.NIRVANA_WORKER_TOKEN = "present-in-the-daemon-environment"; // the child must not inherit it
+    cleanup.push(() => (saved === undefined ? delete process.env.NIRVANA_WORKER_TOKEN : (process.env.NIRVANA_WORKER_TOKEN = saved)));
+    const d = s.boot({ workspaces: s.workspaces, config: { credentialEnv: ["WORKER_CREDENTIAL"] }, env: { WORKER_CREDENTIAL: credential } });
+    await d.start();
+    const { id } = await s.offer(d, { events: 1, echoEnv: ["WORKER_CREDENTIAL", "NIRVANA_WORKER_TOKEN"] });
+    await waitFor(() => d.store.get(id)!.state === "closed", "closed");
+    const row = d.store.get(id)!;
+    const ident = readChildIdentity(row.dir)!;
+    expect(ident.pid).toBe(ident.pgid); // its own group
+    expect(row).toMatchObject({ pid: ident.pid, pidStart: ident.pid_start });
+    // the echoed credential was redacted at the enqueue boundary; the token variable is not in the child at all
+    expect(JSON.stringify([...s.cp.events.values()])).not.toContain(credential);
+    expect(readFileSync(join(row.dir, "events.jsonl"), "utf8")).toContain(credential); // the child did have it
+    expect(readFileSync(join(row.dir, "events.jsonl"), "utf8")).not.toContain("present-in-the-daemon-environment");
+  });
+
+  test("an adapter run that settles waiting becomes a failed result, and the workspace is kept", async () => {
+    const s = setup();
+    const d = s.boot({ workspaces: s.workspaces });
+    await d.start();
+    const { id } = await s.offer(d, { events: 1, mode: "ask" });
+    await waitFor(() => d.store.get(id)!.state === "closed", "closed");
+    expect(s.cp.events.get(id)!.at(-1)!.payload).toMatchObject({ status: "failed", summary: "agent asked a question; answers are M4" });
+    expect(s.types(id)).toContain("question");
+    expect(s.workspaces.calls.filter((c) => c.startsWith("checkpoint"))).toEqual([]); // only a completed result is checkpointed
+  });
+
+  test("an adapter that throws: a failed result with its message", async () => {
+    const s = setup();
+    const d = s.boot({ workspaces: s.workspaces });
+    await d.start();
+    const { id } = await s.offer(d, { events: 1, mode: "throw" });
+    await waitFor(() => d.store.get(id)!.state === "closed", "closed");
+    expect(s.cp.events.get(id)!.at(-1)!.payload).toMatchObject({ status: "failed", summary: expect.stringContaining("fake adapter failure") });
+  });
+});
+
+/** Freeze the session driver at `point` (as if the daemon died there): the promise returned never settles. */
+function freezeAt(point: FaultPoint) {
+  let hit!: () => void;
+  const reached = new Promise<void>((r) => (hit = r));
+  let once = false;
+  return {
+    reached,
+    faults: {
+      at: (p: FaultPoint) => {
+        if (p !== point || once) return;
+        once = true;
+        hit();
+        return new Promise<void>(() => {});
+      },
+    },
+  };
+}
+
+describe("kill at each state: the next daemon finishes the session, and the child ran once", () => {
+  const points: FaultPoint[] = ["claimed", "preparing", "prepared", "spawning", "spawned", "running", "settle:drained", "settle:quiesced", "settle:checkpointed"];
+  for (const point of points) {
+    test(`killed at ${point}`, async () => {
+      const s = setup();
+      const f = freezeAt(point);
+      const d1 = s.boot({ workspaces: s.workspaces, faults: f.faults });
+      await d1.start();
+      const { taskId, id } = await s.offer(d1, { events: 20, intervalMs: 2, startsLog: join(s.dir, "starts.log") });
+      await f.reached;
+      await d1.crash(); // the daemon is gone; a child that was already started keeps running
+      const d2 = s.boot({ workspaces: s.workspaces });
+      await d2.start();
+      await waitFor(() => d2.store.get(id)!.state === "closed", `the session to close after a kill at ${point}`);
+      const ev = s.cp.events.get(id)!;
+      expect(ev.map((e) => e.seq)).toEqual(ev.map((_, i) => i + 1));
+      expect(s.types(id).filter((t) => t === "assistant_text")).toHaveLength(20);
+      expect(s.types(id).filter((t) => t === "result")).toEqual(["result"]);
+      expect(ev.at(-1)!.payload).toMatchObject({ status: "completed" });
+      expect(readFileSync(join(s.dir, "starts.log"), "utf8").trim().split("\n")).toHaveLength(1); // started once
+      expect(d2.store.forTask(taskId)).toHaveLength(1);
+      if (point === "prepared") expect(s.workspaces.calls).toContain(`create+recover:${taskId}`); // the handle was never saved
+    });
+  }
+
+  test("killed at settled (result queued, never acked): the next daemon delivers it and the session closes, not interrupted", async () => {
+    const s = setup();
+    s.cp.dropBatches = 1_000_000; // no ack ever reaches the daemon
+    const d1 = s.boot({ workspaces: s.workspaces });
+    await d1.start();
+    const { id } = await s.offer(d1, { events: 3 });
+    await waitFor(() => d1.store.get(id)!.state === "settled", "settled");
+    expect(d1.store.get(id)!.ackedSeq).toBe(0);
+    await d1.crash();
+    s.cp.dropBatches = 0;
+    const d2 = s.boot({ workspaces: s.workspaces });
+    await d2.start();
+    await waitFor(() => d2.store.get(id)!.state === "closed", "closed");
+    expect(s.types(id).filter((t) => t === "result")).toEqual(["result"]);
+    expect(s.types(id)).toHaveLength(5); // 3 events, settled, result
+  });
+});
+
+describe("#2 the spawn journal", () => {
+  test("SIGKILL between the journal (spawning) and the spawn does not report a failure: the next daemon spawns, once", async () => {
+    const s = setup();
+    const f = freezeAt("spawning");
+    const d1 = s.boot({ workspaces: s.workspaces, faults: f.faults });
+    await d1.start();
+    const { id } = await s.offer(d1, { events: 2, startsLog: join(s.dir, "starts.log") });
+    await f.reached;
+    await d1.crash();
+    const d2 = s.boot({ workspaces: s.workspaces });
+    expect(d2.store.get(id)).toMatchObject({ state: "spawning", pid: null });
+    expect(existsSync(join(d2.store.get(id)!.dir, "child.pid"))).toBe(false);
+    expect(s.types(id)).not.toContain("result"); // nothing reported
+    await d2.start();
+    await waitFor(() => d2.store.get(id)!.state === "closed", "closed");
+    expect(s.cp.events.get(id)!.at(-1)!.payload).toMatchObject({ status: "completed" });
+    expect(readFileSync(join(s.dir, "starts.log"), "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  test("two children racing for one session: one wins the link(), the other exits without writing anything", async () => {
+    const s = setup();
+    const d = s.boot({ workspaces: s.workspaces });
+    // a session directory with a spec, as the daemon writes it
+    const dir = join(s.dir, "race");
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    mkdirSync(dir, { recursive: true });
+    const starts = join(s.dir, "race-starts.log");
+    const spec = {
+      adapter: { module: join(import.meta.dir, "fake-adapter.ts"), export: "default" },
+      spec: { taskId: "t", prompt: prompt({ events: 2, intervalMs: 50, startsLog: starts }) },
+      workspace: { driver: "worktree", taskId: "t", path: dir, branch: "agent/t", repoPath: dir, baseSha: "a".repeat(40) },
+    };
+    writeFileSync(join(dir, "spec.json"), JSON.stringify(spec));
+    const child = join(import.meta.dir, "../src/session-child.ts");
+    const procs = Array.from({ length: 8 }, () => Bun.spawn([process.execPath, child, dir], { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true }));
+    const codes = await Promise.all(procs.map((p) => p.exited));
+    expect(codes.every((c) => c === 0)).toBe(true);
+    const winner = readChildIdentity(dir)!; // whole and parseable
+    expect(procs.map((p) => p.pid)).toContain(winner.pid);
+    expect(readFileSync(starts, "utf8").trim().split("\n")).toEqual([String(winner.pid)]); // the adapter ran once, in the winner
+    const lines = readFileSync(join(dir, "events.jsonl"), "utf8").trim().split("\n");
+    expect(lines).toHaveLength(3); // 2 events and settled: written once
+    expect(readdirSync(dir).filter((n) => n.includes(".tmp."))).toEqual([]);
+    void d;
+  });
+});
+
+describe("#3 the group is quiescent before any result is queued", () => {
+  test("leader exits with a live grandchild: no result until the group is quiescent; then it is killed and the pgid cleared", async () => {
+    const s = setup();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let gated = false;
+    const d = s.boot({
+      workspaces: s.workspaces,
+      quiesce: async (pgid, o) => {
+        gated = true;
+        await gate; // the settle path is waiting for the group
+        return quiesceGroup(pgid, o);
+      },
+    });
+    await d.start();
+    const gcFile = join(s.dir, "grandchild.pid");
+    const { id } = await s.offer(d, { events: 2, grandchild: gcFile });
+    await waitFor(() => gated, "the settle path to reach the group");
+    const row = d.store.get(id)!;
+    expect(leaderStatus({ pid: row.pid!, pidStart: row.pidStart! })).toBe("gone"); // the leader exited ...
+    const gc = Number(readFileSync(gcFile, "utf8"));
+    expect(alive(gc)).toBe(true); // ... and the grandchild still runs in its group
+    expect(readProcStat(gc)!.pgrp).toBe(row.pgid!);
+    await Bun.sleep(50); // (not for correctness: gives a premature result time to show up)
+    expect(d.store.get(id)!.terminalSeq).toBeNull();
+    expect(s.types(id)).not.toContain("result");
+    expect(s.workspaces.calls.filter((c) => c.startsWith("checkpoint"))).toEqual([]);
+    release();
+    await waitFor(() => d.store.get(id)!.state === "closed", "closed");
+    await gone(gc);
+    expect(s.cp.events.get(id)!.at(-1)!.payload).toMatchObject({ status: "completed" });
+    expect(d.store.get(id)!.pgid).toBeNull(); // cleared once quiescent
+  });
+
+  test("a group that cannot be killed settles failed and the workspace is left alone (no checkpoint); the pgid stays recorded", async () => {
+    const s = setup();
+    const d = s.boot({ workspaces: s.workspaces, quiesce: async () => ({ quiescent: false, remaining: [4242] }) });
+    await d.start();
+    const { id } = await s.offer(d, { events: 1 });
+    await waitFor(() => d.store.get(id)!.state === "closed", "closed");
+    expect(s.cp.events.get(id)!.at(-1)!.payload).toMatchObject({ status: "failed", summary: expect.stringContaining("could not be stopped") });
+    expect(s.workspaces.calls.filter((c) => c.startsWith("checkpoint"))).toEqual([]);
+    expect(d.store.get(id)!.pgid).not.toBeNull(); // cleanup keeps refusing while the group is unaccounted for
+  });
+
+  test("a group the quiesce routine refuses (init's, ours) is never signalled and counts as not quiescent", async () => {
+    const s = setup();
+    const d = s.boot({ workspaces: s.workspaces });
+    for (const bad of [0, 1, -5, process.pid]) {
+      // the identity file itself is refused for these values; the routine refuses them too
+      await expect(quiesceGroup(bad)).rejects.toThrow(/refusing/);
+    }
+    const dir = join(s.dir, "refuse");
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    mkdirSync(dir, { recursive: true });
+    for (const bad of [{ pid: 1, pgid: 1, pid_start: 5 }, { pid: 0, pgid: 0, pid_start: 5 }, { pid: 77, pgid: 78, pid_start: 5 }]) {
+      writeFileSync(join(dir, "child.pid"), JSON.stringify(bad));
+      expect(readChildIdentity(dir)).toBeNull();
+    }
+    void d;
+  });
+});
+
+describe("#5 the settle path", () => {
+  test("child dead with unread log lines: every line is drained before the synthesized failure", async () => {
+    const s = setup();
+    const f = freezeAt("running");
+    const d1 = s.boot({ workspaces: s.workspaces, faults: f.faults });
+    await d1.start();
+    const { id } = await s.offer(d1, { events: 1_000_000, intervalMs: 1 }); // would run for ever
+    await f.reached;
+    const row = d1.store.get(id)!;
+    await d1.crash();
+    await waitFor(() => existsSync(join(row.dir, "events.jsonl")) && readFileSync(join(row.dir, "events.jsonl"), "utf8").split("\n").length > 30, "log lines");
+    process.kill(-row.pgid!, "SIGKILL"); // the child dies without a result, with lines nobody has read
+    await gone(row.pid!);
+    const lines = readFileSync(join(row.dir, "events.jsonl"), "utf8").split("\n").filter(Boolean).length;
+    const d2 = s.boot({ workspaces: s.workspaces });
+    await d2.start();
+    await waitFor(() => d2.store.get(id)!.state === "closed", "closed");
+    const ev = s.cp.events.get(id)!;
+    expect(ev).toHaveLength(lines + 1); // every complete line, then the failure
+    expect(ev.slice(0, -1).every((e) => e.type === "assistant_text")).toBe(true);
+    expect(ev.at(-1)!.payload).toMatchObject({ status: "failed", summary: "session child exited without a result" });
+  });
+
+  test("terminal item, terminal_seq and state are one transaction: a fault inside it leaves none of them, and the retry queues all", async () => {
+    const s = setup();
+    let faulted = 0;
+    const d = s.boot({
+      workspaces: s.workspaces,
+      faults: { inSettleTx: () => void (faulted++ === 0 && (() => { throw new Error("injected"); })()) },
+    });
+    await d.start();
+    const { id } = await s.offer(d, { events: 2 });
+    await waitFor(() => faulted >= 1, "the injected fault");
+    // between the failed attempt and the retry: nothing of the settle was written
+    const row = d.store.get(id)!;
+    if (row.terminalSeq === null) {
+      expect(row.state).toBe("running");
+      expect(d.sqlite.query("select count(*) n from outbox where type = 'result'").get()).toEqual({ n: 0 });
+    }
+    await waitFor(() => d.store.get(id)!.state === "closed", "the retry to settle");
+    expect(s.types(id).filter((t) => t === "result")).toEqual(["result"]);
+    expect(d.store.get(id)!.terminalSeq).toBe(s.cp.events.get(id)!.length);
+  });
+
+  test("a failed checkpoint turns a completed result into failed with its message", async () => {
+    const s = setup();
+    s.workspaces.checkpointError = "no space left";
+    const d = s.boot({ workspaces: s.workspaces });
+    await d.start();
+    const { id } = await s.offer(d, { events: 1 });
+    await waitFor(() => d.store.get(id)!.state === "closed", "closed");
+    expect(s.cp.events.get(id)!.at(-1)!.payload).toMatchObject({ status: "failed", summary: expect.stringContaining("no space left") });
+  });
+});
+
+describe("recovery table", () => {
+  test("claimed: the stored spec carries it through preparing", async () => {
+    // (also the `claimed` kill above) a row journaled by an earlier daemon, never started
+    const s = setup();
+    const d0 = s.boot({ workspaces: s.workspaces });
+    const taskId = newId();
+    const { row } = d0.store.journalClaim({
+      leaseId: newId(), taskId, task: s.cp.taskSpec(taskId, { prompt: prompt({ events: 1 }) }), runner: "claude",
+      dirFor: (sid) => join(s.dir, "worker-w1", "sessions", sid),
+    });
+    s.cp.leases.push({ lease_id: row.leaseId, task_id: taskId, session_id: null, expires_at: Date.now() + 30_000, task: row.task });
+    await d0.crash();
+    const d = s.boot({ workspaces: s.workspaces });
+    await d.start();
+    await waitFor(() => d.store.get(row.id)!.state === "closed", "closed");
+    expect(s.workspaces.calls[0]).toBe(`create:${taskId}`); // no recovery needed from `claimed`
+  });
+
+  test("preparing: recovers the workspace first; after 3 failed attempts the session settles failed with no workspace", async () => {
+    const s = setup();
+    const d0 = s.boot({ workspaces: s.workspaces });
+    const taskId = newId();
+    const { row } = d0.store.journalClaim({
+      leaseId: newId(), taskId, task: s.cp.taskSpec(taskId), runner: "claude", dirFor: (sid) => join(s.dir, "worker-w1", "sessions", sid),
+    });
+    d0.store.update(row.id, { state: "preparing" });
+    s.cp.leases.push({ lease_id: row.leaseId, task_id: taskId, session_id: null, expires_at: Date.now() + 30_000, task: row.task });
+    await d0.crash();
+    s.workspaces.failCreate = 99;
+    const d = s.boot({ workspaces: s.workspaces });
+    await d.start();
+    await waitFor(() => d.store.get(row.id)!.state === "closed", "closed");
+    expect(s.workspaces.calls).toEqual([`create+recover:${taskId}`, `create+recover:${taskId}`, `create+recover:${taskId}`]);
+    expect(d.store.get(row.id)!.workspace).toBeNull();
+    expect(s.cp.events.get(row.id)!.at(-1)!.payload).toMatchObject({ status: "failed", summary: expect.stringContaining("workspace preparation failed") });
+    expect(s.cp.frames.find((f) => f.t === "session_open")!.workspace).toBeNull();
+  });
+
+  test("spawning: child.pid present => recorded, no second spawn; absent => spawned", async () => {
+    const s = setup();
+    const f = freezeAt("spawned"); // the child was spawned, the daemon died before it recorded anything
+    const d1 = s.boot({ workspaces: s.workspaces, faults: f.faults });
+    await d1.start();
+    const { id } = await s.offer(d1, { events: 10, intervalMs: 5, startsLog: join(s.dir, "starts.log") });
+    await f.reached;
+    await d1.crash();
+    const d2 = s.boot({ workspaces: s.workspaces });
+    await waitFor(() => readChildIdentity(d2.store.get(id)!.dir), "the child to publish its identity");
+    expect(d2.store.get(id)).toMatchObject({ state: "spawning", pid: null }); // the daemon never recorded it
+    await d2.start();
+    await waitFor(() => d2.store.get(id)!.state === "closed", "closed");
+    expect(d2.store.get(id)!.pid).toBe(readChildIdentity(d2.store.get(id)!.dir)!.pid);
+    expect(readFileSync(join(s.dir, "starts.log"), "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  test("running, child alive: reattach and tail from log_offset (every event once, in order)", async () => {
+    const s = setup();
+    const d1 = s.boot({ workspaces: s.workspaces });
+    await d1.start();
+    const { id } = await s.offer(d1, { events: 100, intervalMs: 5, startsLog: join(s.dir, "starts.log") });
+    await waitFor(() => d1.store.get(id)!.lastSeq >= 10, "some events");
+    const pid = d1.store.get(id)!.pid!;
+    await d1.crash();
+    expect(alive(pid)).toBe(true);
+    const d2 = s.boot({ workspaces: s.workspaces });
+    expect(d2.store.get(id)!.logOffset).toBeGreaterThan(0);
+    await d2.start();
+    await waitFor(() => d2.store.get(id)!.state === "closed", "closed");
+    const seqs = s.cp.events.get(id)!.map((e) => e.seq);
+    expect(seqs).toEqual(seqs.map((_, i) => i + 1));
+    expect(s.types(id).filter((t) => t === "assistant_text")).toHaveLength(100);
+    expect(d2.store.get(id)!.pid).toBe(pid); // the same child wrote everything
+  });
+
+  test("running, leader gone, result.json present: the settle path takes it as written", async () => {
+    const s = setup();
+    const f = freezeAt("running");
+    const d1 = s.boot({ workspaces: s.workspaces, faults: f.faults });
+    await d1.start();
+    const { id } = await s.offer(d1, { events: 3 });
+    await f.reached;
+    const row = d1.store.get(id)!;
+    await d1.crash();
+    await waitFor(() => existsSync(join(row.dir, RESULT_FILE)), "the child to finish");
+    await gone(row.pid!);
+    const d2 = s.boot({ workspaces: s.workspaces });
+    await d2.start();
+    await waitFor(() => d2.store.get(id)!.state === "closed", "closed");
+    expect(s.cp.events.get(id)!.at(-1)!.payload).toMatchObject({ status: "completed", summary: "done" });
+  });
+
+  test("interrupted with a recorded group: the next daemon kills it and forgets the pgid; the outbox stays empty", async () => {
+    const s = setup();
+    const d1 = s.boot({ workspaces: s.workspaces });
+    await d1.start();
+    const { id } = await s.offer(d1, { events: 1_000_000, intervalMs: 1 });
+    await waitFor(() => d1.store.get(id)!.lastSeq >= 3, "events");
+    const row = d1.store.get(id)!;
+    await d1.crash();
+    // the daemon had marked it interrupted (transport) and died before it killed the group
+    const d2 = s.boot({ workspaces: s.workspaces });
+    d2.outbox.interrupt(id);
+    expect(alive(row.pid!)).toBe(true);
+    await d2.supervisor.recover();
+    await gone(row.pid!);
+    await waitFor(() => d2.store.get(id)!.pgid === null, "the pgid to be cleared");
+    expect(d2.store.get(id)!.state).toBe("interrupted");
+    expect(d2.outbox.count(id)).toBe(0);
+  });
+
+  test("not opened: session_open is sent after each reconnect until the control plane accepts it", async () => {
+    const s = setup();
+    s.cp.holdOpen = true;
+    const d1 = s.boot({ workspaces: s.workspaces });
+    await d1.start();
+    const { id } = await s.offer(d1, { events: 2 });
+    await waitFor(() => s.cp.of("session_open").length >= 1, "the first session_open");
+    expect(d1.store.get(id)!.opened).toBe(false);
+    await d1.crash();
+    s.cp.holdOpen = false; // the held open is never answered (its connection is gone)
+    const d2 = s.boot({ workspaces: s.workspaces });
+    await d2.start();
+    await waitFor(() => d2.store.get(id)!.state === "closed", "closed");
+    expect(s.cp.of("session_open").length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("pid reuse: identity is checked before any signal", () => {
+  /** A live process in its own group that is NOT the session's child, recorded as if it were (with a wrong start time). */
+  const impostor = (s: ReturnType<typeof setup>) => {
+    const p = Bun.spawn(["sleep", "300"], { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true });
+    cleanup.push(() => process.kill(p.pid, "SIGKILL"));
+    return { pid: p.pid, start: readProcStat(p.pid)!.start };
+  };
+  const seedRow = (d: Booted, s: ReturnType<typeof setup>, state: "running" | "interrupted", pid: number, pidStart: number) => {
+    const taskId = newId();
+    const { row } = d.store.journalClaim({
+      leaseId: newId(), taskId, task: s.cp.taskSpec(taskId), runner: "claude", dirFor: (sid) => join(s.dir, "worker-w1", "sessions", sid),
+    });
+    d.store.update(row.id, { state: "running", pid, pgid: pid, pidStart, workspace: null });
+    if (state === "interrupted") d.outbox.interrupt(row.id);
+    return row.id;
+  };
+
+  test("a recorded pid whose pid_start differs is never signalled (running and interrupted rows), and its pgid is forgotten", async () => {
+    const s = setup();
+    const killed: number[] = [];
+    const who = impostor(s);
+    const d0 = s.boot({ workspaces: s.workspaces });
+    const running = seedRow(d0, s, "running", who.pid, who.start + 1);
+    const interrupted = seedRow(d0, s, "interrupted", who.pid, who.start + 1);
+    await d0.crash();
+    const d = s.boot({ workspaces: s.workspaces, quiesce: async (pgid) => (killed.push(pgid), { quiescent: true, remaining: [] }) });
+    await d.start();
+    await waitFor(() => d.store.get(running)!.terminalSeq !== null && d.store.get(interrupted)!.pgid === null, "both rows to be handled");
+    expect(killed).toEqual([]);
+    expect(alive(who.pid)).toBe(true);
+    expect(d.store.get(running)!.pgid).toBeNull();
+  });
+
+  test("control: the same rows with the right pid_start do kill the group", async () => {
+    const s = setup();
+    const who = impostor(s);
+    const d0 = s.boot({ workspaces: s.workspaces });
+    const interrupted = seedRow(d0, s, "interrupted", who.pid, who.start);
+    await d0.crash();
+    const d = s.boot({ workspaces: s.workspaces });
+    await d.start();
+    await gone(who.pid);
+    await waitFor(() => d.store.get(interrupted)!.pgid === null, "the pgid to be cleared");
+  });
+});
+
+describe("lease lost", () => {
+  test("a stale-lease nack interrupts the session, kills its group and sends nothing more", async () => {
+    const s = setup();
+    const d = s.boot({ workspaces: s.workspaces });
+    await d.start();
+    const { id } = await s.offer(d, { events: 1_000_000, intervalMs: 1 });
+    await waitFor(() => d.store.get(id)!.opened && s.cp.batches(id).length > 0, "events flowing");
+    const pid = d.store.get(id)!.pid!;
+    s.cp.nackWith = "stale_lease";
+    await waitFor(() => d.store.get(id)!.state === "interrupted", "interrupted");
+    await gone(pid);
+    await waitFor(() => d.store.get(id)!.pgid === null, "the pgid to be cleared");
+    const sent = s.cp.batches(id).length;
+    await Bun.sleep(100);
+    expect(s.cp.batches(id).length).toBe(sent); // nothing more is sent
+    expect(d.outbox.count(id)).toBe(0);
+  });
+});
