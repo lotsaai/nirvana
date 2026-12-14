@@ -59,3 +59,9 @@ test("an abort kills the command's whole tree and reports it; this process's gro
   await until(() => !isAlive(Number(readFileSync(pidFile, "utf8").trim())));
   expect(isAlive(process.pid)).toBe(true);
 });
+
+test("spec.env reaches the bash tool's commands (the daemon puts its per-session marker there)", async () => {
+  const cwd = tmp();
+  const r = await createPiBashTool(cwd, { NIRVANA_SESSION_ID: "session-abc" }).execute("c", { command: "echo [$NIRVANA_SESSION_ID]" } as never, undefined, undefined, undefined as never);
+  expect((r.content[0] as { text: string }).text).toContain("[session-abc]");
+});

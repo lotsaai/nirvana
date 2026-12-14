@@ -147,6 +147,16 @@ describe("claude adapter", () => {
     expect(o.systemPrompt).toEqual({ type: "preset", preset: "claude_code" });
   });
 
+  test("spec.env reaches the CLI process (the daemon puts its per-session marker there, and the CLI's Bash tool inherits it)", async () => {
+    const fake = fakeQuery(await fixture("tool-completion"));
+    const run = createClaudeAdapter({ queryFn: fake.queryFn, oauthToken: () => undefined }).start(
+      { taskId: "t1", prompt: "x", env: { NIRVANA_SESSION_ID: "session-abc" } },
+      ws,
+    );
+    await collect(run);
+    expect(fake.calls[0]!.options.env!.NIRVANA_SESSION_ID).toBe("session-abc");
+  });
+
   test("the first prompt is delivered as a user message on the input stream", async () => {
     let first: SDKUserMessage | undefined;
     const msgs = await fixture("tool-completion");
