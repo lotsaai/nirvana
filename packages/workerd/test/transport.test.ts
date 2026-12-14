@@ -463,3 +463,17 @@ test("#7 result committed with the ack lost, then a reconnect => closed, not int
   expect(outboxCount(d, s.id)).toBe(0);
   expect(hooked).toEqual([]);
 });
+
+test("a batch frame never exceeds maxBatchBytes in UTF-8 bytes, non-ASCII payloads included", async () => {
+  const limit = 64 * 1024;
+  const { cp, d } = start({ timing: { maxBatchBytes: limit } });
+  const s = live(cp, d, { state: "running", opened: true });
+  // 3-byte characters: 3x as many bytes as UTF-16 units
+  for (let i = 1; i <= 120; i++) d.outbox.enqueue(s.id, "e", { i, text: "€".repeat(4000) });
+  d.transport.start();
+  await waitFor(() => sessionOf(d, s.id).ackedSeq === 120, "120 events acked");
+  const sizes = cp.batches(s.id).map((f) => Buffer.byteLength(JSON.stringify(f)));
+  expect(Math.max(...sizes)).toBeLessThanOrEqual(limit);
+  expect(cp.batches(s.id).length).toBeGreaterThan(5);
+  expect(cp.events.get(s.id)!.map((e) => e.seq)).toEqual(Array.from({ length: 120 }, (_, i) => i + 1));
+});

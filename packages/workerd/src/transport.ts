@@ -329,15 +329,19 @@ export function createTransport(opts: TransportOptions) {
       if (room <= 0 || c.ws.bufferedAmount > t.maxBufferedBytes) return;
       const page = outbox.page(sessionId, p.sent, Math.min(t.maxBatchEvents, room));
       if (page.length === 0) return;
+      // The limit is on the frame as sent: UTF-8 bytes of the whole text (envelope and commas included).
+      const head = `{"t":"session_events","session_id":"${sessionId}","lease_id":"${s.leaseId}","events":[`;
+      const tailText = "]}";
       const encoded: string[] = [];
-      let bytes = 0;
+      let bytes = Buffer.byteLength(head) + tailText.length;
       for (const e of page) {
         const text = JSON.stringify(e);
-        if (encoded.length > 0 && bytes + text.length > t.maxBatchBytes) break; // an event fits one batch by the enqueue bound
+        const add = Buffer.byteLength(text) + (encoded.length > 0 ? 1 : 0);
+        if (encoded.length > 0 && bytes + add > t.maxBatchBytes) break; // an event fits one batch by the enqueue bound
         encoded.push(text);
-        bytes += text.length;
+        bytes += add;
       }
-      const frame = `{"t":"session_events","session_id":"${sessionId}","lease_id":"${s.leaseId}","events":[${encoded.join(",")}]}`;
+      const frame = head + encoded.join(",") + tailText;
       if (!rawSend(c, frame)) {
         p.sent = p.acked; // a send that throws rewinds: whatever was lost is sent again
         p.fifo = [];
