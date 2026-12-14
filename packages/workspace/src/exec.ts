@@ -112,11 +112,7 @@ export async function run(
   }, timeoutMs);
 
   try {
-    const [out, err, code] = await Promise.all([
-      collect(proc.stdout, max, outCtl),
-      collect(proc.stderr, max, errCtl),
-      proc.exited,
-    ]);
+    const [out, err, code] = await Promise.all([collect(proc.stdout, max, outCtl), collect(proc.stderr, max, errCtl), proc.exited]);
     return {
       code,
       stdout: out.text,
@@ -152,7 +148,9 @@ export async function runChecked(
     throw new Error(`${argv.join(" ")} failed (exit ${r.code}${r.timedOut ? ", timed out" : ""}): ${r.stderr.trim() || r.stdout.trim()}`);
   }
   if (opts.requireCompleteOutput && r.stdoutTruncated) {
-    throw new Error(`${argv.join(" ")}: output was truncated at ${opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES} bytes; refusing to use partial output`);
+    throw new Error(
+      `${argv.join(" ")}: output was truncated at ${opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES} bytes; refusing to use partial output`,
+    );
   }
   return r.stdout;
 }

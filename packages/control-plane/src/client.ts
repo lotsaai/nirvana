@@ -18,8 +18,7 @@ export class AdminClient {
       if (p.data.t === "res") {
         this.pending.get(p.data.rid)?.resolve(p.data as Res);
         this.pending.delete(p.data.rid);
-      }
-      else for (const l of this.listeners) l(p.data);
+      } else for (const l of this.listeners) l(p.data);
     });
     ws.addEventListener("close", (e) => {
       this.closed = { code: e.code, reason: e.reason };

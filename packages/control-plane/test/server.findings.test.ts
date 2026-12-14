@@ -14,7 +14,14 @@ function clock(start = 1_000_000) {
   let t = start;
   return Object.assign(() => t, { advance: (ms: number) => void (t += ms) });
 }
-const stored = (sid: string) => h.db.select().from(events).where(eq(events.sessionId, sid)).all().map((e) => e.seq).sort((a, b) => a - b);
+const stored = (sid: string) =>
+  h.db
+    .select()
+    .from(events)
+    .where(eq(events.sessionId, sid))
+    .all()
+    .map((e) => e.seq)
+    .sort((a, b) => a - b);
 const ev = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => ({ seq: a + i }));
 const waitFor = async (what: string, ok: () => boolean) => {
   const end = Date.now() + 10_000;

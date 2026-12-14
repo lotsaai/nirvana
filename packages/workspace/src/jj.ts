@@ -57,7 +57,10 @@ async function withHubLock<T>(hub: string, staleMs: number, fn: () => Promise<T>
         break;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-        const age = await stat(lockDir).then((s) => Date.now() - s.mtimeMs, () => 0);
+        const age = await stat(lockDir).then(
+          (s) => Date.now() - s.mtimeMs,
+          () => 0,
+        );
         if (age > staleMs) await rm(lockDir, { recursive: true, force: true }); // holder died
         else if (Date.now() > deadline) throw new Error(`timed out waiting for hub lock ${lockDir}`);
         else await Bun.sleep(25);
@@ -77,7 +80,11 @@ async function withHubLock<T>(hub: string, staleMs: number, fn: () => Promise<T>
   }
 }
 
-const lines = (s: string) => s.split("\n").map((l) => l.trim()).filter(Boolean);
+const lines = (s: string) =>
+  s
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
 
 /**
  * jj-first workspace driver. One jj repo ("hub") per source repo, backed by the bare mirror
@@ -90,8 +97,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
   const configPath = join(root, ".jj-config.toml");
 
   /** jj config comes only from a driver-owned empty file, never the user's; identity is fixed so jj never warns. */
-  const jjEnv = () =>
-    safeEnv({ JJ_CONFIG: configPath, JJ_USER, JJ_EMAIL, GIT_TERMINAL_PROMPT: "0" });
+  const jjEnv = () => safeEnv({ JJ_CONFIG: configPath, JJ_USER, JJ_EMAIL, GIT_TERMINAL_PROMPT: "0" });
   const jjArgs = (args: string[]) => ["jj", "--no-pager", "--color=never", ...args];
   const jj = (args: string[], cwd: string) => run(jjArgs(args), cwd, jjEnv());
   const jjChecked = (args: string[], cwd: string, o?: RunOptions) => runChecked(jjArgs(args), cwd, jjEnv(), o);
@@ -148,7 +154,11 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
     // A conflicted bookmark (git moved the branch while an export was blocked) has no single tip to trust. Use jj's own
     // flag: a deletion-versus-commit conflict shows a single target, so counting targets misses it.
     const conflicted = lines(
-      await jjChecked(["bookmark", "list", "-T", 'if(remote, "", if(conflict, "C\\n", ""))', `exact:${JSON.stringify(ws.branch)}`], ws.path, LISTING),
+      await jjChecked(
+        ["bookmark", "list", "-T", 'if(remote, "", if(conflict, "C\\n", ""))', `exact:${JSON.stringify(ws.branch)}`],
+        ws.path,
+        LISTING,
+      ),
     );
     if (conflicted.length > 0) {
       const targets = await jjLines(bookmarkRevset(ws.branch), ws.path);
@@ -167,7 +177,8 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
       const marks = await jjLines(bookmarkRevset(ws.branch), ws.path);
       if (marks.length <= 1 && marks[0] !== tip) {
         // Fast-forward only: a bookmark that is not an ancestor of the tip is left alone (destroy will then refuse).
-        const forward = marks.length === 0 || (await jjLines(`${bookmarkRevset(ws.branch)} & ::${commitRevset(tip)}`, ws.path)).length === 1;
+        const forward =
+          marks.length === 0 || (await jjLines(`${bookmarkRevset(ws.branch)} & ::${commitRevset(tip)}`, ws.path)).length === 1;
         if (forward) {
           await jjChecked(["bookmark", "set", ws.branch, "-r", commitRevset(tip)], ws.path);
           await exportAndVerify(ws.path, ws.repoPath, ws.branch, tip);
@@ -279,7 +290,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         await assertWorktreeClean(ws.taskId, ws.path, [".jj"]);
         await jjChecked(["st"], ws.path); // snapshot; imports raw git commits and HEAD
         // jj sees edits to skip-worktree / assume-unchanged files that git status cannot.
-        if ((await jjLines("@", ws.path, "empty ++ \"\\n\""))[0] !== "true") {
+        if ((await jjLines("@", ws.path, 'empty ++ "\\n"'))[0] !== "true") {
           throw new Error(`workspace ${ws.taskId}: the jj working-copy commit has changes; commit or discard them (discardChanges: true)`);
         }
         await checkpoint(ws);

@@ -58,9 +58,10 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
       if (present && !dopts.discardChanges) {
         await assertWorktreeClean(ws.taskId, ws.path);
         // Removing the worktree drops its HEAD and reflog. Commits only reachable from there would be orphaned.
-        const reachable = (await refSha(ws.repoPath, branchRef)) !== undefined
-          ? await git(["merge-base", "--is-ancestor", "HEAD", branchRef], ws.path)
-          : undefined;
+        const reachable =
+          (await refSha(ws.repoPath, branchRef)) !== undefined
+            ? await git(["merge-base", "--is-ancestor", "HEAD", branchRef], ws.path)
+            : undefined;
         if (reachable?.timedOut) throw new Error("git merge-base --is-ancestor timed out");
         if (!reachable || reachable.code === 1) {
           throw new Error(

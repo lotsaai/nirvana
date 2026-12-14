@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
-  ADMIN_FRAME_TYPES, AdminFrame, HelloFrame, MAX_BATCH_EVENTS, MAX_STRING_BYTES, ServerFrame, WORKER_FRAME_TYPES,
-  WorkerFrame, newId,
+  ADMIN_FRAME_TYPES,
+  AdminFrame,
+  HelloFrame,
+  MAX_BATCH_EVENTS,
+  MAX_STRING_BYTES,
+  ServerFrame,
+  WORKER_FRAME_TYPES,
+  WorkerFrame,
+  newId,
 } from "../src/index.ts";
 
 const ev = (seq: number, payload: unknown = { i: seq }) => ({ seq, ts: "t", type: "msg", payload });
@@ -31,7 +38,12 @@ describe("worker frames", () => {
     ok(WorkerFrame, { t: "decline", task_id: T, reason: "workspace retained" });
     ok(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1), ev(2)] });
     ok(WorkerFrame, {
-      t: "session_open", rid: newId(), session_id: S, task_id: T, lease_id: L, runner: "pi",
+      t: "session_open",
+      rid: newId(),
+      session_id: S,
+      task_id: T,
+      lease_id: L,
+      runner: "pi",
       workspace: { driver: "jj", path: "/p", branch: "agent/x", repoPath: "/r", baseSha: "a".repeat(40), baseRef: "main", hubPath: "/h" },
     });
     ok(WorkerFrame, { t: "session_open", rid: newId(), session_id: S, task_id: T, lease_id: L, runner: "pi", workspace: null });
@@ -44,9 +56,17 @@ describe("worker frames", () => {
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [] });
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(0)] });
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [{ ...ev(1), seq: 1.5 }] });
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [{ seq: 1, ts: "t", type: "" , payload: 1 }] });
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [{ seq: 1, ts: "t", type: "", payload: 1 }] });
     bad(WorkerFrame, { t: "session_open", rid: newId(), session_id: S, task_id: T, lease_id: L, runner: "any", workspace: null });
-    bad(WorkerFrame, { t: "session_open", rid: newId(), session_id: S, task_id: T, lease_id: L, runner: "pi", workspace: { driver: "jj" } });
+    bad(WorkerFrame, {
+      t: "session_open",
+      rid: newId(),
+      session_id: S,
+      task_id: T,
+      lease_id: L,
+      runner: "pi",
+      workspace: { driver: "jj" },
+    });
   });
   test("ids must be lowercase UUID v7", () => {
     const v4 = crypto.randomUUID();
@@ -75,7 +95,17 @@ describe("admin frames", () => {
   const T = newId();
   test("valid", () => {
     ok(AdminFrame, { t: "task.create", rid: newId(), title: "t", prompt: "p", repo: "/r" });
-    ok(AdminFrame, { t: "task.create", rid: newId(), id: newId(), title: "t", prompt: "p", repo: "/r", base_ref: "refs/heads/dev", required_tags: ["a"], runner: "any" });
+    ok(AdminFrame, {
+      t: "task.create",
+      rid: newId(),
+      id: newId(),
+      title: "t",
+      prompt: "p",
+      repo: "/r",
+      base_ref: "refs/heads/dev",
+      required_tags: ["a"],
+      runner: "any",
+    });
     ok(AdminFrame, { t: "task.get", rid: newId(), task_id: T });
     ok(AdminFrame, { t: "task.list", rid: newId(), status: "queued", limit: 10 });
     ok(AdminFrame, { t: "task.cancel", rid: newId(), task_id: T });

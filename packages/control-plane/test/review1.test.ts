@@ -14,8 +14,16 @@ import { startHarness, type Harness } from "./utils/index.ts";
 
 let h: Harness;
 afterEach(async () => h?.stop());
-const ev = (a: number, b: number, type = "msg"): InEvent[] => Array.from({ length: b - a + 1 }, (_, i) => ({ seq: a + i, ts: "t", type, payload: { i: a + i } }));
-const seqsOf = (sid: string) => h.db.select().from(events).where(eq(events.sessionId, sid)).all().map((e) => e.seq).sort((a, b) => a - b);
+const ev = (a: number, b: number, type = "msg"): InEvent[] =>
+  Array.from({ length: b - a + 1 }, (_, i) => ({ seq: a + i, ts: "t", type, payload: { i: a + i } }));
+const seqsOf = (sid: string) =>
+  h.db
+    .select()
+    .from(events)
+    .where(eq(events.sessionId, sid))
+    .all()
+    .map((e) => e.seq)
+    .sort((a, b) => a - b);
 
 async function running(o: Parameters<typeof startHarness>[0] = {}) {
   h = await startHarness(o);
@@ -35,7 +43,10 @@ describe("#1 a null payload cannot wedge a session", () => {
     worker.send({ t: "session_events", session_id: sid, lease_id: lease, events: [{ seq: 1, ts: "t", type: "msg" }] });
     expect(await worker.next((f) => f.t === "nack" || f.t === "error", "nack")).toMatchObject({ t: "nack", reason: "bad_frame" });
     expect(seqsOf(sid)).toEqual([]);
-    expect(await worker.events(sid, lease, [{ seq: 1 }, { seq: 2, payload: 0 }, { seq: 3, payload: false }])).toMatchObject({ t: "ack", seq: 3 });
+    expect(await worker.events(sid, lease, [{ seq: 1 }, { seq: 2, payload: 0 }, { seq: 3, payload: false }])).toMatchObject({
+      t: "ack",
+      seq: 3,
+    });
   });
 });
 
@@ -74,7 +85,11 @@ describe("#3 transcript pages stay on one session", () => {
     const c1 = await a.worker.claim(taskId);
     const s1 = newId();
     await a.worker.open({ task_id: taskId, lease_id: c1.lease_id as string, session_id: s1 });
-    await a.worker.events(s1, c1.lease_id as string, [1, 2, 3, 4, 5].map((seq) => ({ seq })));
+    await a.worker.events(
+      s1,
+      c1.lease_id as string,
+      [1, 2, 3, 4, 5].map((seq) => ({ seq })),
+    );
     const seen: number[] = [];
     const sessionsSeen = new Set<string>();
     let first = true;
@@ -116,14 +131,21 @@ describe("#5 session_open runner", () => {
     const pinned = addTask(db, { runner: "pi", requiredTags: [] });
     const anyT = addTask(db, { runner: "any", requiredTags: [] });
     const lease = (t: string) => (claim(db, { taskId: t, workerId: w, ttlMs: 1000, now: at(0) }) as any).leaseId as string;
-    const open = (t: string, l: string, runner: "claude" | "pi") => openSession(db, { sessionId: newId(), taskId: t, workerId: w, leaseId: l, runner, now: at(1) });
+    const open = (t: string, l: string, runner: "claude" | "pi") =>
+      openSession(db, { sessionId: newId(), taskId: t, workerId: w, leaseId: l, runner, now: at(1) });
     // a claude-only worker cannot claim a pi task, so give it pi to claim, then lie about the runner
-    db.update(workers).set({ runners: ["claude", "pi"] }).where(eq(workers.id, w)).run();
+    db.update(workers)
+      .set({ runners: ["claude", "pi"] })
+      .where(eq(workers.id, w))
+      .run();
     const lp = lease(pinned);
     expect(open(pinned, lp, "claude")).toMatchObject({ ok: false, reason: "bad_request" });
     expect(db.select().from(sessions).all()).toEqual([]);
     expect(open(pinned, lp, "pi")).toMatchObject({ ok: true });
-    db.update(workers).set({ runners: ["claude"] }).where(eq(workers.id, w)).run();
+    db.update(workers)
+      .set({ runners: ["claude"] })
+      .where(eq(workers.id, w))
+      .run();
     const la = lease(anyT);
     expect(open(anyT, la, "pi")).toMatchObject({ ok: false, reason: "bad_request" });
     expect(open(anyT, la, "claude")).toMatchObject({ ok: true });
@@ -147,7 +169,10 @@ describe("#6/#7 AdminClient", () => {
     const inflight = c.request({ t: "task.list" });
     c.close();
     // either the reply won the race or the close rejected it; it must settle
-    await inflight.then(() => {}, (e) => expect(String(e)).toMatch(/closed/));
+    await inflight.then(
+      () => {},
+      (e) => expect(String(e)).toMatch(/closed/),
+    );
     expect((c as any).pending.size).toBe(0);
   });
 });
@@ -189,8 +214,14 @@ describe("#10 admin token length", () => {
   });
   test("main exits 1 with a clear message", async () => {
     const p = Bun.spawn(["bun", join(import.meta.dir, "../src/main.ts")], {
-      env: { PATH: process.env.PATH!, NIRVANA_ADMIN_TOKEN: "a".repeat(257), NIRVANA_PORT: "0", NIRVANA_DATA_DIR: mkdtempSync(join(tmpdir(), "nirvana-tok-")) },
-      stdout: "pipe", stderr: "pipe",
+      env: {
+        PATH: process.env.PATH!,
+        NIRVANA_ADMIN_TOKEN: "a".repeat(257),
+        NIRVANA_PORT: "0",
+        NIRVANA_DATA_DIR: mkdtempSync(join(tmpdir(), "nirvana-tok-")),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
     });
     expect(await p.exited).toBe(1);
     expect(await new Response(p.stderr).text()).toContain("at most 256");

@@ -16,7 +16,12 @@ interface ChildArgs {
 }
 
 const args = decodeArgs<ChildArgs>(process.argv[2]!);
-const adapter = createClaudeAdapter({ model: args.model, stderr: (d) => { if (process.env.NIRVANA_IT_STDERR) process.stderr.write(`[claude stderr] ${d}`); } });
+const adapter = createClaudeAdapter({
+  model: args.model,
+  stderr: (d) => {
+    if (process.env.NIRVANA_IT_STDERR) process.stderr.write(`[claude stderr] ${d}`);
+  },
+});
 const spec = { taskId: args.ws.taskId, prompt: args.prompt };
 const r = args.mode === "resume" ? adapter.resume(args.handle!, spec, args.ws, { prompt: args.prompt }) : adapter.start(spec, args.ws);
 for await (const e of r.events) {

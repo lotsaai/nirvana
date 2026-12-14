@@ -65,9 +65,7 @@ export interface ResultEnvelope {
   question?: { questionId: string; text: string; options?: string[] };
 }
 
-export type ResumeInput =
-  | { answer: { questionId: string; text: string } }
-  | { prompt: string };
+export type ResumeInput = { answer: { questionId: string; text: string } } | { prompt: string };
 
 export interface AgentRun {
   /** Single-consumer stream; ends after the "settled" event. */

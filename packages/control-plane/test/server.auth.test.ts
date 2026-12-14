@@ -83,7 +83,10 @@ describe("auth", () => {
 
   test("a revoked-looking state: a worker row without a token hash can never log in", async () => {
     h = await startHarness();
-    h.db.insert(workers).values({ id: newId(), host: "h", capacity: { slots: 1 } }).run();
+    h.db
+      .insert(workers)
+      .values({ id: newId(), host: "h", capacity: { slots: 1 } })
+      .run();
     const w = await FakeWorker.open(h.url, { token: "" });
     await w.whenClosed();
     expect(w.closed!.code).toBe(4401);

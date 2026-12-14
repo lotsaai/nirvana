@@ -13,7 +13,14 @@ function clock(start = 1_000_000) {
   return Object.assign(() => t, { advance: (ms: number) => void (t += ms) });
 }
 const statusOf = (id: string) => h.db.select().from(tasks).where(eq(tasks.id, id)).get()!.status;
-const stored = (sid: string) => h.db.select().from(events).where(eq(events.sessionId, sid)).all().map((e) => e.seq).sort((a, b) => a - b);
+const stored = (sid: string) =>
+  h.db
+    .select()
+    .from(events)
+    .where(eq(events.sessionId, sid))
+    .all()
+    .map((e) => e.seq)
+    .sort((a, b) => a - b);
 
 describe("claim", () => {
   test("8 WebSocket clients claim one task at once: exactly one ok, in every round", async () => {
@@ -70,12 +77,18 @@ describe("the whole path", () => {
     expect(mid).toMatchObject({ ok: true, session_id: sid, status: "running", last_seq: 3 });
     expect((mid.events as any[]).map((e) => e.seq)).toEqual([1, 2, 3]);
 
-    expect(await worker.events(sid, c.lease_id as string, [{ seq: 4, type: "result", payload: { status: "completed", summary: "s" } }])).toMatchObject({ t: "ack", seq: 4 });
+    expect(
+      await worker.events(sid, c.lease_id as string, [{ seq: 4, type: "result", payload: { status: "completed", summary: "s" } }]),
+    ).toMatchObject({ t: "ack", seq: 4 });
     const after = await h.admin.request({ t: "transcript.read", session_id: sid });
     expect(after).toMatchObject({ status: "completed", last_seq: 4 });
     expect((after.events as any[]).map((e) => e.type)).toEqual(["msg", "msg", "msg", "result"]);
     const g = await h.admin.request({ t: "task.get", task_id: taskId });
-    expect(g).toMatchObject({ task: { status: "done" }, active_lease: null, session: { id: sid, status: "completed", result: { status: "completed" } } });
+    expect(g).toMatchObject({
+      task: { status: "done" },
+      active_lease: null,
+      session: { id: sid, status: "completed", result: { status: "completed" } },
+    });
     expect((g.leases as any[])[0]).toMatchObject({ release_reason: "completed" });
   });
 });
@@ -256,7 +269,11 @@ describe("transcript.follow", () => {
     let end!: (f: any) => void;
     const ended = new Promise<any>((r) => (end = r));
     h.admin.onFrame((f) => (f.t === "event" ? got.push(f.seq as number) : f.t === "follow_end" && end(f)));
-    expect(await h.admin.request({ t: "transcript.follow", task_id: taskId, after_seq: 0 })).toMatchObject({ ok: true, session_id: sid, status: "running" });
+    expect(await h.admin.request({ t: "transcript.follow", task_id: taskId, after_seq: 0 })).toMatchObject({
+      ok: true,
+      session_id: sid,
+      status: "running",
+    });
     await worker.events(sid, lease, [{ seq: 3 }, { seq: 4 }]);
     await worker.events(sid, lease, [{ seq: 5, type: "result", payload: { status: "failed" } }]);
     expect(await ended).toMatchObject({ session_id: sid, reason: "failed" });
@@ -378,9 +395,15 @@ describe("admin", () => {
     const id = newId();
     expect(await h.admin.request({ t: "task.create", id, title: "t", prompt: "p", repo: "r" })).toMatchObject({ ok: true, id });
     expect(await h.admin.request({ t: "task.create", id, title: "t", prompt: "p", repo: "r" })).toMatchObject({ ok: true, replay: true });
-    expect(await h.admin.request({ t: "task.create", id, title: "other", prompt: "p", repo: "r" })).toMatchObject({ ok: false, reason: "conflict" });
+    expect(await h.admin.request({ t: "task.create", id, title: "other", prompt: "p", repo: "r" })).toMatchObject({
+      ok: false,
+      reason: "conflict",
+    });
     for (const base_ref of ["main~1", "refs/heads/agent/x", "FETCH_HEAD"]) {
-      expect(await h.admin.request({ t: "task.create", title: "t", prompt: "p", repo: "r", base_ref })).toMatchObject({ ok: false, reason: "bad_frame" });
+      expect(await h.admin.request({ t: "task.create", title: "t", prompt: "p", repo: "r", base_ref })).toMatchObject({
+        ok: false,
+        reason: "bad_frame",
+      });
     }
     await h.createTask();
     await h.createTask();
@@ -396,7 +419,11 @@ describe("admin", () => {
   test("worker.add returns the token once and stores only its hash", async () => {
     h = await startHarness();
     const r = await h.admin.request({ t: "worker.add", tags: ["a"], runners: ["pi"], capacity: { slots: 3 } });
-    const row = h.db.select().from(workers).where(eq(workers.id, r.worker_id as string)).get()!;
+    const row = h.db
+      .select()
+      .from(workers)
+      .where(eq(workers.id, r.worker_id as string))
+      .get()!;
     expect(row.tokenHash).toMatch(/^[0-9a-f]{64}$/);
     expect(row.tokenHash).not.toBe(r.token);
     expect(JSON.stringify(row)).not.toContain(r.token as string);

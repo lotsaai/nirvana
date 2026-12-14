@@ -74,7 +74,9 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
 
   test("triage 6: a base commit fetched into the mirror with plain git after the hub exists resolves", async () => {
     const f = fresh();
-    await (await f.create()).path; // hub now exists and has imported the mirror's refs
+    await (
+      await f.create()
+    ).path; // hub now exists and has imported the mirror's refs
     const branch = `feat-${f.id}`;
     await git(seed, "checkout", "-q", "-b", branch);
     await writeFile(join(seed, `${branch}.txt`), "new base\n");
@@ -121,7 +123,9 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
 
   test("triage 5: create fails (and rolls back) when the exported ref is not what jj reported", async () => {
     const f = fresh();
-    await (await f.create(`${f.id}x`)).path; // hub exists
+    await (
+      await f.create(`${f.id}x`)
+    ).path; // hub exists
     const id = `${f.id}y`;
     const lock = join(mirror, "refs", "heads", "agent", `${id}.lock`);
     await mkdir(join(mirror, "refs", "heads", "agent"), { recursive: true });
@@ -163,7 +167,12 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
       expect(existsSync(ws.path)).toBe(false);
     } finally {
       await rm(join(cfgDir, "config.toml"), { force: true });
-      for (const [k, v] of [["JJ_USER", saved.u], ["JJ_EMAIL", saved.e], ["JJ_CONFIG", saved.c]] as const) if (v !== undefined) process.env[k] = v;
+      for (const [k, v] of [
+        ["JJ_USER", saved.u],
+        ["JJ_EMAIL", saved.e],
+        ["JJ_CONFIG", saved.c],
+      ] as const)
+        if (v !== undefined) process.env[k] = v;
     }
   });
 });
@@ -365,9 +374,20 @@ describe.skipIf(!!unsupported)("jj driver: destroy", () => {
   describe("refuses and keeps every file", () => {
     const cases: Array<[string, (ws: Workspace) => Promise<void>, RegExp]> = [
       ["a modified tracked file", (ws) => writeFile(join(ws.path, "README.md"), "edit\n"), /uncommitted, untracked or ignored/],
-      ["a staged-only file", async (ws) => { await writeFile(join(ws.path, "s.txt"), "s\n"); await git(ws.path, "add", "s.txt"); }, /uncommitted, untracked or ignored/],
+      [
+        "a staged-only file",
+        async (ws) => {
+          await writeFile(join(ws.path, "s.txt"), "s\n");
+          await git(ws.path, "add", "s.txt");
+        },
+        /uncommitted, untracked or ignored/,
+      ],
       ["an untracked file", (ws) => writeFile(join(ws.path, "u.txt"), "u\n"), /uncommitted, untracked or ignored/],
-      ["a large untracked file jj refuses to snapshot", (ws) => writeFile(join(ws.path, "big.bin"), Buffer.alloc(2 * 1024 * 1024, 1)), /big\.bin/],
+      [
+        "a large untracked file jj refuses to snapshot",
+        (ws) => writeFile(join(ws.path, "big.bin"), Buffer.alloc(2 * 1024 * 1024, 1)),
+        /big\.bin/,
+      ],
       ["an ignored-only file", (ws) => writeFile(join(ws.path, "local.ignored"), "secret\n"), /local\.ignored/],
     ];
     for (const [name, setup, re] of cases) {
@@ -387,7 +407,10 @@ describe.skipIf(!!unsupported)("jj driver: destroy", () => {
       const ws = await f.create();
       await commitFile(ws, "a.txt", "a");
       await commitFile(ws, "b.txt", "b");
-      for (const [file, flag] of [["a.txt", "--skip-worktree"], ["b.txt", "--assume-unchanged"]] as const) {
+      for (const [file, flag] of [
+        ["a.txt", "--skip-worktree"],
+        ["b.txt", "--assume-unchanged"],
+      ] as const) {
         await git(ws.path, "update-index", flag, file);
         await writeFile(join(ws.path, file), "hidden edit\n");
         expect(await git(ws.path, "status", "--porcelain")).toBe("");
@@ -462,7 +485,14 @@ describe.skipIf(!!unsupported)("jj driver: exec", () => {
 
   test("refuses handles that belong to the other driver", async () => {
     const f = fresh();
-    const alien = { driver: "worktree", taskId: "x", path: "/tmp/x", branch: "agent/x", repoPath: mirror, baseSha: "0".repeat(40) } as const;
+    const alien = {
+      driver: "worktree",
+      taskId: "x",
+      path: "/tmp/x",
+      branch: "agent/x",
+      repoPath: mirror,
+      baseSha: "0".repeat(40),
+    } as const;
     await expect(f.driver.destroy(alien)).rejects.toThrow(/cannot destroy a worktree workspace/);
     await expect(f.driver.checkpoint(alien)).rejects.toThrow(/cannot checkpoint a worktree workspace/);
   });
@@ -534,7 +564,11 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     const script = join(import.meta.dir, "fixtures", "create-one.ts");
     // Child holds the lock for 1.5s (5x the stale threshold) while initializing.
     const child = run([process.execPath, script, f.root, mirror, `${f.id}-c`, "300", "1500"], home.dir, safeEnv(), { timeoutMs: 60_000 });
-    const lockDir = () => readdir(join(f.root, ".hub")).then((e) => e.some((n) => n.endsWith(".lock")), () => false);
+    const lockDir = () =>
+      readdir(join(f.root, ".hub")).then(
+        (e) => e.some((n) => n.endsWith(".lock")),
+        () => false,
+      );
     while (!(await lockDir())) await Bun.sleep(10);
     let inits = 0;
     const mine = createJjDriver({ root: f.root, lockStaleMs: 300, beforeHubInit: () => void inits++ });

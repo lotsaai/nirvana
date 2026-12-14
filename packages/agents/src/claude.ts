@@ -134,7 +134,10 @@ export function mapClaudeMessage(msg: SDKMessage, state: ClaudeMapperState): Age
 
   if (m.type === "assistant") {
     const blocks: any[] = Array.isArray(m.message?.content) ? m.message.content : [];
-    const text = blocks.filter((b) => b.type === "text").map((b) => b.text).join("");
+    const text = blocks
+      .filter((b) => b.type === "text")
+      .map((b) => b.text)
+      .join("");
     if (text.trim()) out.push({ type: "assistant_text", text });
     for (const b of blocks) {
       if (b.type === "tool_use") out.push({ type: "tool_call", callId: b.id, name: b.name, input: b.input });
@@ -168,26 +171,41 @@ export type RunOutcome = { kind: "ended" } | { kind: "aborted" } | { kind: "erro
 export function finishClaudeRun(state: ClaudeMapperState, outcome: RunOutcome): AgentEvent[] {
   if (outcome.kind === "aborted") return [{ type: "settled", status: "aborted", summary: "aborted" }];
   if (outcome.kind === "error") {
-    return [{ type: "error", message: outcome.message }, { type: "settled", status: "failed", summary: outcome.message }];
+    return [
+      { type: "error", message: outcome.message },
+      { type: "settled", status: "failed", summary: outcome.message },
+    ];
   }
   const r = state.lastResult as any;
   if (!r) {
     const message = "Claude session ended without a result";
-    return [{ type: "error", message }, { type: "settled", status: "failed", summary: message }];
+    return [
+      { type: "error", message },
+      { type: "settled", status: "failed", summary: message },
+    ];
   }
   if (r.subtype === "success" && r.stop_reason === "tool_deferred" && r.deferred_tool_use) {
     const d = r.deferred_tool_use;
     if ((QUESTION_TOOLS as readonly string[]).includes(d.name)) {
       const q = questionFromToolUse(d.id, d.input);
-      return [{ type: "question", ...q }, { type: "settled", status: "waiting", summary: q.text }];
+      return [
+        { type: "question", ...q },
+        { type: "settled", status: "waiting", summary: q.text },
+      ];
     }
     const message = `tool call deferred unexpectedly: ${d.name}`;
-    return [{ type: "error", message }, { type: "settled", status: "failed", summary: message }];
+    return [
+      { type: "error", message },
+      { type: "settled", status: "failed", summary: message },
+    ];
   }
   if (r.subtype !== "success" || r.is_error) {
     const errs: string[] = Array.isArray(r.errors) && r.errors.length ? r.errors : [];
     const message = errs.length ? errs.join("; ") : r.subtype !== "success" ? r.subtype : String(r.result || "error result");
-    return [{ type: "error", message }, { type: "settled", status: "failed", summary: message }];
+    return [
+      { type: "error", message },
+      { type: "settled", status: "failed", summary: message },
+    ];
   }
   return [{ type: "settled", status: "completed", summary: String(r.result ?? "") }];
 }
@@ -263,7 +281,8 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
     const emit = (event: AgentEvent) => {
       if (settled) return;
       events.push({ seq: ++seq, ts: new Date().toISOString(), event });
-      if (event.type === "question") question = { questionId: event.questionId, text: event.text, ...(event.options ? { options: event.options } : {}) };
+      if (event.type === "question")
+        question = { questionId: event.questionId, text: event.text, ...(event.options ? { options: event.options } : {}) };
       if (event.type === "settled") {
         settled = true;
         finalStatus = event.status;
@@ -319,7 +338,13 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
 
     // The first user message goes on the input stream before the run is returned, so a steer() made right after
     // start() can never overtake the task prompt. (An answer resume has none: the deferred tool call is the input.)
-    const first = !resume ? spec.prompt : resume.input && "prompt" in resume.input ? resume.input.prompt : answer ? undefined : DEFAULT_CONTINUE;
+    const first = !resume
+      ? spec.prompt
+      : resume.input && "prompt" in resume.input
+        ? resume.input.prompt
+        : answer
+          ? undefined
+          : DEFAULT_CONTINUE;
     if (first !== undefined) input.push(userMessage(first));
 
     const run = async () => {
@@ -327,7 +352,8 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
       if (abortRequested || settled) return;
       if (resume) {
         const h = resume.handle;
-        if (h.agent !== "claude" || !h.sessionId) return finish({ kind: "error", message: `not a resumable claude handle: ${JSON.stringify(h)}` });
+        if (h.agent !== "claude" || !h.sessionId)
+          return finish({ kind: "error", message: `not a resumable claude handle: ${JSON.stringify(h)}` });
         if (typeof h.cwd === "string" && h.cwd !== ws.path) {
           return finish({ kind: "error", message: `handle cwd ${h.cwd} does not match workspace ${ws.path}` });
         }

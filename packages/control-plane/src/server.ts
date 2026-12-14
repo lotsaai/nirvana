@@ -3,11 +3,32 @@ import type { ServerWebSocket } from "bun";
 import { and, asc, count, eq, isNull } from "drizzle-orm";
 import { leases, tasks, workers } from "@nirvana/db";
 import {
-  ADMIN_FRAME_TYPES, AdminFrame, CLOSE, HelloFrame, MAX_FRAME_BYTES, MAX_TOKEN_CHARS, WORKER_FRAME_TYPES, WorkerFrame, isUuidV7, newId,
+  ADMIN_FRAME_TYPES,
+  AdminFrame,
+  CLOSE,
+  HelloFrame,
+  MAX_FRAME_BYTES,
+  MAX_TOKEN_CHARS,
+  WORKER_FRAME_TYPES,
+  WorkerFrame,
+  isUuidV7,
+  newId,
 } from "@nirvana/protocol";
 import {
-  cancel, claim, createTask, cursorsFor, getSession, getTask, ingestEvents, liveLeasesFor, listTasks, openSession, readTranscript,
-  renew, sessionForTask, sweep,
+  cancel,
+  claim,
+  createTask,
+  cursorsFor,
+  getSession,
+  getTask,
+  ingestEvents,
+  liveLeasesFor,
+  listTasks,
+  openSession,
+  readTranscript,
+  renew,
+  sessionForTask,
+  sweep,
 } from "./index.ts";
 import type { Clock, Db, Fail } from "./types.ts";
 
@@ -155,12 +176,7 @@ export function createControlServer(opts: ServerOptions) {
    */
   function dispatch(): void {
     const t = now();
-    const queued = db
-      .select()
-      .from(tasks)
-      .where(eq(tasks.status, "queued"))
-      .orderBy(asc(tasks.createdAt), asc(tasks.id))
-      .all();
+    const queued = db.select().from(tasks).where(eq(tasks.status, "queued")).orderBy(asc(tasks.createdAt), asc(tasks.id)).all();
     const queuedIds = new Set(queued.map((q) => q.id));
     for (const key of offered.keys()) if (!queuedIds.has(key.split("\n")[0]!)) offered.delete(key);
     if (!queued.length) return;
@@ -215,7 +231,11 @@ export function createControlServer(opts: ServerOptions) {
       send(c, { t: "hello_ok", role: "admin" });
       return;
     }
-    const w = db.select().from(workers).where(eq(workers.tokenHash, sha256hex(h.token))).get();
+    const w = db
+      .select()
+      .from(workers)
+      .where(eq(workers.tokenHash, sha256hex(h.token)))
+      .get();
     if (!w) return void c.ws!.close(CLOSE.AUTH, "auth");
     c.role = "worker";
     c.workerId = w.id;
@@ -249,7 +269,11 @@ export function createControlServer(opts: ServerOptions) {
   // ---- frame parsing shared by both roles
 
   const issue = (e: { issues: { path: PropertyKey[]; message: string }[] }) =>
-    e.issues.slice(0, 1).map((i) => `${i.path.join(".") || "frame"}: ${i.message}`).join("").slice(0, 300);
+    e.issues
+      .slice(0, 1)
+      .map((i) => `${i.path.join(".") || "frame"}: ${i.message}`)
+      .join("")
+      .slice(0, 300);
 
   function badFrame(c: Conn, raw: unknown, detail: string): void {
     const o = (raw ?? {}) as { rid?: unknown; session_id?: unknown; t?: unknown };
@@ -287,7 +311,13 @@ export function createControlServer(opts: ServerOptions) {
       }
       case "session_open": {
         const r = openSession(db, {
-          sessionId: f.session_id, taskId: f.task_id, workerId, leaseId: f.lease_id, runner: f.runner, workspace: f.workspace, now,
+          sessionId: f.session_id,
+          taskId: f.task_id,
+          workerId,
+          leaseId: f.lease_id,
+          runner: f.runner,
+          workspace: f.workspace,
+          now,
         });
         return void (r.ok ? res(c, f.rid, { replay: r.replay === true }) : failOf(c, f.rid, r));
       }
@@ -325,7 +355,9 @@ export function createControlServer(opts: ServerOptions) {
       case "task.create": {
         const r = createTask(db, {
           ...(f.id === undefined ? {} : { id: f.id }),
-          title: f.title, prompt: f.prompt, repo: f.repo,
+          title: f.title,
+          prompt: f.prompt,
+          repo: f.repo,
           ...(f.base_ref === undefined ? {} : { baseRef: f.base_ref }),
           ...(f.required_tags === undefined ? {} : { requiredTags: f.required_tags }),
           ...(f.runner === undefined ? {} : { runner: f.runner }),
@@ -344,7 +376,15 @@ export function createControlServer(opts: ServerOptions) {
           task: taskView(g.task),
           active_lease: g.activeLease ? leaseView(g.activeLease) : null,
           leases: g.leases.map(leaseView),
-          session: s && { id: s.id, status: s.status, last_event_seq: s.lastEventSeq, worker_id: s.workerId, runner: s.runner, workspace: s.workspace, result: s.result },
+          session: s && {
+            id: s.id,
+            status: s.status,
+            last_event_seq: s.lastEventSeq,
+            worker_id: s.workerId,
+            runner: s.runner,
+            workspace: s.workspace,
+            result: s.result,
+          },
           declines: [...(declines.get(f.task_id) ?? [])].map(([worker_id, reason]) => ({ worker_id, reason })),
         });
         return;
@@ -357,7 +397,10 @@ export function createControlServer(opts: ServerOptions) {
           ...(f.after === undefined ? {} : { after: { createdAt: f.after.created_at, id: f.after.id } }),
         });
         const last = rows.at(-1);
-        res(c, f.rid, { tasks: rows.map(taskView), next: rows.length === limit && last ? { created_at: last.createdAt, id: last.id } : null });
+        res(c, f.rid, {
+          tasks: rows.map(taskView),
+          next: rows.length === limit && last ? { created_at: last.createdAt, id: last.id } : null,
+        });
         return;
       }
       case "task.cancel": {

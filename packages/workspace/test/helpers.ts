@@ -32,14 +32,26 @@ export async function isolateHome(): Promise<{ dir: string; restore: () => Promi
 let jjConfigPath = "/dev/null";
 
 export const git = async (cwd: string, ...args: string[]) =>
-  (await runChecked(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], cwd, safeEnv({ GIT_TERMINAL_PROMPT: "0" }))).trim();
+  (
+    await runChecked(
+      ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+      cwd,
+      safeEnv({ GIT_TERMINAL_PROMPT: "0" }),
+    )
+  ).trim();
 
 export const gitRun = (cwd: string, ...args: string[]) =>
   run(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], cwd, safeEnv({ GIT_TERMINAL_PROMPT: "0" }));
 
 /** jj with the same isolation the driver applies, for tests that act as the agent. */
 export const jj = async (cwd: string, ...args: string[]) =>
-  (await runChecked(["jj", "--no-pager", "--color=never", ...args], cwd, safeEnv({ JJ_CONFIG: jjConfigPath, JJ_USER: "t", JJ_EMAIL: "t@t" }))).trim();
+  (
+    await runChecked(
+      ["jj", "--no-pager", "--color=never", ...args],
+      cwd,
+      safeEnv({ JJ_CONFIG: jjConfigPath, JJ_USER: "t", JJ_EMAIL: "t@t" }),
+    )
+  ).trim();
 
 /** A seed repo with one commit on main, and a bare mirror clone of it. Returns both paths. */
 export async function makeRepos(dir: string): Promise<{ seed: string; mirror: string }> {

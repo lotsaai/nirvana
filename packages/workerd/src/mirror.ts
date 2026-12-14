@@ -10,12 +10,7 @@ import { git, gitChecked, LISTING } from "./git.ts";
  * the daemon's own namespace (a branch named `agent` upstream would make every `agent/<task-id>` uncreatable) and
  * a forced fetch must never touch them. `refs/jj/*` is not matched either, so prune leaves the jj driver's refs alone.
  */
-export const MIRROR_REFSPECS = [
-  "+refs/heads/*:refs/heads/*",
-  "^refs/heads/agent",
-  "^refs/heads/agent/*",
-  "+refs/tags/*:refs/tags/*",
-];
+export const MIRROR_REFSPECS = ["+refs/heads/*:refs/heads/*", "^refs/heads/agent", "^refs/heads/agent/*", "+refs/tags/*:refs/tags/*"];
 
 /**
  * A local path becomes absolute (against the daemon's working directory): git resolves a relative remote url against

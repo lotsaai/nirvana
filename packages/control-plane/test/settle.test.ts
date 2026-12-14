@@ -12,15 +12,23 @@ function withSession(committed = 3) {
   const t = addTask(db);
   const { leaseId } = claim(db, { taskId: t, workerId: w, ttlMs: 1000, now: at(0) }) as { leaseId: string };
   const s = newId();
-  db.insert(sessions).values({ id: s, taskId: t, leaseId, workerId: w, runner: "claude", lastEventSeq: committed, lastActivityAt: 1, createdAt: 1 }).run();
-  for (let seq = 1; seq <= committed; seq++) db.insert(events).values({ id: newId(), sessionId: s, seq, type: "msg", ts: "t", payload: { seq } }).run();
+  db.insert(sessions)
+    .values({ id: s, taskId: t, leaseId, workerId: w, runner: "claude", lastEventSeq: committed, lastActivityAt: 1, createdAt: 1 })
+    .run();
+  for (let seq = 1; seq <= committed; seq++)
+    db.insert(events).values({ id: newId(), sessionId: s, seq, type: "msg", ts: "t", payload: { seq } }).run();
   return { db, sqlite, w, t, leaseId, s };
 }
 const state = (db: ReturnType<typeof memDb>["db"], s: string, t: string, l: string) => ({
   session: db.select().from(sessions).where(eq(sessions.id, s)).get()!.status,
   task: db.select().from(tasks).where(eq(tasks.id, t)).get()!.status,
   lease: db.select().from(leases).where(eq(leases.id, l)).get()!.releaseReason,
-  events: db.select().from(events).where(eq(events.sessionId, s)).all().map((e) => e.seq),
+  events: db
+    .select()
+    .from(events)
+    .where(eq(events.sessionId, s))
+    .all()
+    .map((e) => e.seq),
 });
 
 test("sweep releases the lease, requeues the task and interrupts the session; committed events stay", () => {

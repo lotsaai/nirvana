@@ -3,14 +3,28 @@ import { events, leases, sessions, tasks } from "@nirvana/db";
 import { newId } from "@nirvana/protocol";
 import { eq } from "drizzle-orm";
 import {
-  cancel, claim, createTask, cursorsFor, ingestEvents, liveLeasesFor, openSession, readTranscript, sessionForTask, sweep,
+  cancel,
+  claim,
+  createTask,
+  cursorsFor,
+  ingestEvents,
+  liveLeasesFor,
+  openSession,
+  readTranscript,
+  sessionForTask,
+  sweep,
 } from "../src/index.ts";
 import { addTask, addWorker, at, memDb } from "./helpers.ts";
 
 import type { InEvent } from "../src/index.ts";
 const ev = (from: number, to: number): InEvent[] =>
   Array.from({ length: to - from + 1 }, (_, i) => ({ seq: from + i, ts: "t", type: "msg", payload: { i: from + i } }));
-const term = (seq: number, status: string, extra: object = {}): InEvent => ({ seq, ts: "t", type: "result", payload: { status, summary: "s", ...extra } });
+const term = (seq: number, status: string, extra: object = {}): InEvent => ({
+  seq,
+  ts: "t",
+  type: "result",
+  payload: { status, summary: "s", ...extra },
+});
 
 function setup() {
   const { db } = memDb();
@@ -24,13 +38,22 @@ function setup() {
     ingestEvents(db, { sessionId: o.session ?? S, workerId: o.worker ?? w, leaseId: o.lease ?? L, events, now: at(now) });
   return { db, w, w2, T, S, L, ingest };
 }
-const seqs = (db: ReturnType<typeof memDb>["db"]) => db.select().from(events).all().map((e) => e.seq).sort((a, b) => a - b);
+const seqs = (db: ReturnType<typeof memDb>["db"]) =>
+  db
+    .select()
+    .from(events)
+    .all()
+    .map((e) => e.seq)
+    .sort((a, b) => a - b);
 
 describe("createTask base ref", () => {
   test("rejects shapes the validator rejects; stores nothing", () => {
     const { db } = memDb();
     for (const baseRef of ["main~1", "refs/heads/agent", "refs/pull/1/head", "FETCH_HEAD", "a..b", "-x"]) {
-      expect(createTask(db, { title: "t", prompt: "p", repo: "r", baseRef, now: at(0) })).toMatchObject({ ok: false, reason: "bad_request" });
+      expect(createTask(db, { title: "t", prompt: "p", repo: "r", baseRef, now: at(0) })).toMatchObject({
+        ok: false,
+        reason: "bad_request",
+      });
     }
     expect(db.select().from(tasks).all()).toEqual([]);
     expect(createTask(db, { title: "t", prompt: "p", repo: "r", baseRef: "refs/tags/v1", now: at(0) })).toMatchObject({ ok: true });
@@ -41,23 +64,40 @@ describe("openSession", () => {
   test("idempotent, moves the task to running, rejects non-v7 ids", () => {
     const { db, w, T, S, L } = setup();
     expect(db.select().from(tasks).where(eq(tasks.id, T)).get()!.status).toBe("running");
-    expect(openSession(db, { sessionId: S, taskId: T, workerId: w, leaseId: L, runner: "claude", now: at(9) })).toMatchObject({ ok: true, replay: true });
-    expect(() => openSession(db, { sessionId: crypto.randomUUID(), taskId: T, workerId: w, leaseId: L, runner: "claude" })).toThrow(/UUID v7/);
+    expect(openSession(db, { sessionId: S, taskId: T, workerId: w, leaseId: L, runner: "claude", now: at(9) })).toMatchObject({
+      ok: true,
+      replay: true,
+    });
+    expect(() => openSession(db, { sessionId: crypto.randomUUID(), taskId: T, workerId: w, leaseId: L, runner: "claude" })).toThrow(
+      /UUID v7/,
+    );
   });
   test("a second session id for the same lease is a conflict", () => {
     const { db, w, T, L } = setup();
-    expect(openSession(db, { sessionId: newId(), taskId: T, workerId: w, leaseId: L, runner: "claude", now: at(2) })).toMatchObject({ ok: false, reason: "conflict" });
+    expect(openSession(db, { sessionId: newId(), taskId: T, workerId: w, leaseId: L, runner: "claude", now: at(2) })).toMatchObject({
+      ok: false,
+      reason: "conflict",
+    });
   });
   test("#8 a replay is validated: wrong task id is a conflict; after a sweep it is stale_lease", () => {
     const { db, w, T, S, L } = setup();
     const T2 = addTask(db);
-    expect(openSession(db, { sessionId: S, taskId: T2, workerId: w, leaseId: L, runner: "claude", now: at(2) })).toMatchObject({ ok: false, reason: "conflict" });
+    expect(openSession(db, { sessionId: S, taskId: T2, workerId: w, leaseId: L, runner: "claude", now: at(2) })).toMatchObject({
+      ok: false,
+      reason: "conflict",
+    });
     expect(sweep(db, { now: at(5000) })).toMatchObject({ requeued: [T] });
-    expect(openSession(db, { sessionId: S, taskId: T, workerId: w, leaseId: L, runner: "claude", now: at(5001) })).toMatchObject({ ok: false, reason: "stale_lease" });
+    expect(openSession(db, { sessionId: S, taskId: T, workerId: w, leaseId: L, runner: "claude", now: at(5001) })).toMatchObject({
+      ok: false,
+      reason: "stale_lease",
+    });
   });
   test("a stale or foreign worker cannot open", () => {
     const { db, w2, T } = setup();
-    expect(openSession(db, { sessionId: newId(), taskId: T, workerId: w2, leaseId: newId(), runner: "pi", now: at(2) })).toMatchObject({ ok: false, reason: "stale_lease" });
+    expect(openSession(db, { sessionId: newId(), taskId: T, workerId: w2, leaseId: newId(), runner: "pi", now: at(2) })).toMatchObject({
+      ok: false,
+      reason: "stale_lease",
+    });
   });
 });
 
@@ -162,7 +202,10 @@ describe("reads", () => {
     const T2 = addTask(db);
     const L2 = (claim(db, { taskId: T2, workerId: w, ttlMs: 5000, now: at(10) }) as { leaseId: string }).leaseId; // claimed, never opened
     const live = liveLeasesFor(db, { workerId: w, now: at(100) });
-    expect(live.map((l) => [l.leaseId, l.task.id, l.sessionId])).toEqual([[L, T, S], [L2, T2, null]]);
+    expect(live.map((l) => [l.leaseId, l.task.id, l.sessionId])).toEqual([
+      [L, T, S],
+      [L2, T2, null],
+    ]);
     expect(live[1]!.task).toMatchObject({ id: T2, prompt: "p" });
     expect(liveLeasesFor(db, { workerId: w2, now: at(100) })).toEqual([]);
     expect(liveLeasesFor(db, { workerId: w, now: at(1000) }).map((l) => l.leaseId)).toEqual([L2]); // L expired at 1000

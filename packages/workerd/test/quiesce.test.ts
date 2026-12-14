@@ -14,7 +14,13 @@ const alive = (pid: number) => {
     return false;
   }
 };
-const state = (pid: number) => { try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[0]; } catch { return "gone"; } };
+const state = (pid: number) => {
+  try {
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[0];
+  } catch {
+    return "gone";
+  }
+};
 
 /** A group leader that exits at once, leaving a grandchild running in the same group. Returns pgid and grandchild pid. */
 async function leaderGoneGrandchildAlive() {

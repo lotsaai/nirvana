@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { createDb, migrateDb, openControlDb, openSqlite } from "../src/index.ts";
 
 const names = (db: Database, type: string) =>
-  (db.query("select name from sqlite_master where type = ? and name not like 'sqlite_%' order by name").all(type) as { name: string }[]).map((r) => r.name);
+  (
+    db.query("select name from sqlite_master where type = ? and name not like 'sqlite_%' order by name").all(type) as { name: string }[]
+  ).map((r) => r.name);
 
 test("migrating an empty file creates the tables, indexes, partial indexes and CHECKs", () => {
   const dir = mkdtempSync(join(tmpdir(), "nirvana-db-"));
@@ -26,7 +28,12 @@ test("migrating an empty file creates the tables, indexes, partial indexes and C
   expect(sqlOf("leases_expiry")).toMatch(/WHERE .*released_at.* IS NULL/);
   expect(sqlOf("events_session_seq")).toMatch(/CREATE UNIQUE INDEX .*\(`session_id`,`seq`\)/);
   expect(sqlOf("sessions_lease")).toMatch(/CREATE UNIQUE INDEX .*\(`lease_id`\)/);
-  for (const [table, ck] of [["tasks", "tasks_status_ck"], ["sessions", "sessions_status_ck"], ["leases", "leases_release_ck"], ["leases", "leases_reason_ck"]] as const) {
+  for (const [table, ck] of [
+    ["tasks", "tasks_status_ck"],
+    ["sessions", "sessions_status_ck"],
+    ["leases", "leases_release_ck"],
+    ["leases", "leases_reason_ck"],
+  ] as const) {
     expect(sqlOf(table)).toContain(`CONSTRAINT "${ck}" CHECK`);
   }
 });
@@ -36,7 +43,9 @@ test("no integer fencing: no fencing_token or lease_seq column anywhere", () => 
   migrateDb(createDb(sqlite));
   const all = (sqlite.query("select sql from sqlite_master where sql is not null").all() as { sql: string }[]).map((r) => r.sql).join("\n");
   expect(all).not.toMatch(/fencing_token|lease_seq|fencing/i);
-  const cols = names(sqlite, "table").flatMap((t) => (sqlite.query(`pragma table_info(${t})`).all() as { name: string }[]).map((c) => c.name));
+  const cols = names(sqlite, "table").flatMap((t) =>
+    (sqlite.query(`pragma table_info(${t})`).all() as { name: string }[]).map((c) => c.name),
+  );
   expect(cols).not.toContain("fencing_token");
   expect(cols).not.toContain("lease_seq");
 });
@@ -57,7 +66,9 @@ test("CHECK constraints and foreign keys reject bad rows", () => {
   sqlite.run("insert into tasks (id,title,prompt,repo,base_ref,created_at,updated_at) values ('a','t','p','r','m',0,0)");
   sqlite.run("insert into workers (id,host,capacity) values ('w','h','{\"slots\":1}')");
   bad("insert into leases (id,task_id,worker_id,expires_at,release_reason,released_at,created_at) values ('l','a','w',1,'bogus',1,0)");
-  expect(() => sqlite.run("insert into leases (id,task_id,worker_id,expires_at,created_at) values ('l','nope','w',1,0)")).toThrow(/FOREIGN KEY/);
+  expect(() => sqlite.run("insert into leases (id,task_id,worker_id,expires_at,created_at) values ('l','nope','w',1,0)")).toThrow(
+    /FOREIGN KEY/,
+  );
 });
 
 test("events are unique per (session_id, seq)", () => {
@@ -66,9 +77,15 @@ test("events are unique per (session_id, seq)", () => {
   sqlite.run("insert into tasks (id,title,prompt,repo,base_ref,created_at,updated_at) values ('t','t','p','r','m',0,0)");
   sqlite.run("insert into workers (id,host,capacity) values ('w','h','{}')");
   sqlite.run("insert into leases (id,task_id,worker_id,expires_at,created_at) values ('l','t','w',1,0)");
-  sqlite.run("insert into sessions (id,task_id,lease_id,worker_id,runner,last_activity_at,created_at) values ('s','t','l','w','claude',0,0)");
+  sqlite.run(
+    "insert into sessions (id,task_id,lease_id,worker_id,runner,last_activity_at,created_at) values ('s','t','l','w','claude',0,0)",
+  );
   sqlite.run("insert into events (id,session_id,seq,type,ts,payload) values ('e1','s',1,'x','t','{}')");
   expect(() => sqlite.run("insert into events (id,session_id,seq,type,ts,payload) values ('e2','s',1,'x','t','{}')")).toThrow(/UNIQUE/);
   sqlite.run("insert into events (id,session_id,seq,type,ts,payload) values ('e3','s',2,'x','t','{}')");
-  expect(() => sqlite.run("insert into sessions (id,task_id,lease_id,worker_id,runner,last_activity_at,created_at) values ('s2','t','l','w','claude',0,0)")).toThrow(/UNIQUE/);
+  expect(() =>
+    sqlite.run(
+      "insert into sessions (id,task_id,lease_id,worker_id,runner,last_activity_at,created_at) values ('s2','t','l','w','claude',0,0)",
+    ),
+  ).toThrow(/UNIQUE/);
 });

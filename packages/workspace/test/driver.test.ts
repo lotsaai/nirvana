@@ -28,7 +28,10 @@ beforeAll(async () => {
 afterAll(async () => home.restore());
 
 const root = () => join(home.dir, "ws", `d${++counter}`);
-const T = (jj: string | null, git: string | null): ToolVersions => ({ jj: jj ? parseVersion(jj) : null, git: git ? parseVersion(git) : null });
+const T = (jj: string | null, git: string | null): ToolVersions => ({
+  jj: jj ? parseVersion(jj) : null,
+  git: git ? parseVersion(git) : null,
+});
 
 describe("version probe (triage 7, amendment 4)", () => {
   test("parses the real tools' output", () => {
@@ -77,7 +80,8 @@ describe("version probe (triage 7, amendment 4)", () => {
 });
 
 describe("driver selection", () => {
-  const create = (d: ReturnType<typeof createWorkspaceDriver>, repoPath = mirror) => d.create({ taskId: `s${++counter}`, repoPath, baseRef: "main" });
+  const create = (d: ReturnType<typeof createWorkspaceDriver>, repoPath = mirror) =>
+    d.create({ taskId: `s${++counter}`, repoPath, baseRef: "main" });
 
   test("jj < 0.46, git < 2.42, or jj missing fall back to the worktree driver", async () => {
     for (const tools of [T("jj 0.45.2", "git version 2.47.3"), T("jj 0.48.0", "git version 2.41.0"), T(null, "git version 2.47.3")]) {
@@ -127,17 +131,23 @@ describe("driver selection", () => {
     await expect(create(nonBare, seed)).rejects.toThrow(/bare mirror/);
   });
 
-  test.skipIf(!realSupported)("destroy, checkpoint and exec route on the handle's own driver, whatever the dispatcher prefers", async () => {
-    const r = root();
-    const auto = createWorkspaceDriver({ root: r });
-    const jjWs = await create(auto);
-    const wtOnly = createWorkspaceDriver({ root: r, prefer: "worktree" });
-    const wtWs = await create(wtOnly);
-    expect([jjWs.driver, wtWs.driver]).toEqual(["jj", "worktree"]);
-    for (const [d, ws] of [[wtOnly, jjWs], [auto, wtWs]] as const) {
-      expect((await d.exec(ws, ["git", "rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim()).toBe(ws.branch);
-      await d.checkpoint(ws);
-      await d.destroy(ws, { deleteBranch: true });
-    }
-  });
+  test.skipIf(!realSupported)(
+    "destroy, checkpoint and exec route on the handle's own driver, whatever the dispatcher prefers",
+    async () => {
+      const r = root();
+      const auto = createWorkspaceDriver({ root: r });
+      const jjWs = await create(auto);
+      const wtOnly = createWorkspaceDriver({ root: r, prefer: "worktree" });
+      const wtWs = await create(wtOnly);
+      expect([jjWs.driver, wtWs.driver]).toEqual(["jj", "worktree"]);
+      for (const [d, ws] of [
+        [wtOnly, jjWs],
+        [auto, wtWs],
+      ] as const) {
+        expect((await d.exec(ws, ["git", "rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim()).toBe(ws.branch);
+        await d.checkpoint(ws);
+        await d.destroy(ws, { deleteBranch: true });
+      }
+    },
+  );
 });

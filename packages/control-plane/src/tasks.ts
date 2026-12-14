@@ -36,14 +36,14 @@ export function createTask(db: Db, a: CreateTaskInput): Ok<{ id: string }> | Fai
     };
     const existing = tx.select().from(tasks).where(eq(tasks.id, id)).get();
     if (existing) {
-      const same = (Object.keys(row) as (keyof typeof row)[]).every(
-        (k) => JSON.stringify(existing[k]) === JSON.stringify(row[k]),
-      );
+      const same = (Object.keys(row) as (keyof typeof row)[]).every((k) => JSON.stringify(existing[k]) === JSON.stringify(row[k]));
       return same
         ? { ok: true, replay: true, id }
         : ({ ok: false, reason: "conflict", detail: "id exists with a different payload" } as Fail);
     }
-    tx.insert(tasks).values({ ...row, createdAt: now, updatedAt: now }).run();
+    tx.insert(tasks)
+      .values({ ...row, createdAt: now, updatedAt: now })
+      .run();
     return { ok: true, id };
   }, IMMEDIATE);
 }
@@ -51,24 +51,22 @@ export function createTask(db: Db, a: CreateTaskInput): Ok<{ id: string }> | Fai
 /** The task, its active lease (if any) and its lease history, oldest first. */
 export function getTask(db: Db, id: string): { task: Task; activeLease: Lease | null; leases: Lease[] } | null {
   // One deferred read transaction: both reads see the same snapshot (WAL), so status and leases agree.
-  return db.transaction((tx) => {
-    const task = tx.select().from(tasks).where(eq(tasks.id, id)).get();
-    if (!task) return null;
-    const history = tx.select().from(leases).where(eq(leases.taskId, id)).orderBy(asc(leases.createdAt), asc(leases.id)).all();
-    return { task, activeLease: history.find((l) => l.releasedAt === null) ?? null, leases: history };
-  }, { behavior: "deferred" });
+  return db.transaction(
+    (tx) => {
+      const task = tx.select().from(tasks).where(eq(tasks.id, id)).get();
+      if (!task) return null;
+      const history = tx.select().from(leases).where(eq(leases.taskId, id)).orderBy(asc(leases.createdAt), asc(leases.id)).all();
+      return { task, activeLease: history.find((l) => l.releasedAt === null) ?? null, leases: history };
+    },
+    { behavior: "deferred" },
+  );
 }
 
 /** Keyset pagination on (created_at, id), oldest first. `after` is the last row of the previous page. */
-export function listTasks(
-  db: Db,
-  a: { status?: Task["status"]; limit: number; after?: { createdAt: number; id: string } },
-): Task[] {
+export function listTasks(db: Db, a: { status?: Task["status"]; limit: number; after?: { createdAt: number; id: string } }): Task[] {
   const where = and(
     a.status ? eq(tasks.status, a.status) : undefined,
-    a.after
-      ? or(gt(tasks.createdAt, a.after.createdAt), and(eq(tasks.createdAt, a.after.createdAt), gt(tasks.id, a.after.id)))
-      : undefined,
+    a.after ? or(gt(tasks.createdAt, a.after.createdAt), and(eq(tasks.createdAt, a.after.createdAt), gt(tasks.id, a.after.id))) : undefined,
   );
   return db.select().from(tasks).where(where).orderBy(asc(tasks.createdAt), asc(tasks.id)).limit(a.limit).all();
 }

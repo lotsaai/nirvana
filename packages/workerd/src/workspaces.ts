@@ -173,7 +173,9 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
 
     async cleanup({ state, workspace, pgid }) {
       if (!(CLEANABLE_STATES as readonly string[]).includes(state)) {
-        throw new Error(`refusing to clean up workspace ${workspace.taskId}: session state is ${JSON.stringify(state)}, need closed or interrupted`);
+        throw new Error(
+          `refusing to clean up workspace ${workspace.taskId}: session state is ${JSON.stringify(state)}, need closed or interrupted`,
+        );
       }
       if (workspace.path !== ownedPath(workspace.taskId)) {
         throw new Error(`refusing to clean up ${workspace.path}: not the workspace path of task ${workspace.taskId}`);
@@ -183,7 +185,9 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
       if (pgid !== null) {
         const live = liveGroupMembers(pgid);
         if (live.length > 0) {
-          throw new Error(`process group ${pgid} still has live processes (pids ${live.join(", ")}): the session is still running or the pgid was reused; workspace left alone`);
+          throw new Error(
+            `process group ${pgid} still has live processes (pids ${live.join(", ")}): the session is still running or the pgid was reused; workspace left alone`,
+          );
         }
       }
       if (existsSync(workspace.path)) {
@@ -194,4 +198,3 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
     },
   };
 }
-

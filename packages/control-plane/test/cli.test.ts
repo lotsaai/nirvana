@@ -19,7 +19,8 @@ async function startMain(env: Record<string, string> = {}, dir = mkdtempSync(joi
   const token = env.NIRVANA_ADMIN_TOKEN ?? randomToken();
   const proc = Bun.spawn(["bun", MAIN], {
     env: { PATH: process.env.PATH!, HOME: process.env.HOME!, NIRVANA_ADMIN_TOKEN: token, NIRVANA_DATA_DIR: dir, NIRVANA_PORT: "0", ...env },
-    stdout: "pipe", stderr: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
   // Everything the process prints is kept, so tests can assert on it (the token must never be in it).
   let out = "";
@@ -36,7 +37,10 @@ async function startMain(env: Record<string, string> = {}, dir = mkdtempSync(joi
   const url = /listening (ws:\/\/\S+)\n/.exec(out)?.[1];
   if (!url) throw new Error(`main exited before listening: ${err}`);
   const m: Main = {
-    url, token, dir, proc,
+    url,
+    token,
+    dir,
+    proc,
     out: () => out,
     err: () => err,
     async stop() {
@@ -58,11 +62,20 @@ async function startMain(env: Record<string, string> = {}, dir = mkdtempSync(joi
 
 async function cli(m: Pick<Main, "url" | "token">, args: string[], env: Record<string, string | undefined> = {}) {
   const proc = Bun.spawn(["bun", CLI, ...args], {
-    env: { PATH: process.env.PATH!, HOME: process.env.HOME!, NIRVANA_URL: m.url, NIRVANA_ADMIN_TOKEN: m.token, ...env } as Record<string, string>,
-    stdout: "pipe", stderr: "pipe",
+    env: { PATH: process.env.PATH!, HOME: process.env.HOME!, NIRVANA_URL: m.url, NIRVANA_ADMIN_TOKEN: m.token, ...env } as Record<
+      string,
+      string
+    >,
+    stdout: "pipe",
+    stderr: "pipe",
   });
   const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  const lines = stdout.trim() ? stdout.trim().split("\n").map((l) => JSON.parse(l)) : [];
+  const lines = stdout.trim()
+    ? stdout
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l))
+    : [];
   return { code, lines, stderr, stdout };
 }
 
@@ -110,10 +123,35 @@ describe("nirvana CLI", () => {
 
   test("task create/get/list/cancel and worker add", async () => {
     const m = await startMain();
-    const a = (await cli(m, ["task", "create", "--title", "one", "--prompt", "p", "--repo", "/r", "--tag", "linux", "--tag", "x", "--runner", "pi", "--base-ref", "refs/heads/dev"])).lines[0];
+    const a = (
+      await cli(m, [
+        "task",
+        "create",
+        "--title",
+        "one",
+        "--prompt",
+        "p",
+        "--repo",
+        "/r",
+        "--tag",
+        "linux",
+        "--tag",
+        "x",
+        "--runner",
+        "pi",
+        "--base-ref",
+        "refs/heads/dev",
+      ])
+    ).lines[0];
     expect(a).toMatchObject({ ok: true });
     const got = (await cli(m, ["task", "get", a.id])).lines[0];
-    expect(got.task).toMatchObject({ title: "one", required_tags: ["linux", "x"], runner: "pi", base_ref: "refs/heads/dev", status: "queued" });
+    expect(got.task).toMatchObject({
+      title: "one",
+      required_tags: ["linux", "x"],
+      runner: "pi",
+      base_ref: "refs/heads/dev",
+      status: "queued",
+    });
     await cli(m, ["task", "create", "--title", "two", "--prompt", "p", "--repo", "/r"]);
     const list = (await cli(m, ["task", "list", "--status", "queued"])).lines[0];
     expect(list.tasks.map((t: any) => t.title)).toEqual(["one", "two"]);
@@ -161,7 +199,9 @@ describe("acceptance: CLI -> offer -> claim -> open -> events -> result -> trans
 
     // follow from the start in a separate process; it prints the three events, then the rest as they commit
     const follower = Bun.spawn(["bun", CLI, "transcript", taskId, "--follow"], {
-      env: { PATH: process.env.PATH!, HOME: process.env.HOME!, NIRVANA_URL: m.url, NIRVANA_ADMIN_TOKEN: m.token }, stdout: "pipe", stderr: "pipe",
+      env: { PATH: process.env.PATH!, HOME: process.env.HOME!, NIRVANA_URL: m.url, NIRVANA_ADMIN_TOKEN: m.token },
+      stdout: "pipe",
+      stderr: "pipe",
     });
     const seen: any[] = [];
     const waiters: { n: number; resolve: () => void }[] = [];
@@ -181,7 +221,12 @@ describe("acceptance: CLI -> offer -> claim -> open -> events -> result -> trans
     // the first line is the `res` of the follow request? No: follow prints only events; wait for the 3 stored ones first
     await until(3);
     expect(seen.map((s) => s.seq)).toEqual([1, 2, 3]);
-    expect(await worker.events(sid, c.lease_id as string, [{ seq: 4 }, { seq: 5, type: "result", payload: { status: "completed", summary: "ok" } }])).toMatchObject({ t: "ack", seq: 5 });
+    expect(
+      await worker.events(sid, c.lease_id as string, [
+        { seq: 4 },
+        { seq: 5, type: "result", payload: { status: "completed", summary: "ok" } },
+      ]),
+    ).toMatchObject({ t: "ack", seq: 5 });
     expect(await follower.exited).toBe(0);
     await pumping;
     expect(seen.map((s) => s.seq ?? s.end)).toEqual([1, 2, 3, 4, 5, "completed"]);

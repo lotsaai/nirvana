@@ -18,10 +18,21 @@ export async function startHarness(o: Partial<Omit<ServerOptions, "db">> & { dbP
   const admin = await AdminClient.connect(server.url, adminToken);
   clients.push(admin);
   return {
-    dir, db, sqlite, server, admin, adminToken, url: server.url,
+    dir,
+    db,
+    sqlite,
+    server,
+    admin,
+    adminToken,
+    url: server.url,
     /** Register a worker through the admin path and connect it. */
     async addWorker(w: Partial<Omit<FakeWorkerOptions, "token">> & { tags?: string[] } = {}) {
-      const r = await admin.request({ t: "worker.add", tags: w.tags ?? [], runners: w.runners ?? ["claude"], capacity: { slots: w.slots ?? 1 } });
+      const r = await admin.request({
+        t: "worker.add",
+        tags: w.tags ?? [],
+        runners: w.runners ?? ["claude"],
+        capacity: { slots: w.slots ?? 1 },
+      });
       if (!r.ok) throw new Error(`worker.add failed: ${r.reason}`);
       const worker_id = r.worker_id as string;
       const token = r.token as string;

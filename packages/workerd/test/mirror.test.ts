@@ -142,7 +142,12 @@ describe.skipIf(!!noGit)("mirror and fetch", () => {
   });
 
   test("row 5: URLs and scp-style addresses are left alone", () => {
-    for (const remote of ["https://example.invalid/r.git", "ssh://git@example.invalid/r.git", "git@example.invalid:o/r.git", "file:///x/y.git"]) {
+    for (const remote of [
+      "https://example.invalid/r.git",
+      "ssh://git@example.invalid/r.git",
+      "git@example.invalid:o/r.git",
+      "file:///x/y.git",
+    ]) {
       expect(normalizeRepo(remote)).toBe(remote);
     }
     expect(normalizeRepo("/abs/r.git")).toBe("/abs/r.git");
@@ -205,14 +210,26 @@ describe.skipIf(!!noGit)("#13 base ref resolution", () => {
 
   test("row 6: tens of thousands of agent refs do not truncate the reachability listing and reject a good base", async () => {
     // refs/heads/agent/* sorts before feature/x and main; > 1 MiB of them used to cut the listing before the real holders
-    const lines = Array.from({ length: 30_000 }, (_, i) => `create refs/heads/agent/bulk-${String(i).padStart(6, "0")}-${"x".repeat(30)} ${up.c2}`);
-    const proc = Bun.spawn(["git", "update-ref", "--stdin"], { cwd: mirror, stdin: new TextEncoder().encode(lines.join("\n") + "\n"), stdout: "ignore", stderr: "pipe" });
+    const lines = Array.from(
+      { length: 30_000 },
+      (_, i) => `create refs/heads/agent/bulk-${String(i).padStart(6, "0")}-${"x".repeat(30)} ${up.c2}`,
+    );
+    const proc = Bun.spawn(["git", "update-ref", "--stdin"], {
+      cwd: mirror,
+      stdin: new TextEncoder().encode(lines.join("\n") + "\n"),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
     expect(await proc.exited).toBe(0);
     try {
       expect(await ok(up.c1)).toBe(up.c1); // reachable from main/light too, but listed after every agent ref
     } finally {
       const del = lines.map((l) => l.replace(/^create (\S+) .*$/, "delete $1"));
-      const p2 = Bun.spawn(["git", "update-ref", "--stdin"], { cwd: mirror, stdin: new TextEncoder().encode(del.join("\n") + "\n"), stdout: "ignore" });
+      const p2 = Bun.spawn(["git", "update-ref", "--stdin"], {
+        cwd: mirror,
+        stdin: new TextEncoder().encode(del.join("\n") + "\n"),
+        stdout: "ignore",
+      });
       await p2.exited;
     }
   });
@@ -230,9 +247,28 @@ describe.skipIf(!!noGit)("#13 base ref resolution", () => {
     await git(mirror, "update-ref", "refs/jj/keep/k", up.c1);
     await git(mirror, "update-ref", "refs/pull/1/head", up.c1);
     for (const bad of [
-      "main~1", "main^", "main^{commit}", "main@{1}", "refs/heads/main~1", "HEAD", "FETCH_HEAD", "ORIG_HEAD",
-      "refs/pull/1/head", "refs/jj/keep/k", "refs/heads/agent", "refs/heads/agent/x", "agent", "agent/x",
-      "refs/remotes/origin/main", "-main", "--help", "a b", "a..b", "", "main:other", "ma*",
+      "main~1",
+      "main^",
+      "main^{commit}",
+      "main@{1}",
+      "refs/heads/main~1",
+      "HEAD",
+      "FETCH_HEAD",
+      "ORIG_HEAD",
+      "refs/pull/1/head",
+      "refs/jj/keep/k",
+      "refs/heads/agent",
+      "refs/heads/agent/x",
+      "agent",
+      "agent/x",
+      "refs/remotes/origin/main",
+      "-main",
+      "--help",
+      "a b",
+      "a..b",
+      "",
+      "main:other",
+      "ma*",
     ]) {
       await expect(resolveBase(mirror, bad), JSON.stringify(bad)).rejects.toThrow(/invalid base ref/);
     }

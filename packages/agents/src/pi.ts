@@ -258,8 +258,7 @@ class PiRun {
     this.emit({ type: "settled", status, summary });
     this.settled = true;
     this.queue.close();
-    const handle =
-      this.handle ?? this.resumeHandle ?? ({ agent: "pi", sessionId: "", sessionFile: "" } satisfies ResumeHandle);
+    const handle = this.handle ?? this.resumeHandle ?? ({ agent: "pi", sessionId: "", sessionFile: "" } satisfies ResumeHandle);
     this.resolveResult({
       agent: "pi",
       taskId: this.spec.taskId,
@@ -286,7 +285,9 @@ class PiRun {
     if (this.settled) return this.resultPromise.then(() => {});
     this.userAborted = true;
     this.abortedSignal();
-    return this.stopSession().then(() => this.resultPromise).then(() => {});
+    return this.stopSession()
+      .then(() => this.resultPromise)
+      .then(() => {});
   }
 
   /** One shared abort of the underlying session, however many callers ask. */
@@ -346,8 +347,7 @@ class PiRun {
           // Throwing marks the tool result as an error. Only the first ask_owner of a run is ever published.
           throw new Error("A question is already pending with the owner; ask only one question at a time.");
         }
-        const options =
-          Array.isArray(params.options) && params.options.length > 0 ? params.options.map(String) : undefined;
+        const options = Array.isArray(params.options) && params.options.length > 0 ? params.options.map(String) : undefined;
         self.question = { questionId: toolCallId, text: String(params.text), ...(options ? { options } : {}) };
         return {
           content: [{ type: "text", text: ASK_OWNER_PLACEHOLDER }],

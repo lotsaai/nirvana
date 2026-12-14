@@ -103,8 +103,14 @@ export function ingestEvents(
     if (term && status) {
       const done = status === "completed";
       tx.update(sessions).set({ status, result: term.payload }).where(eq(sessions.id, s.id)).run();
-      tx.update(leases).set({ releasedAt: now, releaseReason: done ? "completed" : "failed" }).where(eq(leases.id, a.leaseId)).run();
-      tx.update(tasks).set({ status: done ? "done" : "failed", updatedAt: now }).where(eq(tasks.id, s.taskId)).run();
+      tx.update(leases)
+        .set({ releasedAt: now, releaseReason: done ? "completed" : "failed" })
+        .where(eq(leases.id, a.leaseId))
+        .run();
+      tx.update(tasks)
+        .set({ status: done ? "done" : "failed", updatedAt: now })
+        .where(eq(tasks.id, s.taskId))
+        .run();
       return { ok: true, ack: cur, inserted: todo.length, settled: status };
     }
     return { ok: true, ack: cur, inserted: todo.length };
@@ -126,21 +132,24 @@ export function cursorsFor(db: Db, a: { workerId: string; sessionIds: string[] }
 export function liveLeasesFor(db: Db, a: { workerId: string; now?: Clock }) {
   const now = readClock(a.now);
   // One deferred read transaction so the lease, task and session rows agree.
-  return db.transaction((tx) => {
-    const rows = tx
-      .select({ lease: leases, task: tasks })
-      .from(leases)
-      .innerJoin(tasks, eq(tasks.id, leases.taskId))
-      .where(and(eq(leases.workerId, a.workerId), isNull(leases.releasedAt), gt(leases.expiresAt, now)))
-      .orderBy(asc(leases.createdAt), asc(leases.id))
-      .all();
-    return rows.map(({ lease, task }) => ({
-      leaseId: lease.id,
-      expiresAt: lease.expiresAt,
-      task,
-      sessionId: tx.select({ id: sessions.id }).from(sessions).where(eq(sessions.leaseId, lease.id)).get()?.id ?? null,
-    }));
-  }, { behavior: "deferred" });
+  return db.transaction(
+    (tx) => {
+      const rows = tx
+        .select({ lease: leases, task: tasks })
+        .from(leases)
+        .innerJoin(tasks, eq(tasks.id, leases.taskId))
+        .where(and(eq(leases.workerId, a.workerId), isNull(leases.releasedAt), gt(leases.expiresAt, now)))
+        .orderBy(asc(leases.createdAt), asc(leases.id))
+        .all();
+      return rows.map(({ lease, task }) => ({
+        leaseId: lease.id,
+        expiresAt: lease.expiresAt,
+        task,
+        sessionId: tx.select({ id: sessions.id }).from(sessions).where(eq(sessions.leaseId, lease.id)).get()?.id ?? null,
+      }));
+    },
+    { behavior: "deferred" },
+  );
 }
 
 /** The task's latest session (by creation time; a requeued task has several). */

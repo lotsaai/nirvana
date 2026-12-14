@@ -39,7 +39,9 @@ function fakeQuery(messages: SDKMessage[], o: { hangAfter?: number; throwAfter?:
           if (b.type === "tool_use" && b.name === "AskUserQuestion") {
             const hook = args.options.hooks!.PreToolUse![0]!.hooks[0]!;
             fake.hookResults.push(
-              await hook({ hook_event_name: "PreToolUse", tool_name: b.name, tool_input: b.input, tool_use_id: b.id } as any, b.id, { signal }),
+              await hook({ hook_event_name: "PreToolUse", tool_name: b.name, tool_input: b.input, tool_use_id: b.id } as any, b.id, {
+                signal,
+              }),
             );
           }
         }
@@ -133,7 +135,8 @@ describe("claude adapter", () => {
       expect(o.env!.ANTHROPIC_API_KEY).toBeUndefined();
     } finally {
       for (const k of ["WORKER_SECRET", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]) {
-        if (k in saved) process.env[k] = saved[k]; else delete process.env[k];
+        if (k in saved) process.env[k] = saved[k];
+        else delete process.env[k];
       }
     }
   });
@@ -154,7 +157,10 @@ describe("claude adapter", () => {
       oauthToken: () => undefined,
       queryFn: (args) =>
         (async function* () {
-          for await (const m of args.prompt) { first = m; break; }
+          for await (const m of args.prompt) {
+            first = m;
+            break;
+          }
           yield* msgs;
         })(),
     }).start(spec, ws);
@@ -196,7 +202,11 @@ describe("claude adapter", () => {
       (async function* () {
         // The real CLI re-runs the deferred call and fires the hook with the same tool_use id.
         const hook = args.options.hooks!.PreToolUse![0]!.hooks[0]!;
-        const out: any = await hook({ hook_event_name: "PreToolUse", tool_name: tu.name, tool_input: tu.input, tool_use_id: tu.id } as any, tu.id, { signal: args.options.abortController!.signal });
+        const out: any = await hook(
+          { hook_event_name: "PreToolUse", tool_name: tu.name, tool_input: tu.input, tool_use_id: tu.id } as any,
+          tu.id,
+          { signal: args.options.abortController!.signal },
+        );
         hookResults.push(out);
         const given = out?.hookSpecificOutput?.updatedInput?.answers?.[tu.input.questions[0].question];
         const it = args.prompt[Symbol.asyncIterator]();
@@ -210,7 +220,9 @@ describe("claude adapter", () => {
         }
       })();
     const handle: ResumeHandle = { agent: "claude", sessionId: "8b84d6f7-f25b-4adf-b87e-c9fccda92f48", cwd: dir };
-    const run = createClaudeAdapter({ queryFn, oauthToken: () => "tok-123" }).resume(handle, spec, ws, { answer: { questionId: tu.id, text: "Blue" } });
+    const run = createClaudeAdapter({ queryFn, oauthToken: () => "tok-123" }).resume(handle, spec, ws, {
+      answer: { questionId: tu.id, text: "Blue" },
+    });
     const events = await collect(run);
     expectWellFormed(events);
     expect(first).toBe(NO_PROMPT); // an answer resume sends no new prompt; the deferred call is the input
@@ -241,10 +253,14 @@ describe("claude adapter", () => {
         oauthToken: () => undefined,
         queryFn: (args) => ((h = args.options.hooks!.PreToolUse![0]!.hooks[0]!), (async function* () {})()),
       });
-      const run = answer
-        ? adapter.resume({ agent: "claude", sessionId: "s", cwd: dir }, spec, ws, { answer })
-        : adapter.start(spec, ws);
-      return run.result().then(() => h({ hook_event_name: "PreToolUse", tool_name: "AskUserQuestion", tool_input: two, tool_use_id: tu.id }, tu.id, { signal: new AbortController().signal }));
+      const run = answer ? adapter.resume({ agent: "claude", sessionId: "s", cwd: dir }, spec, ws, { answer }) : adapter.start(spec, ws);
+      return run
+        .result()
+        .then(() =>
+          h({ hook_event_name: "PreToolUse", tool_name: "AskUserQuestion", tool_input: two, tool_use_id: tu.id }, tu.id, {
+            signal: new AbortController().signal,
+          }),
+        );
     };
     for (const out of [await hook(), await hook({ questionId: tu.id, text: "Blue" })]) {
       const o = out.hookSpecificOutput;
@@ -266,7 +282,10 @@ describe("claude adapter", () => {
     const waitingCost = (deferred.find((m: any) => m.type === "result") as any).total_cost_usd;
     const resumeResult: any = resumed.find((m: any) => m.type === "result");
     // real recording: the resumed result's total includes the waiting run's cost
-    expect(resumeResult.total_cost_usd).toBeCloseTo(waitingCost + resumeResult.model_usage_since_last_result["claude-haiku-5-5"].costUSD, 10);
+    expect(resumeResult.total_cost_usd).toBeCloseTo(
+      waitingCost + resumeResult.model_usage_since_last_result["claude-haiku-5-5"].costUSD,
+      10,
+    );
     const evs = mapClaudeMessages(resumed, "/x");
     const usage = evs.find((e) => e.type === "usage") as any;
     expect(usage.costUsd).toBeCloseTo(0.00050189, 8);
@@ -274,7 +293,16 @@ describe("claude adapter", () => {
   });
 
   test("cost over two results without per-result data is differenced from the cumulative total", () => {
-    const res = (total: number) => ({ type: "result", subtype: "success", is_error: false, session_id: "s", result: "r", total_cost_usd: total, usage: { input_tokens: 1, output_tokens: 1 } }) as any as SDKMessage;
+    const res = (total: number) =>
+      ({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        session_id: "s",
+        result: "r",
+        total_cost_usd: total,
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }) as any as SDKMessage;
     const evs = mapClaudeMessages([res(0.1), res(0.25)], "/x");
     const costs = evs.filter((e) => e.type === "usage").map((e: any) => e.costUsd);
     expect(costs[0]).toBeCloseTo(0.1, 10);
@@ -283,9 +311,26 @@ describe("claude adapter", () => {
 
   test("resumed run: a result without per-result cost data reports no costUsd; a fresh run keeps the total", async () => {
     const noPerResult = (total: number) =>
-      [{ type: "system", subtype: "init", session_id: "s", model: "m" }, { type: "result", subtype: "success", is_error: false, session_id: "s", result: "r", total_cost_usd: total, usage: { input_tokens: 1, output_tokens: 1 } }] as any as SDKMessage[];
+      [
+        { type: "system", subtype: "init", session_id: "s", model: "m" },
+        {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          session_id: "s",
+          result: "r",
+          total_cost_usd: total,
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      ] as any as SDKMessage[];
     const usageOf = async (resumeRun: boolean) => {
-      const a = createClaudeAdapter({ oauthToken: () => undefined, queryFn: () => (async function* () { yield* noPerResult(5); })() });
+      const a = createClaudeAdapter({
+        oauthToken: () => undefined,
+        queryFn: () =>
+          (async function* () {
+            yield* noPerResult(5);
+          })(),
+      });
       const run = resumeRun ? a.resume({ agent: "claude", sessionId: "s", cwd: dir }, spec, ws, { prompt: "go" }) : a.start(spec, ws);
       const evs = await collect(run);
       return { ev: evs.map((e) => e.event).find((e) => e.type === "usage") as any, result: await run.result() };
@@ -314,7 +359,10 @@ describe("claude adapter", () => {
       oauthToken: () => undefined,
       queryFn: (args) =>
         (async function* () {
-          for await (const m of args.prompt) { first = m; break; }
+          for await (const m of args.prompt) {
+            first = m;
+            break;
+          }
           yield* msgs;
         })(),
     }).resume({ agent: "claude", sessionId: "s", cwd: dir }, spec, ws, { prompt: "keep going" });
@@ -435,7 +483,10 @@ describe("claude adapter", () => {
       const fake = fakeQuery(await fixture("tool-completion"));
       const a = adapterFor(fake);
       const h: ResumeHandle = { agent: "claude", sessionId: "s", cwd: dir };
-      const run = mode === "start" ? a.start(spec, ws) : a.resume(h, spec, ws, mode === "answer-resume" ? { answer: { questionId: "q", text: "x" } } : { prompt: "p" });
+      const run =
+        mode === "start"
+          ? a.start(spec, ws)
+          : a.resume(h, spec, ws, mode === "answer-resume" ? { answer: { questionId: "q", text: "x" } } : { prompt: "p" });
       await run.abort(); // synchronously after launch, before the microtask that would call queryFn
       await new Promise((r) => setImmediate(r)); // let any scheduled launch run
       expect(fake.calls.length).toBe(0);

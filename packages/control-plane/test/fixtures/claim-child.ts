@@ -6,7 +6,14 @@ import { leases, openControlDb, tasks } from "@nirvana/db";
 import { newId } from "@nirvana/protocol";
 import { claim } from "../../src/index.ts";
 
-const [dbPath, workerId, taskCsv, t0, stepMs, mode] = process.argv.slice(2) as [string, string, string, string, string, "immediate" | "deferred"];
+const [dbPath, workerId, taskCsv, t0, stepMs, mode] = process.argv.slice(2) as [
+  string,
+  string,
+  string,
+  string,
+  string,
+  "immediate" | "deferred",
+];
 const taskIds = taskCsv.split(",");
 const { db } = openControlDb(dbPath, { migrate: false }); // only one process may migrate
 const won: string[] = [];
@@ -29,7 +36,9 @@ for (let r = 0; r < taskIds.length; r++) {
         (tx) => {
           const t = tx.select().from(tasks).where(eq(tasks.id, taskId)).get()!;
           if (t.status !== "queued") return false;
-          tx.insert(leases).values({ id: newId(), taskId, workerId, expiresAt: Date.now() + 30_000, createdAt: Date.now() }).run();
+          tx.insert(leases)
+            .values({ id: newId(), taskId, workerId, expiresAt: Date.now() + 30_000, createdAt: Date.now() })
+            .run();
           tx.update(tasks).set({ status: "leased" }).where(eq(tasks.id, taskId)).run();
           return true;
         },

@@ -33,7 +33,9 @@ test("listTasks pages by (created_at, id) and filters by status", () => {
   }
   expect(seen.length).toBe(5);
   expect(new Set(seen).size).toBe(5);
-  expect(seen.map((id) => db.$client.query("select created_at c from tasks where id = ?").get(id) as { c: number }).map((r) => r.c)).toEqual([1, 2, 3, 3, 5]);
+  expect(
+    seen.map((id) => db.$client.query("select created_at c from tasks where id = ?").get(id) as { c: number }).map((r) => r.c),
+  ).toEqual([1, 2, 3, 3, 5]);
   expect(listTasks(db, { status: "cancelled", limit: 10 }).map((x) => x.id)).toEqual([ids[0]!]);
 });
 

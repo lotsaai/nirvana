@@ -19,10 +19,7 @@ export function fileDb() {
   return { dir, path, ...openControlDb(path, { migrate: true }) };
 }
 
-export function addWorker(
-  db: ReturnType<typeof memDb>["db"],
-  o: Partial<typeof workers.$inferInsert> = {},
-): string {
+export function addWorker(db: ReturnType<typeof memDb>["db"], o: Partial<typeof workers.$inferInsert> = {}): string {
   const id = o.id ?? newId();
   db.insert(workers)
     .values({ host: "h", capacity: { slots: 2 }, runners: ["claude"], tags: ["linux"], status: "online", ...o, id })

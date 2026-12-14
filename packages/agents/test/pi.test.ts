@@ -49,13 +49,20 @@ async function setup(): Promise<Env> {
     apiKey: "x",
     baseUrl: "http://faux.invalid",
     streamSimple: core.streamSimple,
-    models: core.models.map((m: any) => ({ id: m.id, name: m.name ?? m.id, reasoning: false, input: ["text"], contextWindow: 100000, maxTokens: 4096, cost: m.cost })),
+    models: core.models.map((m: any) => ({
+      id: m.id,
+      name: m.name ?? m.id,
+      reasoning: false,
+      input: ["text"],
+      contextWindow: 100000,
+      maxTokens: 4096,
+      cost: m.cost,
+    })),
   } as any);
   const model = rt.getPhysicalModel("faux", "m1");
   if (!model) throw new Error("faux model not registered");
   const agentDir = join(root, "agent");
-  const newAdapter = () =>
-    new PiAdapter({ sessionDir: join(root, "sessions"), agentDir, modelRuntime: rt, model: model as any });
+  const newAdapter = () => new PiAdapter({ sessionDir: join(root, "sessions"), agentDir, modelRuntime: rt, model: model as any });
   return { root, ws, core, rt, adapter: newAdapter(), newAdapter };
 }
 
@@ -215,10 +222,7 @@ describe("PiAdapter (faux model)", () => {
 
   test("abort mid-run settles aborted; abort is idempotent; steer rejects after settle", async () => {
     const t = await setup();
-    t.core.setResponses([
-      fauxAssistantMessage([fauxToolCall("bash", { command: "sleep 30" })]),
-      fauxAssistantMessage("never reached"),
-    ]);
+    t.core.setResponses([fauxAssistantMessage([fauxToolCall("bash", { command: "sleep 30" })]), fauxAssistantMessage("never reached")]);
     const run = t.adapter.start(spec(), t.ws);
     const started = Date.now();
     let toolStarted!: () => void;
@@ -414,7 +418,13 @@ describe("PiAdapter (faux model)", () => {
 }\n`,
       );
       t.core.setResponses([fauxAssistantMessage([fauxToolCall("ext_probe", {})]), fauxAssistantMessage("ok")]);
-      const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt, model: t.rt.getPhysicalModel("faux", "m1") as any, ...(loadExtensions === undefined ? {} : { loadExtensions }) });
+      const adapter = new PiAdapter({
+        sessionDir: join(t.root, "sessions"),
+        agentDir: join(t.root, "agent"),
+        modelRuntime: t.rt,
+        model: t.rt.getPhysicalModel("faux", "m1") as any,
+        ...(loadExtensions === undefined ? {} : { loadExtensions }),
+      });
       const run = adapter.start(spec(), t.ws);
       return ofType(await collect(run), "tool_result")[0]!;
     };
@@ -440,7 +450,12 @@ describe("PiAdapter (faux model)", () => {
   test("extension lifecycle: session_start runs before the prompt on start and on resume", async () => {
     const t = await setup();
     writeExt(t.root, lifecycleExt(""));
-    const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt, model: t.rt.getPhysicalModel("faux", "m1") as any });
+    const adapter = new PiAdapter({
+      sessionDir: join(t.root, "sessions"),
+      agentDir: join(t.root, "agent"),
+      modelRuntime: t.rt,
+      model: t.rt.getPhysicalModel("faux", "m1") as any,
+    });
     t.core.setResponses([fauxAssistantMessage([fauxToolCall("needs_start", {})]), fauxAssistantMessage("ok")]);
     const run = adapter.start(spec(), t.ws);
     const out = ofType(await collect(run), "tool_result")[0]!;
@@ -456,7 +471,12 @@ describe("PiAdapter (faux model)", () => {
   test("extension lifecycle: a throwing session_start handler fails the run with its message", async () => {
     const t = await setup();
     writeExt(t.root, lifecycleExt(`throw new Error("EXT-BOOM");`));
-    const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt, model: t.rt.getPhysicalModel("faux", "m1") as any });
+    const adapter = new PiAdapter({
+      sessionDir: join(t.root, "sessions"),
+      agentDir: join(t.root, "agent"),
+      modelRuntime: t.rt,
+      model: t.rt.getPhysicalModel("faux", "m1") as any,
+    });
     t.core.setResponses([fauxAssistantMessage("should not run")]);
     const run = adapter.start(spec(), t.ws);
     const evs = await collect(run);
@@ -469,7 +489,12 @@ describe("PiAdapter (faux model)", () => {
   test("extension that fails to load fails the run", async () => {
     const t = await setup();
     writeExt(t.root, `export default function (pi: any) { throw new Error("LOAD-BOOM"); }\n`);
-    const adapter = new PiAdapter({ sessionDir: join(t.root, "sessions"), agentDir: join(t.root, "agent"), modelRuntime: t.rt, model: t.rt.getPhysicalModel("faux", "m1") as any });
+    const adapter = new PiAdapter({
+      sessionDir: join(t.root, "sessions"),
+      agentDir: join(t.root, "agent"),
+      modelRuntime: t.rt,
+      model: t.rt.getPhysicalModel("faux", "m1") as any,
+    });
     const run = adapter.start(spec(), t.ws);
     await collect(run);
     const r = await run.result();
@@ -479,9 +504,7 @@ describe("PiAdapter (faux model)", () => {
 
   test("question is published only after ask_owner's result is persisted", async () => {
     const t = await setup();
-    t.core.setResponses([
-      fauxAssistantMessage([fauxToolCall("ask_owner", { text: "Which db?" }, { id: "q-9" })]),
-    ]);
+    t.core.setResponses([fauxAssistantMessage([fauxToolCall("ask_owner", { text: "Which db?" }, { id: "q-9" })])]);
     const run = t.adapter.start(spec(), t.ws);
     let fileAtQuestion = "";
     let sessionFile = "";
@@ -491,8 +514,15 @@ describe("PiAdapter (faux model)", () => {
     });
     expect((await run.result()).status).toBe("waiting");
     expect(ofType(evs, "question").length).toBe(1);
-    const persisted = fileAtQuestion.split("\n").filter(Boolean).map((l) => JSON.parse(l));
-    expect(persisted.some((en) => en.message?.role === "toolResult" && en.message.toolName === "ask_owner" && en.message.details?.questionId === "q-9")).toBe(true);
+    const persisted = fileAtQuestion
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    expect(
+      persisted.some(
+        (en) => en.message?.role === "toolResult" && en.message.toolName === "ask_owner" && en.message.details?.questionId === "q-9",
+      ),
+    ).toBe(true);
   });
 
   test("machine setup: agentDir settings apply and retries are not disabled", async () => {

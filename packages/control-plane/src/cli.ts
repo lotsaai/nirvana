@@ -21,10 +21,20 @@ function main(argv: string[]): Promise<number> {
     allowPositionals: true,
     strict: false,
     options: {
-      title: { type: "string" }, prompt: { type: "string" }, repo: { type: "string" }, "base-ref": { type: "string" },
-      tag: { type: "string", multiple: true }, runner: { type: "string", multiple: true }, id: { type: "string" },
-      status: { type: "string" }, limit: { type: "string" }, host: { type: "string" }, slots: { type: "string" },
-      session: { type: "string" }, follow: { type: "boolean" }, after: { type: "string" },
+      title: { type: "string" },
+      prompt: { type: "string" },
+      repo: { type: "string" },
+      "base-ref": { type: "string" },
+      tag: { type: "string", multiple: true },
+      runner: { type: "string", multiple: true },
+      id: { type: "string" },
+      status: { type: "string" },
+      limit: { type: "string" },
+      host: { type: "string" },
+      slots: { type: "string" },
+      session: { type: "string" },
+      follow: { type: "boolean" },
+      after: { type: "string" },
     },
   });
   return run(positionals, values as Record<string, any>);
@@ -47,13 +57,30 @@ async function run(pos: string[], v: Record<string, any>): Promise<number> {
   let frame: { t: string; [k: string]: unknown };
   if (cmd === "task" && sub === "create") {
     if (!v.title || !v.prompt || !v.repo) throw new Usage("task create needs --title, --prompt and --repo");
-    frame = { t: "task.create", ...opt({ id: v.id, title: v.title, prompt: v.prompt, repo: v.repo, base_ref: v["base-ref"], runner: v.runner?.[0], required_tags: v.tag }) };
+    frame = {
+      t: "task.create",
+      ...opt({
+        id: v.id,
+        title: v.title,
+        prompt: v.prompt,
+        repo: v.repo,
+        base_ref: v["base-ref"],
+        runner: v.runner?.[0],
+        required_tags: v.tag,
+      }),
+    };
   } else if (cmd === "task" && (sub === "get" || sub === "cancel") && arg) {
     frame = { t: `task.${sub}`, task_id: arg };
   } else if (cmd === "task" && sub === "list") {
     frame = { t: "task.list", ...opt({ status: v.status, limit: int(v.limit, "--limit") }) };
   } else if (cmd === "worker" && sub === "add") {
-    frame = { t: "worker.add", ...opt({ host: v.host }), tags: v.tag ?? [], runners: v.runner ?? ["claude"], capacity: { slots: int(v.slots, "--slots") ?? 1 } };
+    frame = {
+      t: "worker.add",
+      ...opt({ host: v.host }),
+      tags: v.tag ?? [],
+      runners: v.runner ?? ["claude"],
+      capacity: { slots: int(v.slots, "--slots") ?? 1 },
+    };
   } else if (cmd === "transcript" && (sub || v.session) && pos.length <= 2) {
     const target = v.session ? { session_id: v.session } : { task_id: sub };
     after = int(v.after, "--after") ?? 0;
@@ -67,7 +94,12 @@ async function run(pos: string[], v: Record<string, any>): Promise<number> {
     if (frame.t === "transcript.read") {
       // Pages follow the session the first reply resolved to, not the task id.
       let first = true;
-      for await (const page of transcriptPages(c, "session_id" in frame ? { session_id: frame.session_id as string } : { task_id: frame.task_id as string }, after, 1000)) {
+      for await (const page of transcriptPages(
+        c,
+        "session_id" in frame ? { session_id: frame.session_id as string } : { task_id: frame.task_id as string },
+        after,
+        1000,
+      )) {
         const { t: _t, rid: _rid, ...rest } = page;
         out(first ? rest : { ok: page.ok, events: page.events });
         if (!page.ok) return 1;

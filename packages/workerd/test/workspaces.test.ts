@@ -58,7 +58,13 @@ for (const [prefer, skip] of suites) {
 
     test("#13: the driver accepts the pinned commit id (an older commit, a peeled annotated tag, a raw id)", async () => {
       const f = fresh(prefer);
-      for (const [i, [baseRef, want]] of ([["light", up.c1], ["v2", up.c2], [up.c1, up.c1]] as const).entries()) {
+      for (const [i, [baseRef, want]] of (
+        [
+          ["light", up.c1],
+          ["v2", up.c2],
+          [up.c1, up.c1],
+        ] as const
+      ).entries()) {
         const { workspace } = await f.manager.create(f.input(`${f.id}-${i}`, baseRef));
         expect(workspace.baseSha).toBe(want);
         expect(await git(workspace.path, "rev-parse", "HEAD")).toBe(want);
@@ -288,7 +294,9 @@ for (const [prefer, skip] of suites) {
       await p.exited;
       try {
         expect(liveGroupMembers(p.pid)).toEqual([grandchild]);
-        await expect(f.manager.cleanup({ state: "closed", workspace, pgid: p.pid })).rejects.toThrow(/still has live processes|pgid reused/);
+        await expect(f.manager.cleanup({ state: "closed", workspace, pgid: p.pid })).rejects.toThrow(
+          /still has live processes|pgid reused/,
+        );
         expect(liveGroupMembers(p.pid)).toEqual([grandchild]); // not killed
         expect(existsSync(join(workspace.path, "node_modules"))).toBe(true); // nothing deleted
         expect(existsSync(workspace.path)).toBe(true);
@@ -309,7 +317,9 @@ for (const [prefer, skip] of suites) {
       const stranger = Bun.spawn(["sleep", "60"], { detached: true }); // its own group, nothing to do with the session
       try {
         await until(() => liveGroupMembers(stranger.pid).length === 1, "the stranger to show in its group");
-        await expect(f.manager.cleanup({ state: "closed", workspace, pgid: stranger.pid })).rejects.toThrow(/still has live processes|pgid reused/);
+        await expect(f.manager.cleanup({ state: "closed", workspace, pgid: stranger.pid })).rejects.toThrow(
+          /still has live processes|pgid reused/,
+        );
         expect(liveGroupMembers(stranger.pid)).toEqual([stranger.pid]);
       } finally {
         stranger.kill("SIGKILL");

@@ -27,7 +27,10 @@ export class FakeWorker {
   closed: { code: number; reason: string } | null = null;
   private waiters: { pred: (f: Frame) => boolean; resolve: (f: Frame) => void }[] = [];
   private closeWaiters: (() => void)[] = [];
-  private constructor(readonly ws: WebSocket, private o: FakeWorkerOptions) {}
+  private constructor(
+    readonly ws: WebSocket,
+    private o: FakeWorkerOptions,
+  ) {}
 
   static async connect(url: string, o: FakeWorkerOptions): Promise<FakeWorker> {
     const w = await FakeWorker.open(url, o);
@@ -49,10 +52,18 @@ export class FakeWorker {
       ws.addEventListener("open", () => {
         if (hello !== null) ws.send(JSON.stringify(hello));
         else {
-          ws.send(JSON.stringify({
-            t: "hello", role: "worker", token: o.token, tags: o.tags ?? [], runners: o.runners ?? ["claude"],
-            capacity: { slots: o.slots ?? 1 }, version: "fake", sessions: o.sessions ?? [],
-          }));
+          ws.send(
+            JSON.stringify({
+              t: "hello",
+              role: "worker",
+              token: o.token,
+              tags: o.tags ?? [],
+              runners: o.runners ?? ["claude"],
+              capacity: { slots: o.slots ?? 1 },
+              version: "fake",
+              sessions: o.sessions ?? [],
+            }),
+          );
         }
         resolve(w);
       });
@@ -72,7 +83,10 @@ export class FakeWorker {
     const i = this.inbox.findIndex(pred);
     if (i >= 0) return Promise.resolve(this.inbox.splice(i, 1)[0]!);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}; inbox: ${JSON.stringify(this.inbox).slice(0, 500)}`)), this.o.timeoutMs ?? 10_000);
+      const timer = setTimeout(
+        () => reject(new Error(`timed out waiting for ${what}; inbox: ${JSON.stringify(this.inbox).slice(0, 500)}`)),
+        this.o.timeoutMs ?? 10_000,
+      );
       this.waiters.push({ pred, resolve: (f) => (clearTimeout(timer), resolve(f)) });
     });
   }
@@ -102,21 +116,31 @@ export class FakeWorker {
   async events(session_id: string, lease_id: string, events: { seq: number; ts?: string; type?: string; payload?: unknown }[]) {
     const p = this.next((f) => (f.t === "ack" || f.t === "nack") && f.session_id === session_id, "ack/nack");
     this.send({
-      t: "session_events", session_id, lease_id,
+      t: "session_events",
+      session_id,
+      lease_id,
       events: events.map((e) => ({ ts: "t", type: "msg", payload: { seq: e.seq }, ...e })),
     });
     return (await p) as Frame;
   }
   /** Fire a batch without waiting for the reply. */
   fire(session_id: string, lease_id: string, events: { seq: number; ts?: string; type?: string; payload?: unknown }[]) {
-    this.send({ t: "session_events", session_id, lease_id, events: events.map((e) => ({ ts: "t", type: "msg", payload: { seq: e.seq }, ...e })) });
+    this.send({
+      t: "session_events",
+      session_id,
+      lease_id,
+      events: events.map((e) => ({ ts: "t", type: "msg", payload: { seq: e.seq }, ...e })),
+    });
   }
 
   /**
    * The whole happy path as a script: claim, open, `count` events in batches, then a result. Returns the ids and the
    * final ack. `afterOpen` runs before the first event (e.g. to observe a mid-run transcript).
    */
-  async runTask(task_id: string, o: { count?: number; batch?: number; status?: "completed" | "failed" | "aborted"; stopBeforeResult?: boolean } = {}) {
+  async runTask(
+    task_id: string,
+    o: { count?: number; batch?: number; status?: "completed" | "failed" | "aborted"; stopBeforeResult?: boolean } = {},
+  ) {
     const c = await this.claim(task_id);
     if (!c.ok) throw new Error(`claim failed: ${c.reason}`);
     const lease_id = c.lease_id as string;
@@ -127,10 +151,16 @@ export class FakeWorker {
     const batch = o.batch ?? 50;
     let ack: Frame | undefined;
     for (let s = 1; s <= count; s += batch) {
-      ack = await this.events(session_id, lease_id, Array.from({ length: Math.min(batch, count - s + 1) }, (_, i) => ({ seq: s + i })));
+      ack = await this.events(
+        session_id,
+        lease_id,
+        Array.from({ length: Math.min(batch, count - s + 1) }, (_, i) => ({ seq: s + i })),
+      );
     }
     if (!o.stopBeforeResult) {
-      ack = await this.events(session_id, lease_id, [{ seq: count + 1, type: "result", payload: { status: o.status ?? "completed", summary: "done" } }]);
+      ack = await this.events(session_id, lease_id, [
+        { seq: count + 1, type: "result", payload: { status: o.status ?? "completed", summary: "done" } },
+      ]);
     }
     return { lease_id, session_id, ack: ack! };
   }
@@ -146,5 +176,7 @@ export class FakeWorker {
 /** `onOffer` policies. */
 /** Claim every offer at once; the `res` lands in the inbox. */
 export const claimOffers = (f: Frame, w: FakeWorker) => w.send({ t: "claim", rid: newId(), task_id: f.task_id });
-export const declineOffers = (reason = "workspace retained") => (f: Frame, w: FakeWorker) =>
-  w.send({ t: "decline", task_id: f.task_id, reason });
+export const declineOffers =
+  (reason = "workspace retained") =>
+  (f: Frame, w: FakeWorker) =>
+    w.send({ t: "decline", task_id: f.task_id, reason });

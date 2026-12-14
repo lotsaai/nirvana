@@ -13,14 +13,22 @@ const list = (values: readonly string[]) => sql.raw(values.map((v) => `'${v}'`).
 export const workers = sqliteTable("workers", {
   id: text().primaryKey(),
   host: text().notNull(),
-  tags: text({ mode: "json" }).$type<string[]>().notNull().default(sql`'[]'`),
-  runners: text({ mode: "json" }).$type<string[]>().notNull().default(sql`'[]'`),
+  tags: text({ mode: "json" })
+    .$type<string[]>()
+    .notNull()
+    .default(sql`'[]'`),
+  runners: text({ mode: "json" })
+    .$type<string[]>()
+    .notNull()
+    .default(sql`'[]'`),
   capacity: text({ mode: "json" }).$type<{ slots: number }>().notNull(),
   version: text().notNull().default(""),
   /** sha256 of the worker's token; the token itself is never stored. */
   tokenHash: text(),
   lastSeenAt: integer(),
-  status: text({ enum: ["online", "offline"] }).notNull().default("offline"),
+  status: text({ enum: ["online", "offline"] })
+    .notNull()
+    .default("offline"),
 });
 
 export const tasks = sqliteTable(
@@ -31,18 +39,20 @@ export const tasks = sqliteTable(
     prompt: text().notNull(),
     repo: text().notNull(),
     baseRef: text().notNull(),
-    requiredTags: text({ mode: "json" }).$type<string[]>().notNull().default(sql`'[]'`),
-    runner: text({ enum: ["claude", "pi", "any"] }).notNull().default("any"),
+    requiredTags: text({ mode: "json" })
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'`),
+    runner: text({ enum: ["claude", "pi", "any"] })
+      .notNull()
+      .default("any"),
     limits: text({ mode: "json" }).$type<Record<string, number>>(),
     status: text({ enum: TASK_STATUS }).notNull().default("queued"),
     attempts: integer().notNull().default(0),
     createdAt: integer().notNull(),
     updatedAt: integer().notNull(),
   },
-  (t) => [
-    check("tasks_status_ck", sql`${t.status} IN (${list(TASK_STATUS)})`),
-    index("tasks_status_created").on(t.status, t.createdAt),
-  ],
+  (t) => [check("tasks_status_ck", sql`${t.status} IN (${list(TASK_STATUS)})`), index("tasks_status_created").on(t.status, t.createdAt)],
 );
 
 export const leases = sqliteTable(
@@ -66,9 +76,13 @@ export const leases = sqliteTable(
     check("leases_release_ck", sql`(${t.releasedAt} IS NULL) = (${t.releaseReason} IS NULL)`),
     check("leases_reason_ck", sql`${t.releaseReason} IS NULL OR ${t.releaseReason} IN (${list(RELEASE_REASON)})`),
     // At most one active (unreleased) lease per task, enforced by the database.
-    uniqueIndex("leases_one_active").on(t.taskId).where(sql`${t.releasedAt} IS NULL`),
+    uniqueIndex("leases_one_active")
+      .on(t.taskId)
+      .where(sql`${t.releasedAt} IS NULL`),
     index("leases_task").on(t.taskId),
-    index("leases_expiry").on(t.expiresAt).where(sql`${t.releasedAt} IS NULL`),
+    index("leases_expiry")
+      .on(t.expiresAt)
+      .where(sql`${t.releasedAt} IS NULL`),
   ],
 );
 

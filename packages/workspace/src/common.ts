@@ -92,15 +92,18 @@ export async function assertWorktreeClean(taskId: string, wsPath: string, ignore
  */
 export async function headReflogOrphans(wsPath: string): Promise<string[]> {
   const reflog = await gitChecked(["reflog", "show", "--format=%H", "HEAD"], wsPath, LISTING);
-  const shas = [...new Set(reflog.split("\n").map((l) => l.trim()).filter(Boolean))];
+  const shas = [
+    ...new Set(
+      reflog
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean),
+    ),
+  ];
   const orphans = new Set<string>();
   // Chunked only to keep argv small; the unreachable set of a union is the union of the unreachable sets.
   for (let i = 0; i < shas.length; i += 200) {
-    const out = await gitChecked(
-      ["rev-list", ...shas.slice(i, i + 200), "--not", "--branches", "--tags", "--remotes"],
-      wsPath,
-      LISTING,
-    );
+    const out = await gitChecked(["rev-list", ...shas.slice(i, i + 200), "--not", "--branches", "--tags", "--remotes"], wsPath, LISTING);
     for (const l of out.split("\n")) if (l.trim()) orphans.add(l.trim());
   }
   return [...orphans];
@@ -110,7 +113,10 @@ export function orphanError(taskId: string, orphans: string[]): Error {
   return new Error(
     `workspace ${taskId}: ${orphans.length} commit(s) in the HEAD reflog are not reachable from any branch, tag or remote ` +
       `and would be lost with the worktree; put them on a branch or pass discardChanges: true\n` +
-      orphans.slice(0, 20).map((s) => s.slice(0, 12)).join("\n"),
+      orphans
+        .slice(0, 20)
+        .map((s) => s.slice(0, 12))
+        .join("\n"),
   );
 }
 

@@ -13,9 +13,7 @@ export function checkRefFormat(name: string): boolean {
   return name.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
 }
 
-export type BaseRef =
-  | { ok: true; kind: "sha" | "ref" | "name"; value: string }
-  | { ok: false; reason: string };
+export type BaseRef = { ok: true; kind: "sha" | "ref" | "name"; value: string } | { ok: false; reason: string };
 
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 

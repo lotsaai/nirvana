@@ -78,9 +78,7 @@ describe("create", () => {
 
   test("a base ref that looks like an option is rejected, not interpreted", async () => {
     const f = fresh();
-    await expect(
-      f.driver.create({ taskId: f.id, repoPath: repo, baseRef: "--output=/tmp/x" }),
-    ).rejects.toThrow(/rev-parse.*failed/);
+    await expect(f.driver.create({ taskId: f.id, repoPath: repo, baseRef: "--output=/tmp/x" })).rejects.toThrow(/rev-parse.*failed/);
     expect(existsSync(join(tmp, "ws", f.id, f.id))).toBe(false);
   });
 
@@ -96,7 +94,11 @@ describe("create", () => {
       await f.driver.destroy(ws, { deleteBranch: true });
       expect(existsSync(ws.path)).toBe(false);
     } finally {
-      for (const [k, v] of [["GIT_DIR", saved.d], ["GIT_WORK_TREE", saved.w], ["GIT_INDEX_FILE", saved.i]] as const) {
+      for (const [k, v] of [
+        ["GIT_DIR", saved.d],
+        ["GIT_WORK_TREE", saved.w],
+        ["GIT_INDEX_FILE", saved.i],
+      ] as const) {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
@@ -126,9 +128,7 @@ describe("destroy", () => {
     const f = fresh();
     const ws = await create(f);
     await f.driver.destroy(ws);
-    await expect(f.driver.destroy({ ...ws, repoPath: tmp }, { deleteBranch: true })).rejects.toThrow(
-      /failed/,
-    );
+    await expect(f.driver.destroy({ ...ws, repoPath: tmp }, { deleteBranch: true })).rejects.toThrow(/failed/);
   });
 
   test("a failing cleanup prune is reported even without deleteBranch", async () => {
@@ -190,7 +190,10 @@ describe("destroy", () => {
     await writeFile(join(ws.path, "b.txt"), "b\n");
     await git(ws.path, "add", ".");
     await git(ws.path, "commit", "-q", "-m", "two files");
-    for (const [file, flag] of [["a.txt", "--skip-worktree"], ["b.txt", "--assume-unchanged"]] as const) {
+    for (const [file, flag] of [
+      ["a.txt", "--skip-worktree"],
+      ["b.txt", "--assume-unchanged"],
+    ] as const) {
       await git(ws.path, "update-index", flag, file);
       await writeFile(join(ws.path, file), "hidden edit\n");
       expect(await git(ws.path, "status", "--porcelain")).toBe(""); // status cannot see it
@@ -333,9 +336,14 @@ describe("exec", () => {
   test("truncates output per stream with a marker", async () => {
     const f = fresh();
     const ws = await create(f);
-    const r = await f.driver.exec(ws, ["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a; head -c 10 /dev/zero | tr '\\0' b >&2"], undefined, {
-      maxOutputBytes: 100,
-    });
+    const r = await f.driver.exec(
+      ws,
+      ["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a; head -c 10 /dev/zero | tr '\\0' b >&2"],
+      undefined,
+      {
+        maxOutputBytes: 100,
+      },
+    );
     expect(r.code).toBe(0);
     expect(r.truncated).toBe(true);
     expect(r.timedOut).toBe(false);
@@ -359,7 +367,10 @@ describe("truncated git output fails closed", () => {
     ).rejects.toThrow(/truncated/);
     // Without the flag, or when only stderr is huge, a successful command does not throw.
     await runChecked(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a"], tmp, safeEnv(), { maxOutputBytes: 100 });
-    await runChecked(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a >&2"], tmp, safeEnv(), { maxOutputBytes: 100, requireCompleteOutput: true });
+    await runChecked(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a >&2"], tmp, safeEnv(), {
+      maxOutputBytes: 100,
+      requireCompleteOutput: true,
+    });
     expect(await runChecked(["echo", "ok"], tmp, safeEnv(), { maxOutputBytes: 100 })).toBe("ok\n");
   });
 
