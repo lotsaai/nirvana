@@ -67,7 +67,7 @@ export interface WorkspaceManager {
 }
 
 /**
- * Delete the ignored files that sit under an allowlisted directory name (at any depth: monorepos keep one
+ * Delete the ignored files that sit under an allowlisted directory name (a file that merely has such a name is not build output) (at any depth: monorepos keep one
  * node_modules per package). The exact paths are worked out from git's list of ignored files and handed to
  * `git clean -fdX` as literal pathspecs. Not as globs: git treats an ignored directory as matching a wildcard
  * pathspec, so a recursive glob for node_modules would also delete `.jj/`. `-X` removes ignored files only, so tracked and
@@ -81,7 +81,7 @@ async function removeBuildOutput(wsPath: string, names: string[]): Promise<void>
     if (file === "") continue;
     const parts = file.split("/");
     if (parts[0] === ".git" || parts[0] === ".jj") continue;
-    const at = parts.findIndex((p) => allowed.has(p));
+    const at = parts.findIndex((p, i) => i < parts.length - 1 && allowed.has(p)); // directories only: not the file itself
     if (at >= 0) targets.add(parts.slice(0, at + 1).join("/"));
   }
   const paths = [...targets];

@@ -202,6 +202,17 @@ for (const [prefer, skip] of suites) {
       expect(await readFile(join(workspace.path, "target", "mine.txt"), "utf8")).toBe("not ignored\n");
     });
 
+    test("row 4: an ignored regular file that merely has an allowlisted name is not build output and blocks", async () => {
+      const f = fresh(prefer);
+      const { workspace } = await finished(f);
+      await writeFile(join(f.mirror, "info", "exclude"), "/dist\n"); // ignore a top-level entry `dist` ...
+      await rm(join(workspace.path, "dist"), { recursive: true, force: true });
+      await writeFile(join(workspace.path, "dist"), "a file, not a directory\n"); // ... which here is a file
+      await expect(f.manager.cleanup({ state: "closed", workspace, pgid: null })).rejects.toThrow(/dist/);
+      expect(await readFile(join(workspace.path, "dist"), "utf8")).toBe("a file, not a directory\n");
+      expect(existsSync(join(workspace.path, "node_modules"))).toBe(false); // real build directories still went
+    });
+
     test("uncommitted work blocks, even in a state that allows cleanup", async () => {
       const f = fresh(prefer);
       const { workspace } = await finished(f);
