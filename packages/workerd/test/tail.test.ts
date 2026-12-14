@@ -182,3 +182,54 @@ test("watch drains a big backlog across several turns of the event loop instead 
   expect(partial.length).toBeGreaterThan(2); // the loop ran while the backlog was still being drained
   expect(d.store.get(s.id)!.lastSeq).toBe(N);
 });
+
+test("a tailed line whose payload overflows to Infinity becomes an invalid_line and does not block the session", () => {
+  const { d, s } = setup();
+  logRaw(s.dir, '{"type":"metric","payload":1e400}\n');
+  logLine(s.dir, "after");
+  d.tail.drain(s.id);
+  expect(types(d, s.id)).toEqual(["invalid_line", "after"]);
+  expect(d.store.get(s.id)!.lastSeq).toBe(2);
+});
+
+test("skipping over-long lines counts against the poll budget: many short turns, offset stays until the newline", () => {
+  const { d, s } = setup();
+  const tail = createTail({ db: d.db, outbox: d.outbox, store: d.store, chunkBytes: 1024, maxLineBytes: 2048, pollBytes: 4096 });
+  const long = (c: string) => `{"type":"huge","payload":"${c.repeat(40_000)}"}\n`;
+  logLine(s.dir, "before");
+  logRaw(s.dir, long("x"));
+  logRaw(s.dir, long("y"));
+  logLine(s.dir, "after");
+  const total = Buffer.byteLength(readFileSync(join(s.dir, "events.jsonl"), "utf8"));
+  const first = tail.pass(s.id, 4096);
+  expect(first.more).toBe(true); // one budget, not the whole 80 KB backlog
+  expect(types(d, s.id)).toEqual(["before"]);
+  const lineStart = d.store.get(s.id)!.logOffset;
+  let turns = 1;
+  for (let r = first; r.more; turns++) {
+    r = tail.pass(s.id, 4096);
+    if (types(d, s.id).length === 1) expect(d.store.get(s.id)!.logOffset).toBe(lineStart); // not past the line before its newline
+    if (turns > 1000) throw new Error("no progress");
+  }
+  expect(turns).toBeGreaterThan(10);
+  expect(types(d, s.id)).toEqual(["before", "invalid_line", "invalid_line", "after"]);
+  expect(d.store.get(s.id)!.logOffset).toBe(total);
+});
+
+test("detecting over-long lines counts the window it read against the poll budget", () => {
+  const { d, s } = setup();
+  const tail = createTail({ db: d.db, outbox: d.outbox, store: d.store, chunkBytes: 1024, maxLineBytes: 2048, pollBytes: 4096 });
+  const N = 10;
+  for (let i = 0; i < N; i++) logRaw(s.dir, "x".repeat(2048 + 9) + "\n"); // each line is maxLine + 10 bytes with its newline
+  logLine(s.dir, "after");
+  const first = tail.pass(s.id, 4096);
+  expect(first.more).toBe(true);
+  expect(first.count).toBeLessThanOrEqual(3); // about one budget of lines, not all ten
+  let turns = 1;
+  for (let r = first; r.more; turns++) {
+    r = tail.pass(s.id, 4096);
+    if (turns > 100) throw new Error("no progress");
+  }
+  expect(turns).toBeGreaterThan(3);
+  expect(types(d, s.id)).toEqual([...Array(N).fill("invalid_line"), "after"]);
+});

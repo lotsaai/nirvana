@@ -110,6 +110,9 @@ export function createOutbox(db: WorkerDb, o: OutboxOptions) {
       if (opts.terminal && !ResultPayload.safeParse(safe).success) {
         throw new EnqueueError("bad_event", "a result needs status completed, failed or aborted");
       }
+      // The control plane rejects a payload that arrives as JSON null (Infinity, NaN, a function, a toJSON returning null).
+      const wire = JSON.stringify(safe);
+      if (wire === undefined || wire === "null") throw new EnqueueError("bad_event", "payload is not JSON-encodable");
       safe = boundPayload(safeType, ts, safe);
     } catch (e) {
       if (e instanceof EnqueueError) throw e;
