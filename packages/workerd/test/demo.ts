@@ -6,21 +6,23 @@ import { join } from "node:path";
 import { mirrorPath } from "../src/index.ts";
 import { prompt } from "./daemon-utils.ts";
 import { git, isolateHome, makeUpstream, noGit } from "./helpers.ts";
-import { FAKE_ADAPTER_MODULE, WORKER_NAME, startStack } from "./stack.ts";
+import { FAKE_ADAPTER_MODULE, WORKER_NAME, startStack, type Stack } from "./stack.ts";
 
 if (noGit) {
   console.error(`demo needs git: ${noGit}`);
   process.exit(1);
 }
-const home = await isolateHome(); // the demo never reads or writes your git/jj configuration
-const upstream = await makeUpstream(home.dir);
-const stack = await startStack({
-  dir: mkdtempSync(join(tmpdir(), "nirvana-demo-")),
-  testAdapter: FAKE_ADAPTER_MODULE,
-  home: process.env.HOME,
-});
+let home: Awaited<ReturnType<typeof isolateHome>> | undefined;
+let stack: Stack | undefined;
 let failed = false;
 try {
+  home = await isolateHome(); // the demo never reads or writes your git/jj configuration
+  const upstream = await makeUpstream(home.dir);
+  stack = await startStack({
+    dir: mkdtempSync(join(tmpdir(), "nirvana-demo-")),
+    testAdapter: FAKE_ADAPTER_MODULE,
+    home: process.env.HOME,
+  });
   console.log(`control plane ${stack.url}, worker ${WORKER_NAME} (fake adapter, temp dirs)`);
   const taskId = await stack.createTask({
     title: "demo",
@@ -45,8 +47,8 @@ try {
   console.error(`demo failed: ${(e as Error).message}`);
   failed = true;
 } finally {
-  await stack.stop();
-  await home.restore();
+  await stack?.stop();
+  await home?.restore();
 }
 console.log(failed ? "demo failed" : "stopped; temp directories removed");
 process.exit(failed ? 1 : 0);
