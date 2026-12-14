@@ -2,7 +2,16 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createJjDriver, jjUnsupportedReason, probeTools, run, safeEnv, type JjWorkspace, type Workspace } from "../src/index.ts";
+import {
+  createJjDriver,
+  jjHubPath,
+  jjUnsupportedReason,
+  probeTools,
+  run,
+  safeEnv,
+  type JjWorkspace,
+  type Workspace,
+} from "../src/index.ts";
 import { git, gitRun, isolateHome, jj, makeRepos, must } from "./helpers.ts";
 
 const unsupported = jjUnsupportedReason(await probeTools());
@@ -232,6 +241,40 @@ describe.skipIf(!!unsupported)("jj driver: hub initialization is serialized (tri
     for (const r of out) expect(r.code).toBe(0);
     expect((await readdir(join(f.root, ".hub"))).filter((e) => !e.includes("."))).toHaveLength(1);
   });
+
+  // git reads every worktrees/* admin dir of the mirror during `worktree add`; a concurrent add has created its dir before
+  // it has written commondir, and the reader dies with "failed to read .../commondir". The add must wait for it.
+  test("a workspace add waits while another add is mid-flight in the same mirror", async () => {
+    const f = fresh();
+    await f.create(`${f.id}-a`); // the hub exists now, so only the worktree add is left to serialize
+    const admin = join(mirror, "worktrees", `${f.id}-half`);
+    const lock = `${jjHubPath(f.root, mirror)}.worktrees.lock`;
+    // What a concurrent `git worktree add` leaves for a moment: its admin dir exists, its commondir is still empty.
+    await mkdir(admin, { recursive: true });
+    await writeFile(join(admin, "gitdir"), join(home.dir, "nowhere", ".git"));
+    await writeFile(join(admin, "HEAD"), "ref: refs/heads/half\n");
+    await writeFile(join(admin, "commondir"), "");
+    await mkdir(lock); // ...and that other add holds the worktree lock
+    try {
+      let settled = false;
+      const outcome = f
+        .create(`${f.id}-b`)
+        .then(
+          () => "created",
+          (e: Error) => e.message,
+        )
+        .finally(() => void (settled = true));
+      await Bun.sleep(500);
+      expect(settled).toBe(false); // waiting for the lock, not racing the half-written admin dir
+      await rm(admin, { recursive: true, force: true }); // the other add finishes...
+      await rm(lock, { recursive: true, force: true }); // ...and releases
+      expect(await outcome).toBe("created");
+    } finally {
+      await rm(admin, { recursive: true, force: true });
+      await rm(lock, { recursive: true, force: true });
+    }
+    expect(await git(mirror, "worktree", "list")).toContain(`${f.id}-b`);
+  }, 30_000);
 });
 
 describe.skipIf(!!unsupported)("jj driver: checkpoint", () => {

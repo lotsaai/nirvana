@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, rename, rm, stat, utimes } from "node:fs/promises";
+import { appendFile, mkdir, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { run, runChecked, safeEnv, type RunOptions } from "./exec.ts";
 import {
@@ -17,6 +17,7 @@ import {
   withRepoLock,
 } from "./common.ts";
 import { jjHubPath } from "./handle.ts";
+import { LOCK_STALE_MS, withHubLock, withWorktreeLock } from "./lock.ts";
 import type { CreateWorkspaceOptions, DestroyWorkspaceOptions, ExecOptions, Workspace, WorkspaceDriver } from "./types.ts";
 
 export interface JjDriverOptions {
@@ -34,51 +35,6 @@ export interface JjDriverOptions {
 
 const JJ_USER = "nirvana";
 const JJ_EMAIL = "nirvana@localhost";
-
-/** In-process half of hub-init serialization, keyed by hub path. The lock directory covers other processes. */
-const hubMutex = new Map<string, Promise<void>>();
-const LOCK_STALE_MS = 2 * 60 * 1000;
-const LOCK_WAIT_MS = 3 * 60 * 1000;
-
-async function withHubLock<T>(hub: string, staleMs: number, fn: () => Promise<T>): Promise<T> {
-  const prev = hubMutex.get(hub) ?? Promise.resolve();
-  let release!: () => void;
-  const mine = new Promise<void>((r) => (release = r));
-  const tail = prev.then(() => mine);
-  hubMutex.set(hub, tail);
-  await prev;
-  const lockDir = `${hub}.lock`;
-  try {
-    await mkdir(join(hub, ".."), { recursive: true });
-    const deadline = Date.now() + LOCK_WAIT_MS;
-    for (;;) {
-      try {
-        await mkdir(lockDir); // atomic: exactly one process wins
-        break;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-        const age = await stat(lockDir).then(
-          (s) => Date.now() - s.mtimeMs,
-          () => 0,
-        );
-        if (age > staleMs) await rm(lockDir, { recursive: true, force: true }); // holder died
-        else if (Date.now() > deadline) throw new Error(`timed out waiting for hub lock ${lockDir}`);
-        else await Bun.sleep(25);
-      }
-    }
-    // Keep the lock fresh while we hold it, so a slow init is never mistaken for a dead holder.
-    const refresh = setInterval(() => void utimes(lockDir, new Date(), new Date()).catch(() => {}), Math.max(10, staleMs / 4));
-    try {
-      return await fn();
-    } finally {
-      clearInterval(refresh);
-      await rm(lockDir, { recursive: true, force: true });
-    }
-  } finally {
-    release();
-    if (hubMutex.get(hub) === tail) hubMutex.delete(hub);
-  }
-}
 
 const lines = (s: string) =>
   s
@@ -111,6 +67,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
   }
 
   const hubPathFor = (repo: string) => jjHubPath(root, repo);
+  const worktreeLocked = <T>(repo: string, fn: () => Promise<T>) => withWorktreeLock(root, repo, fn, opts.lockStaleMs ?? LOCK_STALE_MS);
 
   /** Create the hub once per source repo, even with concurrent creators in this or another process. */
   async function ensureHub(repo: string): Promise<string> {
@@ -239,7 +196,9 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
       let createdBookmark = false;
       let workspaceAdded = false;
       try {
-        await jjChecked(["workspace", "add", "--colocate", "--name", workspaceName, "-r", commitRevset(baseSha), path], hub);
+        await worktreeLocked(repo, () =>
+          jjChecked(["workspace", "add", "--colocate", "--name", workspaceName, "-r", commitRevset(baseSha), path], hub),
+        );
         workspaceAdded = true;
         await jjChecked(["bookmark", "create", branch, "-r", commitRevset(baseSha)], path);
         createdBookmark = true;
@@ -270,7 +229,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         }
         await attempt("remove directory", async () => {
           await rm(path, { recursive: true, force: true });
-          await gitChecked(["worktree", "prune"], repo);
+          await worktreeLocked(repo, () => gitChecked(["worktree", "prune"], repo));
         });
         const err = e instanceof Error ? e : new Error(String(e));
         if (problems.length > 0) err.message += `\n(rollback incomplete: ${problems.join("; ")})`;
@@ -331,9 +290,11 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         if (present) {
           await opts.beforeRemove?.(ws);
           // Not forced without discardChanges: a file that appears after the checks blocks the removal.
-          await gitChecked(["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path], ws.repoPath);
+          await worktreeLocked(ws.repoPath, () =>
+            gitChecked(["worktree", "remove", ...(dopts.discardChanges ? ["--force"] : []), "--", ws.path], ws.repoPath),
+          );
         }
-        await gitChecked(["worktree", "prune"], ws.repoPath);
+        await worktreeLocked(ws.repoPath, () => gitChecked(["worktree", "prune"], ws.repoPath));
         if (existsSync(ws.hubPath)) {
           // forget exits 0 for an unknown name, so confirm through the list.
           if ((await workspaceNames(ws.hubPath)).includes(ws.workspaceName)) {
@@ -348,7 +309,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
             await exportAndVerify(ws.hubPath, ws.repoPath, ws.branch, undefined);
           }
         } else if (dopts.deleteBranch && (await refSha(ws.repoPath, `refs/heads/${ws.branch}`)) !== undefined) {
-          await gitChecked(["branch", "-D", "--", ws.branch], ws.repoPath);
+          await worktreeLocked(ws.repoPath, () => gitChecked(["branch", "-D", "--", ws.branch], ws.repoPath));
         }
       };
       if (dopts.deleteBranch) await withRepoLock(ws.repoPath, finish);

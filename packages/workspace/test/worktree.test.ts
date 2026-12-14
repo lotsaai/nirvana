@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createWorktreeDriver, run, runChecked, safeEnv } from "../src/index.ts";
+import { createWorktreeDriver, jjHubPath, run, runChecked, safeEnv } from "../src/index.ts";
 import { collect, GRACE_MS, type CollectControl } from "../src/exec.ts";
 import { isolateHome, must } from "./helpers.ts";
 
@@ -104,6 +104,37 @@ describe("create", () => {
       }
     }
   });
+
+  // git reads every worktrees/* admin dir during `worktree add`; a concurrent add has created its dir before it has
+  // written commondir, and the reader dies with "failed to read .../commondir". The add must wait for it.
+  test("an add waits while another add is mid-flight in the same repository", async () => {
+    const f = fresh();
+    const admin = join(repo, ".git", "worktrees", `${f.id}-half`);
+    const lock = `${jjHubPath(join(tmp, "ws", f.id), repo)}.worktrees.lock`;
+    await mkdir(admin, { recursive: true });
+    await writeFile(join(admin, "gitdir"), join(tmp, "nowhere", ".git"));
+    await writeFile(join(admin, "HEAD"), "ref: refs/heads/half\n");
+    await writeFile(join(admin, "commondir"), "");
+    await mkdir(join(lock, ".."), { recursive: true });
+    await mkdir(lock);
+    try {
+      let settled = false;
+      const outcome = create(f)
+        .then(
+          () => "created",
+          (e: Error) => e.message,
+        )
+        .finally(() => void (settled = true));
+      await Bun.sleep(500);
+      expect(settled).toBe(false);
+      await rm(admin, { recursive: true, force: true });
+      await rm(lock, { recursive: true, force: true });
+      expect(await outcome).toBe("created");
+    } finally {
+      await rm(admin, { recursive: true, force: true });
+      await rm(lock, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe("destroy", () => {
