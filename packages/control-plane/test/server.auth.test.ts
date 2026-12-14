@@ -1,6 +1,7 @@
+import { must } from "./helpers.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { tasks, workers } from "@nirvana/db";
-import { newId } from "@nirvana/protocol";
+import { newId, type Json } from "@nirvana/protocol";
 import { AdminClient } from "../src/index.ts";
 import { FakeWorker, startHarness, type Harness } from "./utils/index.ts";
 
@@ -8,9 +9,9 @@ let h: Harness;
 afterEach(async () => h?.stop());
 
 const rawSocket = (url: string) =>
-  new Promise<{ ws: WebSocket; closed: Promise<{ code: number }>; frames: any[] }>((resolve) => {
+  new Promise<{ ws: WebSocket; closed: Promise<{ code: number }>; frames: Json[] }>((resolve) => {
     const ws = new WebSocket(url);
-    const frames: any[] = [];
+    const frames: Json[] = [];
     const closed = new Promise<{ code: number }>((r) => ws.addEventListener("close", (e) => r({ code: e.code })));
     ws.addEventListener("message", (m) => frames.push(JSON.parse(String(m.data))));
     ws.addEventListener("open", () => resolve({ ws, closed, frames }));
@@ -53,11 +54,11 @@ describe("auth", () => {
     h = await startHarness();
     await expect(AdminClient.connect(h.url, "wrong")).rejects.toThrow(/4401/u);
     const w = await FakeWorker.open(h.url, { token: "wrong" });
-    expect((await w.whenClosed(), w.closed!.code)).toBe(4401);
+    expect((await w.whenClosed(), must(w.closed, "w.closed").code)).toBe(4401);
     // admin token presented as a worker
     const w2 = await FakeWorker.open(h.url, { token: h.adminToken });
     await w2.whenClosed();
-    expect(w2.closed!.code).toBe(4401);
+    expect(must(w2.closed, "w2.closed").code).toBe(4401);
     // worker token presented as admin
     const { token } = await h.addWorker();
     await expect(AdminClient.connect(h.url, token)).rejects.toThrow(/4401/u);
@@ -68,7 +69,7 @@ describe("auth", () => {
     const { worker } = await h.addWorker();
     worker.send({ t: "task.create", rid: newId(), title: "t", prompt: "p", repo: "r" });
     await worker.whenClosed();
-    expect(worker.closed!.code).toBe(4403);
+    expect(must(worker.closed, "worker.closed").code).toBe(4403);
     expect(h.db.select().from(tasks).all()).toEqual([]);
 
     const a = await h.track(await AdminClient.connect(h.url, h.adminToken));
@@ -76,9 +77,9 @@ describe("auth", () => {
     expect(res.ok).toBe(true);
     // admin sends a worker frame
     const rid = newId();
-    (a as any).ws.send(JSON.stringify({ t: "claim", rid, task_id: newId() }));
+    a["ws"].send(JSON.stringify({ t: "claim", rid, task_id: newId() }));
     await a.whenClosed();
-    expect(a.closed!.code).toBe(4403);
+    expect(must(a.closed, "a.closed").code).toBe(4403);
   });
 
   test("a revoked-looking state: a worker row without a token hash can never log in", async () => {
@@ -89,15 +90,15 @@ describe("auth", () => {
       .run();
     const w = await FakeWorker.open(h.url, { token: "" });
     await w.whenClosed();
-    expect(w.closed!.code).toBe(4401);
+    expect(must(w.closed, "w.closed").code).toBe(4401);
   });
 
   test("a frame over maxPayloadLength drops the connection", async () => {
     h = await startHarness();
     const a = await h.track(await AdminClient.connect(h.url, h.adminToken));
-    (a as any).ws.send(JSON.stringify({ t: "task.list", rid: newId(), pad: "x".repeat(5 * 1024 * 1024) }));
+    a["ws"].send(JSON.stringify({ t: "task.list", rid: newId(), pad: "x".repeat(5 * 1024 * 1024) }));
     await a.whenClosed();
-    expect(a.closed!.code).toBe(1009);
+    expect(must(a.closed, "a.closed").code).toBe(1009);
   });
 });
 

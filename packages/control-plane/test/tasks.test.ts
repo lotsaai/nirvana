@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
-import { openControlDb } from "@nirvana/db";
+import { openControlDb, openSqlite } from "@nirvana/db";
+import * as schema from "@nirvana/db";
+import { drizzle } from "drizzle-orm/bun-sqlite";
 import { claim, createTask, getTask, listTasks, sweep, cancel } from "../src/index.ts";
-import { addTask, addWorker, fileDb, memDb, at } from "./helpers.ts";
+import { addTask, addWorker, fileDb, memDb, at, must } from "./helpers.ts";
 
 test("getTask returns the task, its active lease and the lease history", () => {
   const { db } = memDb();
@@ -11,7 +13,7 @@ test("getTask returns the task, its active lease and the lease history", () => {
   const c1 = claim(db, { taskId: t, workerId: w, ttlMs: 10, now: at(0) }) as { leaseId: string };
   sweep(db, { now: at(10) });
   const c2 = claim(db, { taskId: t, workerId: w, ttlMs: 1000, now: at(20) }) as { leaseId: string };
-  const got = getTask(db, t)!;
+  const got = must(getTask(db, t), "getTask(db, t)");
   expect(got.leases.map((l) => l.id)).toEqual([c1.leaseId, c2.leaseId]);
   expect(got.activeLease?.id).toBe(c2.leaseId);
   expect(got.leases[0]).toMatchObject({ releaseReason: "expired" });
@@ -21,14 +23,14 @@ test("getTask returns the task, its active lease and the lease history", () => {
 test("listTasks pages by (created_at, id) and filters by status", () => {
   const { db } = memDb();
   const ids = [5, 1, 3, 3, 2].map((createdAt) => addTask(db, { createdAt, updatedAt: createdAt }));
-  cancel(db, { taskId: ids[0]!, now: at(9) });
+  cancel(db, { taskId: must(ids[0], "ids[0]"), now: at(9) });
   const seen: string[] = [];
   let after: { createdAt: number; id: string } | undefined;
   for (;;) {
     const page = listTasks(db, { limit: 2, ...(after ? { after } : {}) });
     if (!page.length) break;
     seen.push(...page.map((x) => x.id));
-    const last = page.at(-1)!;
+    const last = must(page.at(-1), "page.at(-1)");
     after = { createdAt: last.createdAt, id: last.id };
   }
   expect(seen.length).toBe(5);
@@ -36,7 +38,7 @@ test("listTasks pages by (created_at, id) and filters by status", () => {
   expect(
     seen.map((id) => db.$client.query("select created_at c from tasks where id = ?").get(id) as { c: number }).map((r) => r.c),
   ).toEqual([1, 2, 3, 3, 5]);
-  expect(listTasks(db, { status: "cancelled", limit: 10 }).map((x) => x.id)).toEqual([ids[0]!]);
+  expect(listTasks(db, { status: "cancelled", limit: 10 }).map((x) => x.id)).toEqual([must(ids[0], "ids[0]")]);
 });
 
 test("cancel: queued, replay, and a finished task is bad_state", () => {
@@ -58,41 +60,20 @@ test("getTask reads the task and its leases from one snapshot", () => {
   const w = addWorker(db);
   const t = addTask(db);
   let fired = 0;
-  const hook = (target: any) => {
-    const select = target.select.bind(target);
-    let first = true;
-    target.select = (...args: unknown[]) => {
-      const root = select(...args);
-      if (!first) return root;
-      first = false;
-      const from = root.from.bind(root);
-      root.from = (...fa: unknown[]) => {
-        const q = from(...fa);
-        const where = q.where.bind(q);
-        q.where = (...wa: unknown[]) => {
-          const s = where(...wa);
-          const get = s.get.bind(s);
-          s.get = (...ga: unknown[]) => {
-            const row = get(...ga);
-            fired++;
-            claim(writer, { taskId: t, workerId: w, ttlMs: 100, now: at(0) });
-            return row;
-          };
-          return s;
-        };
-        return q;
-      };
-      return root;
-    };
-  };
-  hook(db);
-  const transaction = db.transaction.bind(db) as (fn: (tx: unknown) => unknown, cfg?: unknown) => unknown;
-  (db as any).transaction = (fn: (tx: unknown) => unknown, cfg?: unknown) =>
-    transaction((tx) => {
-      hook(tx);
-      return fn(tx);
-    }, cfg);
-  const got = getTask(db, t)!;
+  // The logger sees each query just before it runs: the leases read is the second one, after the task row was read.
+  const reader = drizzle({
+    client: openSqlite(path),
+    schema,
+    casing: "snake_case",
+    logger: {
+      logQuery(query) {
+        if (fired > 0 || !query.includes('from "leases"')) return;
+        fired++;
+        claim(writer, { taskId: t, workerId: w, ttlMs: 100, now: at(0) });
+      },
+    },
+  });
+  const got = must(getTask(reader, t), "getTask(reader, t)");
   expect(fired).toBe(1); // the concurrent claim really committed mid-read
   expect(got.task.status).toBe("queued");
   expect(got.activeLease).toBeNull(); // committed after the snapshot began: neither read shows it

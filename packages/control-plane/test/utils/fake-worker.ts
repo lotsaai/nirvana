@@ -1,7 +1,8 @@
-import type { ServerMessage } from "@nirvana/protocol";
-import { newId } from "@nirvana/protocol";
+import { must } from "../helpers.ts";
+import { newId, type Json } from "@nirvana/protocol";
 
-type Frame = ServerMessage & Record<string, any>;
+/** A frame as the server sent it: JSON.parse output, read field by field by the tests. */
+export type Frame = { t: string; [k: string]: Json | undefined };
 export type Res = Frame & { t: "res"; ok: boolean };
 
 export type FakeWorkerOptions = {
@@ -72,9 +73,9 @@ export class FakeWorker {
   }
 
   private receive(text: string): void {
-    const f = JSON.parse(text) as Frame;
+    const f: Frame = JSON.parse(text);
     const i = this.waiters.findIndex((w) => w.pred(f));
-    if (i >= 0) this.waiters.splice(i, 1)[0]!.resolve(f);
+    if (i >= 0) must(this.waiters.splice(i, 1)[0], "this.waiters.splice(i, 1)[0]").resolve(f);
     else this.inbox.push(f);
     if (f.t === "task_offer") this.o.onOffer?.(f, this);
   }
@@ -82,7 +83,7 @@ export class FakeWorker {
   /** Consume and return the first frame matching `pred`, waiting for it if necessary. */
   next(pred: (f: Frame) => boolean, what = "frame"): Promise<Frame> {
     const i = this.inbox.findIndex(pred);
-    if (i >= 0) return Promise.resolve(this.inbox.splice(i, 1)[0]!);
+    if (i >= 0) return Promise.resolve(must(this.inbox.splice(i, 1)[0], "this.inbox.splice(i, 1)[0]"));
     return new Promise((resolve, reject) => {
       const timer = setTimeout(
         () => reject(new Error(`timed out waiting for ${what}; inbox: ${JSON.stringify(this.inbox).slice(0, 500)}`)),
@@ -108,7 +109,7 @@ export class FakeWorker {
   }
 
   /** Send a request and wait for its `res`. */
-  async request(frame: { t: string; [k: string]: unknown }): Promise<Res> {
+  async request(frame: Frame): Promise<Res> {
     const rid = newId();
     const p = this.next((f) => f.t === "res" && f.rid === rid, `res ${frame.t}`);
     this.send({ ...frame, rid });
@@ -116,11 +117,11 @@ export class FakeWorker {
   }
   claim = (task_id: string) => this.request({ t: "claim", task_id });
   renew = (task_id: string, lease_id: string) => this.request({ t: "lease_renew", task_id, lease_id });
-  open = (a: { task_id: string; lease_id: string; session_id?: string; runner?: "claude" | "pi"; workspace?: object | null }) =>
+  open = (a: { task_id: string; lease_id: string; session_id?: string; runner?: "claude" | "pi"; workspace?: Json }) =>
     this.request({ t: "session_open", session_id: a.session_id ?? newId(), runner: a.runner ?? "claude", workspace: null, ...a });
 
   /** Send one batch and wait for its `ack` or `nack` (the next one for that session). */
-  async events(session_id: string, lease_id: string, events: { seq: number; ts?: string; type?: string; payload?: unknown }[]) {
+  async events(session_id: string, lease_id: string, events: { seq: number; ts?: string; type?: string; payload?: Json }[]) {
     const p = this.next((f) => (f.t === "ack" || f.t === "nack") && f.session_id === session_id, "ack/nack");
     this.send({
       t: "session_events",
@@ -131,7 +132,7 @@ export class FakeWorker {
     return (await p) as Frame;
   }
   /** Fire a batch without waiting for the reply. */
-  fire(session_id: string, lease_id: string, events: { seq: number; ts?: string; type?: string; payload?: unknown }[]) {
+  fire(session_id: string, lease_id: string, events: { seq: number; ts?: string; type?: string; payload?: Json }[]) {
     this.send({
       t: "session_events",
       session_id,
@@ -169,7 +170,7 @@ export class FakeWorker {
         { seq: count + 1, type: "result", payload: { status: o.status ?? "completed", summary: "done" } },
       ]);
     }
-    return { lease_id, session_id, ack: ack! };
+    return { lease_id, session_id, ack: must(ack, "ack") };
   }
 
   whenClosed(): Promise<void> {

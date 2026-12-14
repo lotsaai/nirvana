@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
 import { claim, renew } from "../src/index.ts";
-import { addTask, addWorker, memDb } from "./helpers.ts";
+import { addTask, addWorker, memDb, must } from "./helpers.ts";
 
 // The clock is read inside the transaction, after BEGIN IMMEDIATE has acquired the write lock. If the lock wait
 // crossed the lease deadline, the op must see the later time. A clock that returns a different value on each
 // read stands in for "time passed while waiting for the lock".
 const ticking = (...values: number[]) => {
   let i = 0;
-  return () => values[Math.min(i++, values.length - 1)]!;
+  return () => must(values[Math.min(i++, values.length - 1)], "the value");
 };
 
 test("renew whose clock reads past expiry inside the transaction is lease_expired", () => {

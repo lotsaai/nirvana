@@ -53,7 +53,7 @@ const int = (v: Json | undefined, name: string): number | undefined => {
   return n;
 };
 const opt = (o: { [k: string]: Json | undefined }) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
-const out = (o: Json | undefined) => console.log(JSON.stringify(o));
+const out = (o: { [k: string]: Json | undefined }) => console.log(JSON.stringify(o));
 
 async function run(pos: string[], v: Values): Promise<number> {
   let after = 0;

@@ -3,7 +3,7 @@ import { leases, tasks } from "@nirvana/db";
 import { eq } from "drizzle-orm";
 import { isUuidV7, newId } from "@nirvana/protocol";
 import { cancel, claim, createTask, renew, sweep } from "../src/index.ts";
-import { addTask, addWorker, memDb, at } from "./helpers.ts";
+import { addTask, addWorker, memDb, at, must } from "./helpers.ts";
 
 function setup() {
   const { db, sqlite } = memDb();
@@ -146,7 +146,7 @@ test("tag mismatch, runner mismatch, capacity, and the attempts cap", () => {
     claim(db2, { taskId: Tcap, workerId: w2, ttlMs: 1, now: at(i * 10) });
     sweep(db2, { now: at(i * 10 + 5) });
   }
-  expect(db2.select().from(tasks).get()!.status).toBe("failed");
+  expect(must(db2.select().from(tasks).get(), "the database row").status).toBe("failed");
 });
 
 test("the database allows at most one active lease per task; released rows are history", () => {
@@ -202,5 +202,5 @@ test("ttlMs must be a finite positive number (claim and renew)", () => {
   for (const ttlMs of [Infinity, NaN, 0, -1]) {
     expect(() => renew(db, { taskId: T1, workerId: wa, leaseId: id, ttlMs, now: at(1) })).toThrow(RangeError);
   }
-  expect(db.select().from(leases).get()!.expiresAt).toBe(1000);
+  expect(must(db.select().from(leases).get(), "the database row").expiresAt).toBe(1000);
 });
