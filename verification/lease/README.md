@@ -7,16 +7,17 @@ equality only. A fresh token comes from a counter (`minted`).
 Clients keep their own belief (the token they think they hold). A client "pauses" by not
 being scheduled while time passes, so its belief goes stale.
 
-| File | Write rule | Expected |
-| --- | --- | --- |
-| `LeaseLockBroken.qnt` | Resource accepts a write on the client's own belief. | Write invariants fail. |
-| `LeaseLockFixed.qnt` | Resource accepts a write only if token == current token and the lease is live, in the same step. | All invariants hold. |
+| File                  | Write rule                                                                                       | Expected               |
+| --------------------- | ------------------------------------------------------------------------------------------------ | ---------------------- |
+| `LeaseLockBroken.qnt` | Resource accepts a write on the client's own belief.                                             | Write invariants fail. |
+| `LeaseLockFixed.qnt`  | Resource accepts a write only if token == current token and the lease is live, in the same step. | All invariants hold.   |
 
 Actions: `acquire` (free or expired), `renew` (own current token, live), `release` (own current token), `tick`, `write`.
 Each accepted write stores a snapshot of the lock and clock taken in the accepting step,
 so the invariants judge the write against what was true at that moment.
 
 Invariants:
+
 - `singleLiveHolder`: at most one client holds the current token on a live lease.
 - `writeWasLive`: every accepted write used the current, live token.
 - `noOverlappingWriters`: no accepted write from one client with a stale token while
