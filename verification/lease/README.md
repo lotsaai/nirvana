@@ -7,7 +7,7 @@ achieved**, and a checked **refinement** between them. The Quint CLI runs every 
 ```
 LeaseSpec      46 lines   what the protocol must achieve: no leases, workers or messages
    ^  refines (checked by TLC)
-LeaseProtocol 158 lines   how it is achieved: leases, sessions, a grow-only message set, stale workers
+LeaseProtocol 171 lines   how it is achieved: leases, sessions, a grow-only message set, stale workers
    |  uses LeaseGuards    16 lines, one operator per check the code makes (mutants replace exactly one)
    |  LeaseTypes          20 lines, the vocabulary shared by all of them
    '- LeaseInductive      34 lines, the inductive invariant `indInv` (the proof)
@@ -105,7 +105,7 @@ relations over uninterpreted sorts, which is a second model; it was left out.
 | `learn`, `sendWrite`, `produce`, `sendResult` | `workspaced` outbox and transport: a worker sends under any lease it believes it holds, and nothing follows the result (`outbox.ts enqueueIn` throws `closed`) | none: stale sends are allowed on purpose                                                                                                                                                                                                                                                                  |
 | `sendRogue`                                   | nothing honest: a buggy or hostile sender naming another worker's session                                                                                      | `ownerCheck`                                                                                                                                                                                                                                                                                              |
 | `crash`                                       | daemon crash                                                                                                                                                   | none: the worker forgets what it believes (the queued results stay)                                                                                                                                                                                                                                       |
-| `discard`                                     | `lease_lost` / nack / give-up in `workspaced`: the worker drops its queued result                                                                              | none: allowed on a nack, or when the worker's clock says the lease ran out (the same abstract time as `expire`)                                                                                                                                                                                           |
+| `discard`                                     | `lease_lost` / nack / give-up in `workspaced`: the worker drops its queued result (an over-approximation: see Left out)                                        | none: allowed on a nack, or when the worker's clock says the lease ran out (the same abstract time as `expire`)                                                                                                                                                                                           |
 
 ## The liveness assumption
 
@@ -169,6 +169,20 @@ How to read the redundant ones (the code has them on purpose, as defence in dept
 - **Event plumbing**: payloads, seq gaps and batches, `cursorsFor`, `liveLeasesFor`, hello and socket frames, the outbox.
   A message stands for one accepted item; the replay check is per message.
 - **`running` versus `leased`**: the first open moves a task from `leased` to `running`; both are `leased` here.
+- **Session open** (assumption): `claim` creates the lease and its open session in one step, once per lease, and the
+  open succeeds. The code claims the lease (`tasks.ts claim`) and opens the session in a separate transaction
+  (`sessions.ts openSession`) that can fail. A lease whose open fails is not modelled (it is left to expire and be swept).
+  Neither `openSession`'s own checks nor the uniqueness of a session per lease are verified; `openCheck` is the open
+  flag that `ingestEvents` tests.
+- **Discard is an over-approximation** (next to `discard`): the model lets a worker drop its queued result on any nack for
+  that lease, or when its clock says the lease ran out. The real worker (`transport.ts` `leaseLost`, hello reconciliation)
+  only reconnects on a nack and discards after checking the server's cursor and its live leases. Safety results stay
+  sound, since the model has more behaviours. The result-loss finding (`everyResultStored` fails) is an upper bound, and
+  a counterexample using `discard` may not replay against the worker. Of the mutant counterexamples, `open-always-rejects`
+  (a nack on a still-active lease, then discard: this is the over-approximation itself), `sweep-no-release` (discard by
+  the clock after expire and sweep) and `results-never-delivered` (discard of an expired lease, with a nack) use it. The
+  others (`holder-none`, `holder-ignores-expiry`, `holder-ignores-released-and-open-none`, `cancel-no-terminal-check`)
+  do not.
 - **Worker loss of queued results on a crash**: `crash` forgets beliefs only.
 - **Identity**: the connection's worker id is taken as unforgeable.
 - **A worker contradicting itself** (naming its own session with another lease) only hurts itself, so `sendRogue` always

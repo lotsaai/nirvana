@@ -28,6 +28,9 @@ module LeaseProtocol {
     discarded: Set(), expiries: 0, crashes: 0, rogue: 0 }
 
   // nirvanad
+  // Assumption: the lease and its session open in one step, once per lease, and the open succeeds. The code claims
+  // the lease (tasks.ts claim) and opens the session in a separate transaction (sessions.ts openSession) that can
+  // fail; a lease whose open fails is not modelled (it would be left to expire and be swept).
   action claim(t: str, x: str): bool = all {
     claimCheck(w.st.get(t), leasesOf(t)), w.att.get(t) < MaxAttempts,
     w' = { ...w, st: w.st.set(t, Leased), att: w.att.set(t, w.att.get(t) + 1), nextId: w.nextId + 1,
@@ -81,6 +84,10 @@ module LeaseProtocol {
     w' = { ...w, rogue: w.rogue + 1, msgs: w.msgs.union(Set({ kind: WriteK, sid: sid, lease: id, from: x, seq: 1, ok: true })) } }
   // The worker drops its queued result: the server said the lease is lost (a nack), or the worker's own clock
   // says the lease ran out (the same abstract time as `expire`).
+  // Over-approximation: the real worker (workspaced transport.ts `leaseLost`, and the hello reconciliation) only
+  // reconnects on a nack, and discards after comparing the server's cursor and its live leases. The model lets it
+  // discard on any nack or expiry. Safety results stay sound (more behaviours); the result-loss finding is an upper
+  // bound, and a counterexample that uses `discard` may not replay against the worker.
   action discard(x: str, id: int): bool = all {
     w.pending.get(x).contains(id), not(w.discarded.contains({ to: x, lease: id })),
     or { w.nacks.contains({ to: x, lease: id }), w.leases.exists(l => l.id == id and l.expired) },

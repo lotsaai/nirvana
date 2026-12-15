@@ -29,7 +29,7 @@ and the mutant table. What the checks guard:
 Coverage record (sync commit: **0bb58cc**, the commit the model was last confirmed to describe):
 
 - `packages/nirvanad/src/tasks.ts`: `claim`, `renew`, `cancel`, `sweep`
-- `packages/nirvanad/src/sessions.ts`: `openSession`, `ingestEvents` (not `cursorsFor`/`liveLeasesFor`: left out)
+- `packages/nirvanad/src/sessions.ts`: `ingestEvents` (`openSession`, `cursorsFor` and `liveLeasesFor` are left out: `claim` opens the session in the same step, assumed to succeed, once per lease)
 - `packages/nirvanad/src/holder.ts`: `holder`
 - `packages/nirvanad/src/server.ts`: which handler calls which of the above (one handler = one atomic step) and `tick`
 - `packages/db/src/schema.ts`: `leases` (unique index `leases_one_active`, `released_at`), `sessions`, `events`
@@ -58,6 +58,11 @@ step 4 before trusting it. The Quint skills (`quint-lang`, `quint-modeling`, `qu
 Read the counterexample with the pstack `/statechart` skill (it shows each violated rule as the shortest path of
 states). Each step is a protocol action named in the README table (`claim`, `expire`, `sweep`, `cancel`, `deliver`,
 `learn`, `sendWrite`, `sendResult`, `discard`, `crash`). Translate it to code: `deliver` is `ingestEvents` behind `holder`, and so on.
+Two assumptions limit what a trace proves: `discard` over-approximates the worker (it drops a result on any nack or
+expiry, while the worker reconnects and checks the server's cursor first, so a trace with `discard` may not replay: this
+is true of `open-always-rejects`, `sweep-no-release` and `results-never-delivered`; the result-loss finding is an upper
+bound), and `claim` opens the session in the same step (the separate `openSession` transaction, which can fail, is not
+modelled, so its fencing and uniqueness are not covered).
 A failed `proof-step` shows a state that satisfies `indInv` and a step that leaves it: if the state is reachable,
 a property is broken; if not, `indInv` is missing a fact (add it to `LeaseInductive.qnt` and rerun).
 
