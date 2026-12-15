@@ -46,6 +46,11 @@ jobs:
           install: true
           cache: true
 
+      - run: bun install --frozen-lockfile
+
+      - name: Replay the model's traces against nirvanad's real lease code
+        run: mise run verify:lease:mbt
+
       # Quint downloads its own Apalache (and TLC) on first use
       - name: Check the lease protocol (refinement, invariants, liveness, induction, accepted risk)
         run: mise run verify:lease
