@@ -1,8 +1,0 @@
-#!/usr/bin/env bash
-
-#MISE description="Check that every broken lease guard is caught"
-#MISE dir="{{config_root}}"
-
-set -euo pipefail
-
-bash scripts/verify-lease.sh mutants

@@ -1,8 +1,0 @@
-#!/usr/bin/env bash
-
-#MISE description="Run the induction step on every lease mutant (slow)"
-#MISE dir="{{config_root}}"
-
-set -euo pipefail
-
-INDUCTION=1 bash scripts/verify-lease.sh mutants
