@@ -142,3 +142,12 @@ const isDead = (pid: number) => {
 /** Poll until the process `pid` is gone or a zombie (observed state). */
 export const gone = (pid: number) => waitFor(() => isDead(pid), `pid ${pid} to exit`);
 export const alive = (pid: number) => !isDead(pid);
+
+/** SIGKILL a process this test started; fine if it is already gone (ESRCH), any other failure still throws. */
+export function killIfRunning(pid: number): void {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
+  }
+}

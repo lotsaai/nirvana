@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout, test } from 
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { alive, gone, waitFor } from "./utils.ts";
+import { alive, gone, killIfRunning, waitFor } from "./utils.ts";
 import { prompt } from "./daemon-utils.ts";
 import { isolateHome, makeUpstream, noJj, type Upstream } from "./helpers.ts";
 import { FAKE_ADAPTER_MODULE, startStack } from "./stack.ts";
@@ -48,7 +48,7 @@ test.skipIf(noJj !== undefined)(
     const pidsFile = join(dir, "escape.pids");
     let pids: number[] = [];
     cleanup.push(() => {
-      for (const p of pids) if (alive(p)) process.kill(p, "SIGKILL");
+      for (const p of pids) killIfRunning(p);
       rmSync(dir, { recursive: true, force: true });
     });
     // the agent hangs after starting a `setsid` sleep and a double-forked orphan (new session, outside the group)
