@@ -1,0 +1,34 @@
+// The inductive invariant of LeaseProtocol: facts about one world `x` that every step preserves, and from which LeaseSpec's
+// state invariants follow. Written over a world argument so the induction check can start from any world satisfying it.
+module LeaseInductive {
+  import LeaseTypes.* from "./LeaseTypes"
+  pure def inactive(x: World, id: int): bool = x.leases.exists(l => l.id == id and not(active(l)))
+  pure def sessionWorker(x: World, id: int): Set[str] = x.sessions.filter(s => s.id == id).map(s => s.worker)
+
+  pure def indInv(x: World): bool = and {
+    // the tables agree: one session per lease, same id, task, worker; leases are numbered by attempt within their task
+    x.leases.forall(l => l.id >= 1 and l.id < x.nextId and l.att >= 1 and l.att <= x.att.get(l.task)
+      and x.leases.forall(k => (k.id == l.id or (k.task == l.task and k.att == l.att)) implies k == l)),
+    x.leases.forall(l => x.sessions.exists(s => s.id == l.id and s.task == l.task and s.worker == l.worker and s.lease == l.id and s.att == l.att)),
+    x.sessions.forall(s => x.leases.exists(l => l.id == s.id and l.task == s.task and l.worker == s.worker and s.lease == s.id and s.att == l.att)),
+    // an unreleased lease is the latest attempt of a leased task (claim needs every lease released, sweep and cancel release)
+    x.leases.forall(l => not(l.released) implies (l.att == x.att.get(l.task) and x.st.get(l.task) == Leased)),
+    // a closed session has no active lease
+    x.sessions.forall(s => not(s.open) implies inactive(x, s.id)),
+    // stored writes: from an existing session, at most the latest attempt, in attempt order; one result, exactly when done
+    x.stored.indices().forall(i => x.stored.nth(i).att <= x.att.get(x.stored.nth(i).task)
+      and x.sessions.exists(s => s.id == x.stored.nth(i).sid and s.task == x.stored.nth(i).task)
+      and x.stored.indices().forall(j => i < j and x.stored.nth(i).task == x.stored.nth(j).task and x.stored.nth(i).kind == WriteK and x.stored.nth(j).kind == WriteK
+        implies x.stored.nth(i).att <= x.stored.nth(j).att)),
+    x.stored.indices().forall(i => x.stored.indices().forall(j => x.stored.nth(i).kind == ResultK and x.stored.nth(j).kind == ResultK and x.stored.nth(i).task == x.stored.nth(j).task implies i == j)),
+    x.st.keys().forall(t => (x.st.get(t) == Done) == x.stored.indices().exists(i => x.stored.nth(i).task == t and x.stored.nth(i).kind == ResultK)),
+    // workers only hold leases granted to them
+    x.belief.keys().forall(y => x.belief.get(y).forall(id => x.leases.exists(l => l.id == id and l.worker == y))),
+    x.pending.keys().forall(y => x.pending.get(y).forall(id => x.leases.exists(l => l.id == id and l.worker == y))),
+    // messages name an existing session, and a worker writing to its own session names its own lease
+    x.msgs.forall(m => x.sessions.exists(s => s.id == m.sid) and (sessionWorker(x, m.sid).contains(m.from) implies m.lease == m.sid)),
+    // a rejection of a worker's own session means its lease is gone; so does a discard
+    x.nacks.forall(n => x.sessions.exists(s => s.id == n.lease) and (sessionWorker(x, n.lease).contains(n.to) implies inactive(x, n.lease))),
+    x.discarded.forall(d => inactive(x, d.lease))
+  }
+}
