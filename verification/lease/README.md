@@ -137,7 +137,7 @@ the broken one up. The last column is the induction step on the same mutant (`ve
 | `holder-none`                                    | `holderCheck` accepts anything              | `refines`                     | caught    | caught                |
 | `holder-ignores-expiry`                          | `holderCheck` ignores `expiresAt`           | `refines`                     | caught    | holds (see below)     |
 | `holder-ignores-released`                        | `holderCheck` ignores `releasedAt`          | `refines` and the invariants  | redundant | caught                |
-| `owner-none`                                     | `ownerCheck` accepts anything               | `refines` and the invariants  | redundant | holds                 |
+| `owner-none`                                     | `ownerCheck` accepts anything               | `refines` and the invariants  | redundant | caught (support fact) |
 | `open-none`                                      | `openCheck` accepts anything                | `refines` and the invariants  | redundant | holds                 |
 | `holder-ignores-released-and-open-none`          | the two redundant guards above, together    | `refines`                     | caught    | caught                |
 | `open-always-rejects`                            | `openCheck` rejects everything              | `discardsJustified`           | caught    | caught                |
@@ -155,7 +155,7 @@ How to read the redundant ones (the code has them on purpose, as defence in dept
   never becomes active again, so claiming over one is harmless for safety. Without `sweepReleases` it is what keeps a task
   from being claimed again, so only liveness notices that `sweep-no-release` alone leaves the task stuck. Removing both makes
   the stuck task claimable again, and the checks hold.
-- The induction step is stricter than the reachable states: it fails on `holder-ignores-released` and on the sweep pair
+- The induction step is stricter than the reachable states: it fails on `holder-ignores-released`, on `owner-none` (without it a rogue write lands in another worker's session, which breaks the fact that a stored entry comes from its own session's attempt) and on the sweep pair
   because they break a supporting fact (conjunct 3 or 4), not because any reachable state is unsafe. It holds on
   `holder-ignores-expiry` because that mutant breaks a _step_ (a write by a non-owner), which `refines` sees and the state
   invariants cannot.
