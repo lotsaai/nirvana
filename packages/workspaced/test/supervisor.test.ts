@@ -18,7 +18,8 @@ import {
 import { boot, fakeWorkspaces, prompt, reapAndRemove, type Booted, type BootOptions } from "./daemon-utils.ts";
 import type { FakeConfig } from "./fake-adapter.ts";
 import { FakeCp } from "./fake-cp.ts";
-import { alive, canary, gone, waitFor } from "./utils.ts";
+import { waitForExec } from "./escapees.ts";
+import { alive, canary, gone, killIfRunning, waitFor } from "./utils.ts";
 
 // These tests start many processes; the default 5 s bound is arbitrary under load (they wait on observed state).
 setDefaultTimeout(60_000);
@@ -617,7 +618,8 @@ describe("pid reuse: identity is checked before any signal", () => {
   /** A live process in its own group that is NOT the session's child, recorded as if it were (with a wrong start time). */
   const impostor = () => {
     const p = Bun.spawn(["sleep", "300"], { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true });
-    cleanup.push(() => void process.kill(p.pid, "SIGKILL"));
+    cleanup.push(() => killIfRunning(p.pid)); // the daemon under test may have killed it already
+    waitForExec(p.pid, "sleep");
     return { pid: p.pid, start: must(readProcStat(p.pid), "readProcStat(p.pid)").start };
   };
   const seedRow = (d: Booted, s: ReturnType<typeof setup>, state: "running" | "interrupted", pid: number, pidStart: number) => {
@@ -741,11 +743,8 @@ describe("processes that left the session's group are swept (Claude Code runs Ba
 describe("finding 3: a child published during an interrupted spawn is reaped after a crash", () => {
   const sleeper = () => {
     const p = Bun.spawn(["sleep", "300"], { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true });
-    cleanup.push(() => {
-      try {
-        process.kill(p.pid, "SIGKILL"); // our own sleeper
-      } catch {}
-    });
+    cleanup.push(() => killIfRunning(p.pid)); // our own sleeper
+    waitForExec(p.pid, "sleep");
     return { pid: p.pid, start: must(readProcStat(p.pid), "readProcStat(p.pid)").start };
   };
   /** A final row as the transport leaves it when the lease is lost during `spawning`: interrupted, nothing recorded. */

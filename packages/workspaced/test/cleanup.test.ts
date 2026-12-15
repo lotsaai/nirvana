@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTask, mirrorPath, readProcStat, workerDir } from "../src/index.ts";
 import { newId } from "@nirvana/protocol";
+import { waitForExec } from "./escapees.ts";
 import { makeDaemon, waitFor } from "./utils.ts";
 import { prompt } from "./daemon-utils.ts";
 import { must } from "../src/must.ts";
@@ -115,14 +116,18 @@ function finalSession(over: { workspace?: boolean; pgid?: number | null; state?:
   d.sqlite.close(); // cleanupTask opens its own connection; the daemon's stop() tolerates a closed one
   return { d, row, taskId, path };
 }
-const sleeper = (env: Record<string, string> = {}, detached = false) =>
-  Bun.spawn(["sleep", "300"], {
+const sleeper = (env: Record<string, string> = {}, detached = false) => {
+  const p = Bun.spawn(["sleep", "300"], {
     env: { PATH: process.env.PATH ?? "", ...env },
     detached,
     stdin: "ignore",
     stdout: "ignore",
     stderr: "ignore",
   });
+  const [marker] = Object.entries(env).map(([k, v]) => `${k}=${v}`);
+  waitForExec(p.pid, "sleep", marker); // until it has exec'd, /proc shows our own environment
+  return p;
+};
 const killAll = (...ps: ReturnType<typeof sleeper>[]) => cleanup.push(() => ps.forEach((p) => p.kill("SIGKILL")));
 
 test("cleanup refuses while the child published in the session dir is alive, though the row has no pgid", async () => {
