@@ -72,14 +72,15 @@ induction step in 9 minutes (the SMT problem is the powerset of every lease, ses
 
 `indInv` (`LeaseInductive.qnt`) has these conjuncts:
 
+0. Ids are issued one per lease (`nextId = leases + 1`), and `att[task]` is the number of leases of the task.
 1. Leases are well formed: id below `nextId`, attempt between 1 and `att[task]`, and unique per id and per (task, attempt).
 2. Every lease has exactly one session with the same id, task, worker and attempt, and the other way round.
 3. An unreleased lease is the latest attempt of a leased task (claim needs every lease released; sweep, cancel and result release it).
 4. A closed session has no active lease.
-5. Stored entries: attempt at most the task's latest, from an existing session, and writes are in attempt order.
+5. Stored entries: attempt at most the task's latest, equal to their session's attempt, from a message that was sent, stored once, and writes are in attempt order.
 6. At most one stored result per task; a done task has one, and a task with one is done or failed.
 7. Workers believe and queue results only for leases granted to them.
-8. Every message names an existing session, and a worker writing to its own session names its own lease.
+8. Every message names an existing session, a result has `seq` 0 and a write has `seq` 1 or more, and a worker writing to its own session names its own lease.
 9. A rejection to a worker about its own session means its lease is gone.
 10. A worker discards a result only when its lease is gone.
 

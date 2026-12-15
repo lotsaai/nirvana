@@ -74,6 +74,7 @@ case "${1:-}" in
     echo "inductive invariant at 3 workers, 1 task, 2 attempts, any execution length (Apalache):"
     prove proof-init "$work/c" init 0; expect proof-init holds
     prove proof-step "$work/c" indInit 1; expect proof-step holds
+    prove proof-closed "$work/c" indInit 1 domainClosed; expect proof-closed holds
     prove proof-implies "$work/c" indInit 0 abstractSafe,oneActiveLease,discardsJustified; expect proof-implies holds
     echo "result loss, the accepted risk: the property that holds, and the one that must fail:"
     run results-settle "$work/c" LeaseLive T:resultStoredUnlessLeaseGone; expect results-settle holds
