@@ -105,6 +105,13 @@ relations over uninterpreted sorts, which is a second model; it was left out.
 | `crash`                                       | daemon crash                                                                                                                                                   | none: the worker forgets what it believes (the queued results stay)                                                                                                                                                                                                                                       |
 | `discard`                                     | `lease_lost` / nack / give-up in `workspaced`: the worker drops its queued result                                                                              | none: allowed on a nack, or when the worker's clock says the lease ran out (the same abstract time as `expire`)                                                                                                                                                                                           |
 
+## The liveness assumption
+
+`everyTaskEnds` assumes that an eligible worker eventually claims a queued task: claiming is weakly fair for every worker, and
+placement and declines are left out. The code can break this: `workspaced` `transport.ts:236` (`onOffer`) declines a task while
+the worker still keeps an earlier session of it ("workspace retained by an earlier session on this worker"), so a task whose
+attempt ran on the only eligible worker can stay queued. The property is about the lease protocol, not about placement.
+
 ## The accepted risk: a queued result can be lost
 
 A result the worker queued whose lease is gone before delivery (disconnected or held up longer than the TTL, or the task

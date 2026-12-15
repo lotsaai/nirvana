@@ -145,6 +145,10 @@ module LeaseProtocol {
   // Liveness, under weak fairness of every honest action. Faults are finite (MaxExpiries, MaxCrashes, MaxRogue).
   temporal fair = and { stepClaim.weakFair(Set(w)), stepSweep.weakFair(Set(w)), stepDeliver.weakFair(Set(w)), stepLearn.weakFair(Set(w)),
     stepWrite.weakFair(Set(w)), stepProduce.weakFair(Set(w)), stepSendResult.weakFair(Set(w)), stepDiscard.weakFair(Set(w)) }
+  // ASSUMPTION: `stepClaim` is weakly fair for every worker, i.e. an eligible worker eventually claims a queued task. Placement
+  // is not modelled. In the code a worker declines a task while it keeps an earlier session of it
+  // (workspaced transport.ts:236, onOffer: "workspace retained by an earlier session on this worker"), so with no other eligible
+  // worker a requeued task can stay queued and everyTaskEnds would not hold for the real system.
   def ended: bool = Tasks.forall(t => LS::terminal(abs.get(t)))
   // @temporal
   temporal everyTaskEnds = fair.implies(eventually(ended))

@@ -14,7 +14,9 @@ and the mutant table. What the checks guard:
    after the result (`LeaseSpec` theorems, reached through the `refines` check and the invariants).
 2. Attempts never interleave in a task's log: only the attempt that owns the task writes (Ivan's rule: a stale holder's
    writes are rejected).
-3. Every task ends (`everyTaskEnds`, with fairness and finitely many faults).
+3. Every task ends (`everyTaskEnds`, with fairness and finitely many faults). It **assumes an eligible worker eventually claims a
+   queued task**: placement and declines are left out, and `workspaced` `transport.ts:236` (`onOffer`) declines a task whose
+   workspace an earlier session of this worker still keeps, so with no other eligible worker the real task can stay queued.
 4. **Proved**, not just checked: the inductive invariant holds for executions of ANY length at 1 task, 3 workers, 2
    attempts (Apalache). A proof for all sizes (TLAPS) is not done, and Veil refused the spec (README).
 5. **Accepted risk**, expected to fail: `everyResultStored`. A result a worker queued whose lease is gone before delivery is
