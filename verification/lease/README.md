@@ -170,21 +170,22 @@ sleeps). The library is `@firfi/quint-connect` 4.0.0; it works with Quint 0.35 a
 
 `mise run verify:lease:mbt`: 300 traces of up to 40 steps, seed 1, about 15 seconds. `MBT_SEED`, `MBT_TRACES` and
 `MBT_STEPS` override them (so does `bun test packages/nirvanad/test/mbt` with the same variables, 20 traces by default,
-which `mise run test` runs). A run is deterministic for a seed. With 100 traces or more the test also fails if a step
+which `mise run test` runs). Without `quint` on PATH the test skips with a warning (it never falls back to `npx`); `mise run verify:lease:mbt` sets `MBT_REQUIRE_QUINT=1`, so there a missing `quint` fails. A run is deterministic for a seed. With 100 traces or more the test also fails if a step
 it must reach was never reached (the list `REACHED` in `lease.mbt.test.ts`), so a lucky seed cannot pass quietly.
 
 **What is compared after every step**, in the model's vocabulary (`Proj` in `lease-driver.ts`):
 
-| Model                                   | Real tables                                                                                            |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| task status `Leased`                    | `tasks.status` is `leased` or `running`; `running` exactly when the active lease has a session         |
-| `Queued` `Done` `Failed` `Cancelled`    | the same status                                                                                        |
-| `att`                                   | `tasks.attempts`                                                                                       |
-| the unreleased lease of a task, holder  | the lease row with `released_at` null, and its `worker_id`                                             |
-| each lease: task, worker, `released`    | the lease row (`released_at` set or not); `expired` against `expires_at <= clock`, for unreleased ones |
-| each session: `open`                    | `sessions.status` is `running`                                                                         |
-| `stored` writes and results per session | the `events` rows by `seq` and `type`, and a result's `status` (`completed` or `failed`)               |
-| `outcome`                               | what the call answered: ok, replay, stale, expired, refused, nack, accept                              |
+| Model                                   | Real tables                                                                                                                                                                                                      |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| task status `Leased`                    | `tasks.status` is `leased` or `running`; `running` exactly when the active lease has a session                                                                                                                   |
+| `Queued` `Done` `Failed` `Cancelled`    | the same status                                                                                                                                                                                                  |
+| `att`                                   | `tasks.attempts`                                                                                                                                                                                                 |
+| the unreleased lease of a task, holder  | the lease row with `released_at` null, and its `worker_id`                                                                                                                                                       |
+| each lease: task, worker, `released`    | the lease row (`released_at` set or not); `expired` against `expires_at <= clock`, for unreleased ones                                                                                                           |
+| each session: `open`                    | `sessions.status` is `running`                                                                                                                                                                                   |
+| `stored` writes and results per session | the `events` rows by `seq` and `type`, and a result's `status` (`completed` or `failed`)                                                                                                                         |
+| `outcome`, `ack`                        | what the call answered: ok, replay, stale, expired, refused, accept, `nack:stale_lease` or `nack:lease_expired` (the model names the reason, any other fails), and the cursor an accept or replay was acked with |
+| session cursor                          | `sessions.last_event_seq`: the events the model stored for the session, the result included                                                                                                                      |
 
 Model lease ids are small integers and real ones are UUID v7: a table built as the run goes maps one to the other and
 the test only ever compares for equality. The outcome is how a refused call is checked: a stale write, renew or open
@@ -210,7 +211,8 @@ real="failed"`). Rerun with `MBT_SEED=S MBT_TRACES=N`. If the real code is wrong
 - `sweepAll` sweeps every expired lease at once, as the real `sweep` does.
 - `deliverStep` skips a write that follows a gap in a session's events, and a write numbered like the stored result.
   `ingestEvents` takes a contiguous prefix of one numbering, so these are not accepted there; `LeaseProtocol` accepts
-  a write at any `seq`. A result takes the next number when it is first sent.
+  a write at any `seq`. A result takes the next number when it is first sent. The result counts as one slot, so the original owner's next write after it is delivered, and the real code must refuse it
+  (`stale_lease`: the lease is released).
 - `expireStep` is the passing of time for one lease. The code has one clock, so the driver sets that lease's `expires_at`
   to the clock reading: the one place the test writes a table itself. Every lease has a huge TTL otherwise.
 - `renewStep`, `claimAgain` (a retried claim) and `claimRefused` change nothing in the model; the test checks the

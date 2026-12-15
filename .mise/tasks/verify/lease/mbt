@@ -9,5 +9,6 @@ set -euo pipefail
 export MBT_SEED="${MBT_SEED:-1}"
 export MBT_TRACES="${MBT_TRACES:-300}"
 export MBT_STEPS="${MBT_STEPS:-40}"
+export MBT_REQUIRE_QUINT=1   # a missing quint is an error here, not a skipped test
 
 bun test --timeout 600000 packages/nirvanad/test/mbt

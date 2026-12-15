@@ -52,7 +52,7 @@ killed. Both commands exit non-zero on a surprise and name the check and print i
 `mise run verify:lease:mbt` (about 15 seconds) is the model-based test: Quint generates seeded runs from `LeaseMbt.qnt`, a bun
 test replays every step against the real `claim`, `renew`, `cancel`, `sweep`, `openSession` and `ingestEvents` (real
 SQLite, injected clock) and compares the real tables with the model after each step. `MBT_SEED`, `MBT_TRACES` and `MBT_STEPS`
-override it. It runs for any change to the code in step 1, and fails when the code and the model disagree.
+override it. Without `quint` on PATH the plain `bun test` skips it with a warning; this task fails instead. It runs for any change to the code in step 1, and fails when the code and the model disagree.
 
 **A pass of the Quint checks only means the model passes; the model-based test is what reads the code, and only on the
 runs it generates.** If your change touched a guard, go to step 4 before trusting either. The Quint skills (`quint-lang`, `quint-modeling`, `quint-verification`, from
@@ -72,7 +72,7 @@ A failed `proof-step` shows a state that satisfies `indInv` and a step that leav
 a property is broken; if not, `indInv` is missing a fact (add it to `LeaseInductive.qnt` and rerun).
 
 **A model-based failure** prints `mbt FAILED: seed S, N traces, at step: <action> <picks> -> real: <call result>` and the
-first difference, `path: model=… real=…`. Rerun it with `MBT_SEED=S MBT_TRACES=N mise run verify:lease:mbt`. The step is already a
+first difference, `path: model=… real=…` (a refusal is compared with its reason, and a delivery with its ack and the session cursor). Rerun it with `MBT_SEED=S MBT_TRACES=N mise run verify:lease:mbt`. The step is already a
 replay against the real code, so skip the "replay" below: decide whether the code or the model is wrong. The README
 section "Model-based test" lists what is compared, how the two simplifications are handled and what is not covered
 (placement, `server.ts`, payloads and batches, gaps, worker code, the real clock; a redundant guard cannot be shown necessary).
