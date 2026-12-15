@@ -29,7 +29,7 @@ and the mutant table. What the checks guard:
 Coverage record (sync commit: **0bb58cc**, the commit the model was last confirmed to describe):
 
 - `packages/nirvanad/src/tasks.ts`: `claim`, `renew`, `cancel`, `sweep`
-- `packages/nirvanad/src/sessions.ts`: `ingestEvents` (`openSession`, `cursorsFor` and `liveLeasesFor` are left out: `claim` opens the session in the same step, assumed to succeed, once per lease)
+- `packages/nirvanad/src/sessions.ts`: `ingestEvents` (`openSession` is covered only by the model-based test; `cursorsFor` and `liveLeasesFor` are left out)
 - `packages/nirvanad/src/holder.ts`: `holder`
 - `packages/nirvanad/src/server.ts`: which handler calls which of the above (one handler = one atomic step) and `tick`
 - `packages/db/src/schema.ts`: `leases` (unique index `leases_one_active`, `released_at`), `sessions`, `events`
@@ -49,8 +49,13 @@ every mutant (about 55 minutes; run it when you change `LeaseInductive.qnt`). Th
 machine keep the heap down: `TLC_HEAP=1200m` is the default, because Quint's own default (8 GB) gets a 2 GB container
 killed. Both commands exit non-zero on a surprise and name the check and print its output.
 
-**A pass only means the model passes. The model does not read the code.** If your change touched a guard, go to
-step 4 before trusting it. The Quint skills (`quint-lang`, `quint-modeling`, `quint-verification`, from
+`mise run verify:lease:mbt` (about 15 seconds) is the model-based test: Quint generates seeded runs from `LeaseMbt.qnt`, a bun
+test replays every step against the real `claim`, `renew`, `cancel`, `sweep`, `openSession` and `ingestEvents` (real
+SQLite, injected clock) and compares the real tables with the model after each step. `MBT_SEED`, `MBT_TRACES` and `MBT_STEPS`
+override it. It runs for any change to the code in step 1, and fails when the code and the model disagree.
+
+**A pass of the Quint checks only means the model passes; the model-based test is what reads the code, and only on the
+runs it generates.** If your change touched a guard, go to step 4 before trusting either. The Quint skills (`quint-lang`, `quint-modeling`, `quint-verification`, from
 `quint-co/quint`) cover the language and the tools if you need them.
 
 ## 3. Read a failure
@@ -65,6 +70,12 @@ bound), and `claim` opens the session in the same step (the separate `openSessio
 modelled, so its fencing and uniqueness are not covered).
 A failed `proof-step` shows a state that satisfies `indInv` and a step that leaves it: if the state is reachable,
 a property is broken; if not, `indInv` is missing a fact (add it to `LeaseInductive.qnt` and rerun).
+
+**A model-based failure** prints `mbt FAILED: seed S, N traces, at step: <action> <picks> -> real: <call result>` and the
+first difference, `path: model=… real=…`. Rerun it with `MBT_SEED=S MBT_TRACES=N mise run verify:lease:mbt`. The step is already a
+replay against the real code, so skip the "replay" below: decide whether the code or the model is wrong. The README
+section "Model-based test" lists what is compared, how the two simplifications are handled and what is not covered
+(placement, `server.ts`, payloads and batches, gaps, worker code, the real clock; a redundant guard cannot be shown necessary).
 
 Then decide, never by weakening a property:
 
@@ -90,7 +101,9 @@ Then decide, never by weakening a property:
   time (`expire`, and `discard`'s clock) may no longer be pessimistic enough; read the code **before** you look at the
   result of `everyResultStored`, which may then hold, and the runner reports `UNEXPECTED`.
 - Replay every counterexample you accept as a finding with a `bun test`, as in step 3.
-- Then rerun the commands. After removing a guard from the model the matching mutant becomes the model (checks fail); after
+- A new action or a changed outcome of a function goes into `LeaseMbt.qnt` (an action with its `say(outcome, ...)`) and into
+  `test/mbt/lease-driver.ts` (a pick schema, a handler, its row in the compared state); keep what the test checks listed in the README.
+- Then rerun the commands (including `verify:lease:mbt`). After removing a guard from the model the matching mutant becomes the model (checks fail); after
   adding one, add its mutant so it is proven necessary (or recorded as redundant).
 - Move the sync commit above and in the README "Checked against" **only after** you confirmed that the model
   describes the code at the new commit, and the commands pass (`everyResultStored` failing as documented counts as passing).
@@ -99,5 +112,6 @@ Then decide, never by weakening a property:
 
 `verification/lease/`: `LeaseSpec.qnt` (what must be true), `LeaseProtocol.qnt`, `LeaseGuards.qnt`, `LeaseTypes.qnt`,
 `LeaseInductive.qnt` and `LeaseProof.qnt` (the proof and its size), `Lease.qnt`, `LeaseLive.qnt`, `LeaseSpecCheck.qnt`
-(the sizes of the runs), `mutants.txt`, `README.md`. `scripts/verify-lease.sh` runs everything behind the bun scripts. CI job
-`verify` runs `verify:lease` and `verify:lease:mutants`.
+(the sizes of the runs), `LeaseMbt.qnt` (the actions the model-based test drives), `mutants.txt`, `README.md`.
+`scripts/verify-lease.sh` runs the Quint checks. `packages/nirvanad/test/mbt/` is the model-based test (`lease-driver.ts`, `lease.mbt.test.ts`).
+CI job `verify` runs `verify:lease:mbt`, `verify:lease` and `verify:lease:mutants`.
