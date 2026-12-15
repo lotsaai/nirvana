@@ -4,8 +4,8 @@ module LeaseTypes {
   type Lease = { id: int, task: str, worker: str, att: int, released: bool, expired: bool }
   type Session = { id: int, task: str, worker: str, lease: int, att: int, open: bool }
   type Kind = WriteK | ResultK
-  type Msg = { kind: Kind, sid: int, lease: int, from: str, seq: int }
-  type Stored = { task: str, att: int, sid: int, seq: int, kind: Kind }
+  type Msg = { kind: Kind, sid: int, lease: int, from: str, seq: int, ok: bool }   // ok: a result completed (else it failed)
+  type Stored = { task: str, att: int, sid: int, seq: int, kind: Kind, ok: bool }
   type Nack = { to: str, lease: int }
   type World = {
     st: str -> Status, att: str -> int,                  // nirvanad's tasks table

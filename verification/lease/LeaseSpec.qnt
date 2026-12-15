@@ -7,7 +7,8 @@ module LeaseSpec {
   const MaxAttempts: int
   const MaxLog: int   // only to keep the state space finite: the longest log explored
   // att: attempts started; owner: the attempt that owns the task (0 = none); log: accepted writes, tagged
-  // with their attempt, in acceptance order; res: the attempt whose result was accepted (0 = none)
+  // with their attempt, in acceptance order; res: the attempt whose result was accepted (0 = none). The result is the
+  // task's end, as done or as failed; a task also fails when it runs out of attempts, and then has no result.
   type T = { st: Status, att: int, owner: int, log: List[int], res: int }
   pure val fresh: T = { st: Queued, att: 0, owner: 0, log: List(), res: 0 }
   pure def terminal(a: T): bool = a.st == Done or a.st == Failed or a.st == Cancelled
@@ -17,7 +18,7 @@ module LeaseSpec {
   pure def succ(a: T): Set[T] = Set(
     if (a.st == Queued) Set({ ...a, st: Leased, att: a.att + 1, owner: a.att + 1 }) else Set(),
     if (a.owner != 0 and a.log.length() < MaxLog) Set({ ...a, log: a.log.append(a.owner) }) else Set(),
-    if (a.owner != 0) Set({ ...a, st: Done, owner: 0, res: a.owner }) else Set(),
+    if (a.owner != 0) Set({ ...a, st: Done, owner: 0, res: a.owner }, { ...a, st: Failed, owner: 0, res: a.owner }) else Set(),
     if (a.owner != 0) Set({ ...a, owner: 0 }) else Set(),
     if (a.st == Leased and a.owner == 0) Set({ ...a, st: if (a.att >= MaxAttempts) Failed else Queued }) else Set(),
     if (a.st == Queued or a.st == Leased) Set({ ...a, st: Cancelled, owner: 0 }) else Set()
@@ -34,7 +35,7 @@ module LeaseSpec {
 
   // The theorems.
   pure def ordered(a: T): bool = a.log.indices().forall(i => a.log.indices().forall(j => i < j implies a.log.nth(i) <= a.log.nth(j)))
-  pure def oneResult(a: T): bool = (a.res != 0) == (a.st == Done)
+  pure def oneResult(a: T): bool = (a.st == Done implies a.res != 0) and (a.res != 0 implies terminal(a))
   pure def ownerIsLatest(a: T): bool = a.owner != 0 implies (a.st == Leased and a.owner == a.att)
   pure def safe(a: T): bool = ordered(a) and oneResult(a) and ownerIsLatest(a)
   // @invariant

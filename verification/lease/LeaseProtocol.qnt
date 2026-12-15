@@ -57,9 +57,9 @@ module LeaseProtocol {
     else reject(m) }
   action reject(m: Msg): bool = w' = { ...w, nacks: w.nacks.union(Set({ to: m.from, lease: m.sid })) }
   action accept(m: Msg, s: Session): bool = {
-    val e = { task: s.task, att: s.att, sid: m.sid, seq: m.seq, kind: m.kind }
+    val e = { task: s.task, att: s.att, sid: m.sid, seq: m.seq, kind: m.kind, ok: m.ok }
     if (m.kind == WriteK) w' = { ...w, stored: w.stored.append(e) }
-    else w' = { ...w, stored: w.stored.append(e), st: w.st.set(s.task, Done),
+    else w' = { ...w, stored: w.stored.append(e), st: w.st.set(s.task, if (m.ok) Done else Failed),
       leases: w.leases.map(l => if (l.id == s.lease) { ...l, released: true } else l),
       sessions: w.sessions.map(z => if (z.id == s.id) { ...z, open: false } else z) } }
 
@@ -68,16 +68,17 @@ module LeaseProtocol {
   action crash(x: str): bool = all { w.crashes < MaxCrashes, w' = { ...w, crashes: w.crashes + 1, belief: w.belief.set(x, Set()) } }
   action sendWrite(x: str, id: int, n: int): bool = all {
     w.belief.get(x).contains(id), n >= 1, n <= MaxWrites,
-    w' = { ...w, msgs: w.msgs.union(Set({ kind: WriteK, sid: id, lease: id, from: x, seq: n })) } }
+    w' = { ...w, msgs: w.msgs.union(Set({ kind: WriteK, sid: id, lease: id, from: x, seq: n, ok: true })) } }
   action produce(x: str, id: int): bool = all {
     w.belief.get(x).contains(id), not(w.pending.get(x).contains(id)),
     w' = { ...w, pending: w.pending.set(x, w.pending.get(x).union(Set(id))) } }
-  action sendResult(x: str, id: int): bool = all {
-    w.pending.get(x).contains(id),
-    w' = { ...w, msgs: w.msgs.union(Set({ kind: ResultK, sid: id, lease: id, from: x, seq: 0 })) } }
+  // the worker sends one result per lease, completed or failed (the status of the result payload)
+  action sendResult(x: str, id: int, ok: bool): bool = all {
+    w.pending.get(x).contains(id), not(w.msgs.exists(m => m.kind == ResultK and m.sid == id)),
+    w' = { ...w, msgs: w.msgs.union(Set({ kind: ResultK, sid: id, lease: id, from: x, seq: 0, ok: ok })) } }
   action sendRogue(x: str, sid: int, id: int): bool = all {
     w.rogue < MaxRogue, sessionOf(sid).exists(s => s.worker != x),   // a worker that contradicts itself only hurts itself, so rogue frames target another worker's session
-    w' = { ...w, rogue: w.rogue + 1, msgs: w.msgs.union(Set({ kind: WriteK, sid: sid, lease: id, from: x, seq: 1 })) } }
+    w' = { ...w, rogue: w.rogue + 1, msgs: w.msgs.union(Set({ kind: WriteK, sid: sid, lease: id, from: x, seq: 1, ok: true })) } }
   // The worker drops its queued result: the server said the lease is lost (a nack), or the worker's own clock
   // says the lease ran out (the same abstract time as `expire`).
   action discard(x: str, id: int): bool = all {
@@ -111,7 +112,8 @@ module LeaseProtocol {
     produce(x, l.id) }
   action stepSendResult = { nondet x = Workers.oneOf()
     nondet l = w.leases.oneOf()
-    sendResult(x, l.id) }
+    nondet ok = Set(true, false).oneOf()
+    sendResult(x, l.id, ok) }
   action stepDiscard = { nondet x = Workers.oneOf()
     nondet l = w.leases.oneOf()
     discard(x, l.id) }

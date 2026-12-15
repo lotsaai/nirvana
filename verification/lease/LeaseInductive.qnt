@@ -21,7 +21,9 @@ module LeaseInductive {
       and x.stored.indices().forall(j => i < j and x.stored.nth(i).task == x.stored.nth(j).task and x.stored.nth(i).kind == WriteK and x.stored.nth(j).kind == WriteK
         implies x.stored.nth(i).att <= x.stored.nth(j).att)),
     x.stored.indices().forall(i => x.stored.indices().forall(j => x.stored.nth(i).kind == ResultK and x.stored.nth(j).kind == ResultK and x.stored.nth(i).task == x.stored.nth(j).task implies i == j)),
-    x.st.keys().forall(t => (x.st.get(t) == Done) == x.stored.indices().exists(i => x.stored.nth(i).task == t and x.stored.nth(i).kind == ResultK)),
+    // done has a stored result; a stored result means the task ended, done or failed
+    x.st.keys().forall(t => (x.st.get(t) == Done implies x.stored.indices().exists(i => x.stored.nth(i).task == t and x.stored.nth(i).kind == ResultK))
+      and (x.stored.indices().exists(i => x.stored.nth(i).task == t and x.stored.nth(i).kind == ResultK) implies (x.st.get(t) == Done or x.st.get(t) == Failed))),
     // workers only hold leases granted to them
     x.belief.keys().forall(y => x.belief.get(y).forall(id => x.leases.exists(l => l.id == id and l.worker == y))),
     x.pending.keys().forall(y => x.pending.get(y).forall(id => x.leases.exists(l => l.id == id and l.worker == y))),

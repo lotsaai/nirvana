@@ -10,7 +10,7 @@ achieves it (`LeaseProtocol.qnt`, with one named operator per check the code mak
 that the second refines the first. The README has the hierarchy, the refinement mapping, the action -> code -> guard table
 and the mutant table. What the checks guard:
 
-1. At most one result per task; a task is done exactly when it has one; terminal states never change; nothing is accepted
+1. At most one result per task, done or failed (`ingestEvents` settles `completed`, `failed` or `aborted`); a done task has a result, and a task with a result is terminal; terminal states never change; nothing is accepted
    after the result (`LeaseSpec` theorems, reached through the `refines` check and the invariants).
 2. Attempts never interleave in a task's log: only the attempt that owns the task writes (Ivan's rule: a stale holder's
    writes are rejected).

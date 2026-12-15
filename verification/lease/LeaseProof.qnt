@@ -14,9 +14,9 @@ module LeaseProof {
     { id: i, task: t, worker: x, att: a, released: r, expired: e })))))).flatten().flatten().flatten().flatten().flatten()
   pure val sessionU: Set[Session] = ids.map(i => Tasks.map(t => Workers.map(x => 1.to(MaxAttempts).map(a => bools.map(o =>
     { id: i, task: t, worker: x, lease: i, att: a, open: o}))))).flatten().flatten().flatten().flatten()
-  pure val msgU: Set[Msg] = kinds.map(k => ids.map(s => ids.map(l => Workers.map(x => 0.to(MaxWrites).map(n => { kind: k, sid: s, lease: l, from: x, seq: n }))))).flatten().flatten().flatten().flatten()
+  pure val msgU: Set[Msg] = kinds.map(k => ids.map(s => ids.map(l => Workers.map(x => 0.to(MaxWrites).map(n => bools.map(o => { kind: k, sid: s, lease: l, from: x, seq: n, ok: o })))))).flatten().flatten().flatten().flatten().flatten()
   pure val nackU: Set[Nack] = Workers.map(x => ids.map(l => { to: x, lease: l })).flatten()
-  pure val storedU: Set[Stored] = Tasks.map(t => 1.to(MaxAttempts).map(a => ids.map(s => 0.to(MaxWrites).map(n => kinds.map(k => { task: t, att: a, sid: s, seq: n, kind: k }))))).flatten().flatten().flatten().flatten()
+  pure val storedU: Set[Stored] = Tasks.map(t => 1.to(MaxAttempts).map(a => ids.map(s => 0.to(MaxWrites).map(n => kinds.map(k => bools.map(o => { task: t, att: a, sid: s, seq: n, kind: k, ok: o })))))).flatten().flatten().flatten().flatten().flatten()
   action indInit = {
     nondet st0 = Tasks.setOfMaps(statuses).oneOf()
     nondet att0 = Tasks.setOfMaps(0.to(MaxAttempts)).oneOf()

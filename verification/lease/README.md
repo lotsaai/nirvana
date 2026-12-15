@@ -22,12 +22,12 @@ adds the induction step to each mutant (about 17 minutes). They need `quint` 0.3
 A task has a status (queued, leased, done, failed, cancelled), the number of attempts started, the **owner** (the
 attempt that currently owns it, or 0), a **log** of accepted writes each tagged with its attempt, and the attempt
 whose **result** was accepted (0 = none). One operator, `succ`, lists every way a task changes: an attempt is
-claimed; the owner writes; the owner ends the task with a result; the owner loses ownership (expiry); an ownerless
+claimed; the owner writes; the owner's result ends the task as done or as failed (`completed` versus `failed` or `aborted` in `ingestEvents`); the owner loses ownership (expiry); an ownerless
 task is requeued, or failed at `MaxAttempts`; a queued or leased task is cancelled. `MaxLog` only keeps TLC's state
 space finite.
 
-Theorems: attempts never interleave in a task's log (`attemptsDoNotInterleave`, inside `safe`), at most one result and
-exactly when the task is done (`oneResult`), the owner is the latest attempt of a leased task (`ownerIsLatest`),
+Theorems: attempts never interleave in a task's log (`attemptsDoNotInterleave`, inside `safe`), a done task has a result and
+a task with a result is terminal (`oneResult`; `res` holds one attempt, and `terminalIsFinal` stops a second result), the owner is the latest attempt of a leased task (`ownerIsLatest`),
 `terminalIsFinal` (a done, failed or cancelled task never changes) and `nothingAfterResult` (the log never grows
 after the result).
 
@@ -49,7 +49,7 @@ active lease may expire), `sweep`, `cancel`, `deliver`. Each check is a named op
 | `res`           | the `att` of the stored result of `t`, else 0                                   |
 
 `refines` is `always(for every task: LS::moves(abs, next(abs)) or abs is unchanged)`, checked by TLC. Every protocol
-step maps to one LeaseSpec step or a stutter: `claim` is a claim; an accepted write is a write; an accepted result is a
+step maps to one LeaseSpec step or a stutter: `claim` is a claim; an accepted write is a write; an accepted result, completed or failed, is a
 result; `expire` is losing ownership; `sweep` is requeue or fail; `cancel` is cancel (cancelling a cancelled task, and
 every rejected or replayed delivery, are stutters). **Nothing failed to map.** Two protocol facts are what make the
 mapping work, and both are in the inductive invariant: an unreleased lease is the latest attempt of a leased task, and a
@@ -77,7 +77,7 @@ induction step in 9 minutes (the SMT problem is the powerset of every lease, ses
 3. An unreleased lease is the latest attempt of a leased task (claim needs every lease released; sweep, cancel and result release it).
 4. A closed session has no active lease.
 5. Stored entries: attempt at most the task's latest, from an existing session, and writes are in attempt order.
-6. At most one stored result per task, and a task is done exactly when it has one.
+6. At most one stored result per task; a done task has one, and a task with one is done or failed.
 7. Workers believe and queue results only for leases granted to them.
 8. Every message names an existing session, and a worker writing to its own session names its own lease.
 9. A rejection to a worker about its own session means its lease is gone.
