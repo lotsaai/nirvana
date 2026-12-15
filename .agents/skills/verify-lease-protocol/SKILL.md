@@ -1,25 +1,26 @@
 ---
 name: verify-lease-protocol
-description: Use on ANY change to the lease protocol between nirvanad and workspaced - tasks.ts (claim, renew, cancel, sweep), sessions.ts (openSession, ingestEvents), holder.ts, the leases/sessions/events tables in packages/db/src/schema.ts, how nirvanad server.ts calls them, or how workspaced sends events/results under a lease. Runs the TLA+ model in verification/lease and tells you how to read, replay and update it.
+description: Use on ANY change to the lease protocol between nirvanad and workspaced - tasks.ts (claim, renew, cancel, sweep), sessions.ts (openSession, ingestEvents), holder.ts, the leases/sessions/events tables in packages/db/src/schema.ts, how nirvanad server.ts calls them, or how workspaced sends events/results under a lease. Runs the Quint specs in verification/lease (refinement, inductive invariant, liveness, mutants) and tells you how to read, replay and update them.
 ---
 
 # Verify the lease protocol
 
-A model checker tries every order of the steps in a small model of the lease algorithm. It guards five promises
-that tests only cover for the orders someone thought of:
+`verification/lease` holds a Quint spec of what the lease protocol must achieve (`LeaseSpec.qnt`), a protocol that
+achieves it (`LeaseProtocol.qnt`, with one named operator per check the code makes in `LeaseGuards.qnt`), and checks
+that the second refines the first. The README has the hierarchy, the refinement mapping, the action -> code -> guard table
+and the mutant table. What the checks guard:
 
-1. **OneActiveLease**: a task never has two unreleased leases.
-2. **NoStaleWrite**: an event or result is stored only under the task's active, unexpired lease, held by the
-   sender (Ivan's rule: a stale holder's writes are rejected). The sender-owner part is exercised only by the
-   `Rogue` write (a sender that is not the lease's worker); it assumes the connection's worker id is not forgeable.
-3. **TerminalIsFinal**: a done, failed or cancelled task never changes status.
-4. **OneResult**: a task stores at most one result and nothing after it.
-5. **EveryTaskEnds**: every task reaches done, failed or cancelled (needs fairness, see the README).
-
-Property 6 is a **known accepted risk** and is expected to fail: a result the worker queued whose lease expires
-before delivery (disconnect longer than the TTL, backpressure, crash) is rejected as stale and the task is redone.
-The check asserts that 6 still fails **and** that every loss has an expired lease (6b); `UNEXPECTED` means the
-documented risk and the model no longer agree.
+1. At most one result per task; a task is done exactly when it has one; terminal states never change; nothing is accepted
+   after the result (`LeaseSpec` theorems, reached through the `refines` check and the invariants).
+2. Attempts never interleave in a task's log: only the attempt that owns the task writes (Ivan's rule: a stale holder's
+   writes are rejected).
+3. Every task ends (`everyTaskEnds`, with fairness and finitely many faults).
+4. **Proved**, not just checked: the inductive invariant holds for executions of ANY length at 1 task, 3 workers, 2
+   attempts (Apalache). A proof for all sizes (TLAPS) is not done, and Veil refused the spec (README).
+5. **Accepted risk**, expected to fail: `everyResultStored`. A result a worker queued whose lease is gone before delivery is
+   rejected as stale and the task is redone. `resultStoredUnlessLeaseGone` and `discardsJustified` must keep holding:
+   they say every loss has the lease gone first. `UNEXPECTED` on one of these means the documented risk and the model
+   no longer agree.
 
 ## 1. Does my change touch the verified code?
 
@@ -31,7 +32,7 @@ Coverage record (sync commit: **0bb58cc**, the commit the model was last confirm
 - `packages/nirvanad/src/server.ts`: which handler calls which of the above (one handler = one atomic step) and `tick`
 - `packages/db/src/schema.ts`: `leases` (unique index `leases_one_active`, `released_at`), `sessions`, `events`
 - `packages/workspaced/src/transport.ts`, `outbox.ts`, `supervisor.ts`: only as "a worker may send an event or the
-  result under a lease it believes it holds, at any time, even after losing it" (the model's `Send`)
+  result under a lease it believes it holds, at any time, even after losing it", and when it drops a queued result
 
 Run `git diff 0bb58cc..HEAD --stat -- packages/nirvanad/src packages/db/src/schema.ts packages/workspaced/src packages/protocol/src/frames.ts`.
 If a listed function changed (or a new function writes tasks, leases or events), go on. A pure rename, comment or
@@ -39,18 +40,24 @@ formatting change needs no model change, but still run step 2.
 
 ## 2. Run it
 
-`bun run verify:lease` (about 50 s; safety, liveness and the expected failure) and `bun run verify:lease:mutants`
-(about 10 s). Needs `java` (21) on PATH; `TLA2TOOLS=/path/to/tla2tools.jar` avoids the download. Both exit non-zero
-on a surprise.
+`bun run verify:lease` (about 3 minutes: refinement, invariants, induction, liveness, accepted risk) and
+`bun run verify:lease:mutants` (about 2 minutes). `bun run verify:lease:mutants:induction` adds the induction step to
+every mutant (about 17 minutes; run it when you change `LeaseInductive.qnt`). They need `quint` 0.35.x
+(`npm i -g @informalsystems/quint@0.35.0`), Node 22 and `java` on PATH; Quint downloads Apalache on first use. On a small
+machine keep the heap down: `TLC_HEAP=1200m` is the default, because Quint's own default (8 GB) gets a 2 GB container
+killed. Both commands exit non-zero on a surprise and name the check and print its output.
 
 **A pass only means the model passes. The model does not read the code.** If your change touched a guard, go to
-step 4 before trusting it.
+step 4 before trusting it. The Quint skills (`quint-lang`, `quint-modeling`, `quint-verification`, from
+`quint-co/quint`) cover the language and the tools if you need them.
 
 ## 3. Read a failure
 
 Read the counterexample with the pstack `/statechart` skill (it shows each violated rule as the shortest path of
-states). Each step is a model action named in the README table (`Claim`, `Expire`, `Sweep`, `Cancel`, `Send`,
-`Deliver`, `Disconnect`, `Crash`, `Restart`). Translate it to code: `Deliver` is `ingestEvents` behind `holder`, and so on.
+states). Each step is a protocol action named in the README table (`claim`, `expire`, `sweep`, `cancel`, `deliver`,
+`learn`, `sendWrite`, `sendResult`, `discard`, `crash`). Translate it to code: `deliver` is `ingestEvents` behind `holder`, and so on.
+A failed `proof-step` shows a state that satisfies `indInv` and a step that leaves it: if the state is reachable,
+a property is broken; if not, `indInv` is missing a fact (add it to `LeaseInductive.qnt` and rerun).
 
 Then decide, never by weakening a property:
 
@@ -60,26 +67,30 @@ Then decide, never by weakening a property:
    counterexample in code terms and the lines involved).
 2. If a step cannot happen in the code, the model is wrong: fix the model so it matches the code, say what was
    wrong, and rerun.
-3. If the code changed on purpose and the promise changed with it (cite the doc/test/commit), update the property
-   text in `Lease.tla`, the README and this file together.
+3. If the code changed on purpose and the promise changed with it (cite the doc/test/commit), update the theorem
+   in `LeaseSpec.qnt`, the README and this file together.
 
 ## 4. Update the model when the code changed
 
-- Keep each action one atomic step (one transaction or handler) and name its function in the comment above it.
-- A guard added, removed or moved in `claim`, `sweep`, `cancel`, `holder` or `ingestEvents` must appear, moved or
-  removed, in the matching model action (README table: "Guard that enforces the property"). Guards are listed
-  separately (owner, released, expired, session status, lookup by id) because some are redundant with others; a
-  mutant that removes a redundant one passes (`DeliverNoLeaseId`), and the runner asserts that it does.
-- Renewal: if `renewAll` starts renewing sessions with a queued result (or stops renewing others), change `Expire`'s
-  `Timely` clause; property 6 may then hold, which the runner reports as `UNEXPECTED`. Do it from reading the
-  code, **before** you look at the result.
-- Then rerun both commands. After removing a guard from the model the matching mutant should now be the *model*
-  (properties fail); after adding one, add a `Bug` switch + `mut-*.cfg` + a line in `scripts/verify-lease.sh` so
-  the new guard is proven necessary (or recorded as redundant).
+- Keep each action one atomic step (one transaction or handler) and name its function in the README table.
+- A guard added, removed or moved in `claim`, `sweep`, `cancel`, `holder` or `ingestEvents` changes the matching operator
+  in `LeaseGuards.qnt` (or adds one, called from the action in `LeaseProtocol.qnt`; keep the order of `deliver` as the code's).
+  Some guards back each other up (owner and holder, open and released, claim's unique-index test and sweep's release); a
+  mutant that removes a redundant one passes, and the runner asserts that it does.
+- Each guard needs a mutant in `verification/lease/mutants.txt`: a line `mutant|name|instance|check|caught or passes|induction`
+  and one `edit|file|operator|replacement line` for each operator it replaces. The runner fails if an edit changes nothing.
+- Renewal: if `renewAll` starts renewing sessions with a queued result (or stops renewing others), the abstract
+  time (`expire`, and `discard`'s clock) may no longer be pessimistic enough; read the code **before** you look at the
+  result of `everyResultStored`, which may then hold, and the runner reports `UNEXPECTED`.
+- Replay every counterexample you accept as a finding with a `bun test`, as in step 3.
+- Then rerun the commands. After removing a guard from the model the matching mutant becomes the model (checks fail); after
+  adding one, add its mutant so it is proven necessary (or recorded as redundant).
 - Move the sync commit above and in the README "Checked against" **only after** you confirmed that the model
-  describes the code at the new commit, and the command passes (property 6 failing as documented counts as passing).
+  describes the code at the new commit, and the commands pass (`everyResultStored` failing as documented counts as passing).
 
 ## Files
 
-`verification/lease/Lease.tla` (model), `*.cfg` (one per run), `README.md` (mapping, bounds, what is left out),
-`scripts/verify-lease.sh` (the runner behind both bun scripts). CI job `verify` runs both.
+`verification/lease/`: `LeaseSpec.qnt` (what must be true), `LeaseProtocol.qnt`, `LeaseGuards.qnt`, `LeaseTypes.qnt`,
+`LeaseInductive.qnt` and `LeaseProof.qnt` (the proof and its size), `Lease.qnt`, `LeaseLive.qnt`, `LeaseSpecCheck.qnt`
+(the sizes of the runs), `mutants.txt`, `README.md`. `scripts/verify-lease.sh` runs everything behind the bun scripts. CI job
+`verify` runs `verify:lease` and `verify:lease:mutants`.

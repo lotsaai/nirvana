@@ -1,111 +1,186 @@
-# Lease protocol model (TLA+)
+# Lease protocol verification (Quint)
 
-`Lease.tla` is a small abstract model of the lease algorithm between `nirvanad` (control plane) and
-`workspaced` (worker daemon). It checks that **no order of steps** can break the properties below. It is not a
-model of the code's plumbing (see "Left out").
+The lease protocol between `nirvanad` (control plane) and `workspaced` (worker daemon), written the way the
+published Paxos and two-phase-commit specs are: a tiny spec of **what must be true**, a protocol of **how it is
+achieved**, and a checked **refinement** between them. The Quint CLI runs every tool.
 
-Run: `bun run verify:lease` (properties, about 50 s on 2 cores) and `bun run verify:lease:mutants`
-(every broken variant must fail, about 6 s). Needs `java`; `TLA2TOOLS=/path/tla2tools.jar` skips the download
-of tla2tools v1.7.4 into `.tools/` (sha256 checked).
+```
+LeaseSpec      46 lines   what the protocol must achieve: no leases, workers or messages
+   ^  refines (checked by TLC)
+LeaseProtocol 158 lines   how it is achieved: leases, sessions, a grow-only message set, stale workers
+   |  uses LeaseGuards    16 lines, one operator per check the code makes (mutants replace exactly one)
+   |  LeaseTypes          20 lines, the vocabulary shared by all of them
+   '- LeaseInductive      34 lines, the inductive invariant `indInv` (the proof)
+```
 
-## Properties
+`bun run verify:lease` (about 3 minutes on 2 cores) runs every check below and fails on a surprise.
+`bun run verify:lease:mutants` (about 2 minutes) breaks one guard at a time. `bun run verify:lease:mutants:induction`
+adds the induction step to each mutant (about 17 minutes). They need `quint` 0.35.x (`npm i -g @informalsystems/quint@0.35.0`),
+Node 22 and `java`; Quint downloads Apalache on first use. CI job `verify` runs the first two.
 
-1. **OneActiveLease**: a task never has more than one unreleased lease.
-2. **NoStaleWrite**: every stored event and result was accepted under the task's active, unexpired lease, held by
-   the sender, while the task was not terminal.
-3. **TerminalIsFinal**: once a task is done, failed or cancelled it never changes status.
-4. **OneResult**: a task stores at most one result, and nothing is stored after it.
-5. **EveryTaskEnds** (liveness): every task reaches done, failed or cancelled. Fairness: sweep, claims,
-   restarts, the agent's result and its delivery keep happening; at most `MaxFaults` disconnects/crashes happen
-   ("the worker is eventually up"); under `Timely` a lease whose holder is connected, believes it and has not yet
-   queued its result cannot expire (a session with a queued result stops renewing: `transport.ts renewAll`).
-6. **ResultStored** (expected to FAIL, see below).
+## LeaseSpec: what must be true
 
-## Model action -> code
+A task has a status (queued, leased, done, failed, cancelled), the number of attempts started, the **owner** (the
+attempt that currently owns it, or 0), a **log** of accepted writes each tagged with its attempt, and the attempt
+whose **result** was accepted (0 = none). One operator, `succ`, lists every way a task changes: an attempt is
+claimed; the owner writes; the owner ends the task with a result; the owner loses ownership (expiry); an ownerless
+task is requeued, or failed at `MaxAttempts`; a queued or leased task is cancelled. `MaxLog` only keeps TLC's state
+space finite.
 
-| Model action                  | Code                                                                      | Guard that enforces the property                                                                                           |
-| ----------------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `Claim(w,t)`                  | `tasks.ts claim`                                                          | `t.status !== "queued"`, plus the partial unique index `leases_one_active` (`schema.ts`)                                   |
-| `Expire(l)`                   | clock passing `leases.expires_at`                                         | none: a lease may expire at any moment (renewal is not modelled; `Timely` only for liveness)                               |
-| `Sweep`                       | `tasks.ts sweep`                                                          | sets `releasedAt`; the lease's session becomes `interrupted`; requeue while `attempts < maxAttempts`, else `failed`        |
-| `Cancel(t)`                   | `tasks.ts cancel`                                                         | refuses `done`/`failed`; releases the live lease, session `aborted`                                                        |
-| `Send(w,l,kind)`              | worker outbox/transport                                                   | none: sends under a stale lease are allowed on purpose. Nothing follows the result (`outbox.ts enqueueIn` throws `closed`) |
-| `Rogue(w,l,kind)`             | nothing honest (a buggy or hostile sender)                                | only in configs with `MaxRogue > 0`: any sender, any lease, a fresh item                                                   |
-| `Deliver(m)`                  | `sessions.ts ingestEvents` (and `openSession`) calling `holder.ts holder` | below                                                                                                                      |
-| `Disconnect/Crash/Restart(w)` | socket drop, daemon crash/restart                                         | none (faults); a crash forgets the worker's beliefs, durable writes stay in the network set                                |
+Theorems: attempts never interleave in a task's log (`attemptsDoNotInterleave`, inside `safe`), at most one result and
+exactly when the task is done (`oneResult`), the owner is the latest attempt of a leased task (`ownerIsLatest`),
+`terminalIsFinal` (a done, failed or cancelled task never changes) and `nothingAfterResult` (the log never grows
+after the result).
 
-`Deliver` is one `ingestEvents` transaction. A write already stored is a replay and writes nothing (`ingestEvents`
-dedupes on `(session_id, seq)` and acks `inserted: 0` before any guard); an honest item for a lease whose result is stored
-is a replay too (its seq is at or below the cursor). A fresh write needs all of: the lease named by the sender,
-looked up by id, belongs to the sender (`holder`: worker; the task is the session's own); it is not released
-(`holder`: `releasedAt`); it has not expired (`holder`: `expiresAt <= now`); and the lease's session is `running`
-(`ingestEvents`: `s.status`). A `result` settles session, lease and task in the same transaction.
+## LeaseProtocol and the refinement
 
-## Mutants (`Bug` constant)
+Leases carry fencing ids that the code compares only for equality (a counter stands in for the UUID v7; `att`, the
+attempt number, is a ghost that only the mapping reads). The network is one grow-only set `msgs`, so delay, reorder
+and duplication are free. Workers hold beliefs (`belief`) that may be stale, may crash and forget, and send writes under
+any lease they believe they hold. nirvanad's actions are one transaction each: `claim`, `expire` (time is abstract: any
+active lease may expire), `sweep`, `cancel`, `deliver`. Each check is a named operator in `LeaseGuards.qnt`.
 
-Each removes one guard in the model. `verify:lease:mutants` asserts the outcome in the last column.
+**Refinement mapping** (`absTask` in `LeaseProtocol.qnt`), per task `t`:
 
-| Mutant                  | Code guard removed                                                                                                 | Outcome                                                                                                                                                  |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DeliverNoOwnerCheck`   | `holder`: `lease.workerId !== a.workerId`                                                                          | NoStaleWrite fails (needs `Rogue`: workers only send under leases they were granted)                                                                     |
-| `DeliverIgnoresExpiry`  | `holder`: `lease.expiresAt <= now`                                                                                 | NoStaleWrite fails (a write under an expired, unswept lease)                                                                                             |
-| `DeliverAfterSettle`    | `holder`: `releasedAt !== null` **and** `ingestEvents`: `s.status !== "running"` (the two guards after the result) | OneResult fails (needs `Rogue`: a fresh second item after the result; honest resends are replays)                                                        |
-| `DeliverNoLeaseId`      | `holder`: the lookup by lease id (it finds the task's active lease instead)                                        | **passes**: redundant. After a sweep the old session is `interrupted`, so `s.status` rejects the old write even if `holder` picked the replacement lease |
-| `ClaimNoActiveCheck`    | `claim`: `status !== "queued"` **and** the `leases_one_active` index                                               | OneActiveLease fails                                                                                                                                     |
-| `SweepNoReleaseNoIndex` | `sweep`: the `releasedAt` update, plus the unique index                                                            | OneActiveLease fails                                                                                                                                     |
-| `SweepNoRelease`        | `sweep`: the `releasedAt` update (the index then blocks every new claim)                                           | EveryTaskEnds fails (liveness)                                                                                                                           |
-| `CancelNoTerminalCheck` | `cancel`: the `done`/`failed` refusal                                                                              | TerminalIsFinal fails                                                                                                                                    |
+| LeaseSpec field | LeaseProtocol value                                                             |
+| --------------- | ------------------------------------------------------------------------------- |
+| `st`, `att`     | the tasks table: `st[t]`, `att[t]`                                              |
+| `owner`         | the `att` of the lease on `t` that is active (unreleased and unexpired), else 0 |
+| `log`           | the `att` of every stored write of `t`, in acceptance order                     |
+| `res`           | the `att` of the stored result of `t`, else 0                                   |
 
-Several guards are redundant on purpose (defence in depth: lease lookup, released flag, session status, unique
-index). A mutant that removes only one of a redundant group does not fail; the model shows which groups they are.
+`refines` is `always(for every task: LS::moves(abs, next(abs)) or abs is unchanged)`, checked by TLC. Every protocol
+step maps to one LeaseSpec step or a stutter: `claim` is a claim; an accepted write is a write; an accepted result is a
+result; `expire` is losing ownership; `sweep` is requeue or fail; `cancel` is cancel (cancelling a cancelled task, and
+every rejected or replayed delivery, are stutters). **Nothing failed to map.** Two protocol facts are what make the
+mapping work, and both are in the inductive invariant: an unreleased lease is the latest attempt of a leased task, and a
+stored write comes from the latest attempt.
 
-## Known accepted risk (property 6, expected failure)
+## What is proved, what is model-checked
 
-`expected-fail-result-lost.cfg`: _a result the worker queued is eventually stored, unless the task is cancelled._
-It fails: **a queued result whose lease expires before it is delivered is rejected as stale (`stale_lease` or
-`lease_expired`), and the task is requeued and redone under a new lease.** The result is not renewed once queued, so
-the lease can expire on a disconnect longer than the TTL, on a backpressured send, or on a crash, or because the
-lease had already expired while the agent finished. `result-loss-only-by-expiry.cfg` states what makes the
-failure specific: _a queued result is eventually stored, or cancelled, or its lease expired_. It must hold, so
-every lost result has an expired lease. `bun run verify:lease` requires "6 fails and 6b holds"; if 6 starts to hold
-(someone makes the loss impossible) or 6b fails (a result is lost without an expiry), it prints `UNEXPECTED`.
-Checked by hand: a scratch variant where a lease cannot expire while its worker believes it or has a queued result
-turns the step to `UNEXPECTED`.
+| Check                                                                                                 | Method                                                        | Holds for                                                                 |
+| ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `indInv` holds in the initial state (`proof-init`)                                                    | Apalache, `--max-steps 0`                                     | 1 task, 3 workers, 2 attempts                                             |
+| `indInv /\ step => indInv'` (`proof-step`)                                                            | Apalache, `--init indInit --max-steps 1`                      | every state satisfying `indInv` at that size, so executions of ANY length |
+| `indInv => LeaseSpec safety` (`proof-implies`: `abstractSafe`, `oneActiveLease`, `discardsJustified`) | Apalache, `--init indInit --max-steps 0`                      | every state satisfying `indInv` at that size                              |
+| `LeaseProtocol` refines `LeaseSpec` (`refines`)                                                       | TLC                                                           | 1 task, 2 workers, 2 attempts, 2 expiries, 1 rogue frame (98,756 states)  |
+| `LeaseSpec` theorems                                                                                  | TLC                                                           | 2 tasks, 2 attempts (5,184 states)                                        |
+| `everyTaskEnds` (liveness)                                                                            | TLC, weak fairness of every honest action, at most 2 expiries | 1 task, 2 workers, 2 attempts (11,120 states)                             |
 
-## Bounds and runs (2 CPUs)
+The induction **proves safety for executions of any length at that size**. It does not prove it for every number of
+tasks, workers or attempts: **a TLAPS proof (all sizes) is not done**. Two tasks, or three attempts, did not finish the
+induction step in 9 minutes (the SMT problem is the powerset of every lease, session and message at that size).
 
-| Run                                                                | Bounds                                                 | States, time    |
-| ------------------------------------------------------------------ | ------------------------------------------------------ | --------------- |
-| `safety` (1-4)                                                     | 2 workers, 2 tasks, MaxAttempts 2, no faults, symmetry | 1,022,343, 39 s |
-| `safety-rogue` (1-4)                                               | 2 workers, 1 task, 2 rogue writes                      | 26,834, 2 s     |
-| `safety-faults` (1-4)                                              | 2 workers, 1 task, 1 fault                             | 3,174, 2 s      |
-| `liveness` (5)                                                     | 2 workers, 1 task, 2 faults, `Timely`, no symmetry     | 14,296, 3 s     |
-| `expected-fail-result-lost` (6), `result-loss-only-by-expiry` (6b) | 2 workers, 1 task, 1 fault, `Timely`                   | 3,824, 2 s each |
+`indInv` (`LeaseInductive.qnt`) has these conjuncts:
 
-Faults only remove abilities (a disconnected or crashed worker can send less), so a run without them covers every
-unsafe order; `safety-faults` exercises the fault actions anyway. Liveness uses one task because slots are not
-modelled, so a second task adds states and no behaviour (2 tasks, 1 worker passes too, 764k states, 113 s). Symmetry
-over workers and tasks is used in safety runs only (sound for invariants, not guaranteed for liveness).
+1. Leases are well formed: id below `nextId`, attempt between 1 and `att[task]`, and unique per id and per (task, attempt).
+2. Every lease has exactly one session with the same id, task, worker and attempt, and the other way round.
+3. An unreleased lease is the latest attempt of a leased task (claim needs every lease released; sweep, cancel and result release it).
+4. A closed session has no active lease.
+5. Stored entries: attempt at most the task's latest, from an existing session, and writes are in attempt order.
+6. At most one stored result per task, and a task is done exactly when it has one.
+7. Workers believe and queue results only for leases granted to them.
+8. Every message names an existing session, and a worker writing to its own session names its own lease.
+9. A rejection to a worker about its own session means its lease is gone.
+10. A worker discards a result only when its lease is gone.
 
-## Left out, and why that is safe
+**Veil (the new Lean backend) did not prove it for every size**, and not for lack of the invariant. `quint verify
+--backend veil` refuses `LeaseProtocol` with "a fold dependency through an uncertified local value is not supported"
+(the same error remained after I took every `fold` out of the module, so I did not isolate which construct triggers it; separate probes showed that `size()` of a set whose elements are not known is refused and that a `Set.map` probe did not finish in 100 seconds, and the model uses both to update the lease and session sets). `LeaseSpec` alone loads, but `safeTasks` is not
+inductive by itself and the synthesizer stops with "function `tasks_log.listCells` takes an integer argument; model the
+index as an ordered sort": the log is a list indexed by integers. Making Veil prove it means re-encoding the model with
+relations over uninterpreted sorts, which is a second model; it was left out.
 
-- Sockets, frames, `hello`/`hello_ok`, cursors, supersede (4409), backpressure close: they only delay, drop,
-  reorder or repeat writes. The network is a set that never forgets, which already allows all of that.
-- Outbox, `seq` numbers, resend-from-ack, batches, gaps: the write set already repeats writes; a replay is a
-  no-op (unique `(session_id, seq)` key and cursor), covered by the existing tests. A write never shows a gap here.
-- Offers, declines, tags, runners, capacity/slots: they only restrict which worker claims. (So liveness assumes a
-  worker willing to claim; a task every worker declines stays queued, as documented in v0.md.)
-- Renewal as messages: `renew` only moves `expires_at` later; modelled as "a lease may expire at any time", which
-  includes every race with a renew. The one fact kept is that a queued result stops renewing.
-- Sender identity: `holder` compares the lease's worker with the worker of the authenticated connection
-  (`server.ts` passes `workerId` of the socket). Honest workers only send under leases they were granted, so the
-  owner check is exercised only by `Rogue` writes (which stand for a sender that is not who it claims, i.e. a
-  broken connection-to-worker binding). The model assumes the connection's worker id is not forgeable.
-- The session's `session_id` is a separate id from the lease id in the code; it is folded into the lease id (one
-  session per lease, `UNIQUE(lease_id)`), so the check `s.leaseId !== a.leaseId` is not modelled.
-- `openSession` (shares `holder` with `ingestEvents`), event contents, result status values (a failed result
-  settles like a completed one), a control plane restart (state is in SQLite).
+## Action -> code -> guard
+
+| Action                                        | Code                                                                                                                                                           | Guard (operator in `LeaseGuards.qnt`)                                                                                                                                                                                                                                                                     |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `claim`                                       | `tasks.ts claim` (insert lease, `attempts + 1`, status `leased`)                                                                                               | `claimCheck`: status `queued` and no unreleased lease of the task (the partial unique index `leases_one_active`, `schema.ts:80`)                                                                                                                                                                          |
+| `expire`                                      | the clock passing `leases.expires_at`                                                                                                                          | none: time is abstract, any active lease may expire                                                                                                                                                                                                                                                       |
+| `sweep`                                       | `tasks.ts sweep`                                                                                                                                               | `sweepReleases`: the expired lease gets `releasedAt`; the session becomes `interrupted`; requeue below `maxAttempts`, else `failed`                                                                                                                                                                       |
+| `cancel`                                      | `tasks.ts cancel`                                                                                                                                              | `cancelCheck`: refuses `done` and `failed`; releases the live lease, session `aborted`                                                                                                                                                                                                                    |
+| `deliver`                                     | `sessions.ts ingestEvents` (one transaction)                                                                                                                   | in the code's order: `ownerCheck` (`sessions.ts:79`: session worker and lease id are the sender's), replay acked and nothing written (`:81`, `isStored`), `holderCheck` (`holder.ts holder`: lease by id, same task and worker, `releasedAt`, `expiresAt <= now`), `openCheck` (`:86`: session `running`) |
+| accepted result                               | the `term` branch of `ingestEvents`                                                                                                                            | settles session, lease and task in the same transaction                                                                                                                                                                                                                                                   |
+| `learn`, `sendWrite`, `produce`, `sendResult` | `workspaced` outbox and transport: a worker sends under any lease it believes it holds, and nothing follows the result (`outbox.ts enqueueIn` throws `closed`) | none: stale sends are allowed on purpose                                                                                                                                                                                                                                                                  |
+| `sendRogue`                                   | nothing honest: a buggy or hostile sender naming another worker's session                                                                                      | `ownerCheck`                                                                                                                                                                                                                                                                                              |
+| `crash`                                       | daemon crash                                                                                                                                                   | none: the worker forgets what it believes (the queued results stay)                                                                                                                                                                                                                                       |
+| `discard`                                     | `lease_lost` / nack / give-up in `workspaced`: the worker drops its queued result                                                                              | none: allowed on a nack, or when the worker's clock says the lease ran out (the same abstract time as `expire`)                                                                                                                                                                                           |
+
+## The accepted risk: a queued result can be lost
+
+A result the worker queued whose lease is gone before delivery (disconnected or held up longer than the TTL, or the task
+was cancelled) is rejected as stale and the task is redone. Three checks pin it down:
+
+- `discardsJustified` holds (an invariant, and a conjunct of `indInv`): a worker discards a result only when its lease is no longer active (cancel releases it).
+- `resultStoredUnlessLeaseGone` holds: under fairness a produced result is eventually stored, or its lease is gone.
+- `everyResultStored` **fails**, as documented: with the first two holding, every lost result has lost its lease first.
+
+Non-vacuity: with delivery of results switched off (mutant `results-never-delivered`), `resultStoredUnlessLeaseGone`
+fails. With `openCheck` rejecting everything, `discardsJustified` fails. So the properties that hold are not trivial.
+
+## Mutants
+
+`mutants.txt` lists them; the runner copies the folder, replaces one operator of `LeaseGuards.qnt` by the given line,
+and runs one check. "Caught" means the check fails; "redundant" means it still holds, because another guard backs
+the broken one up. The last column is the induction step on the same mutant (`verify:lease:mutants:induction`).
+
+| Mutant                                           | Guard broken                                | TLC check                     | Result    | Induction step        |
+| ------------------------------------------------ | ------------------------------------------- | ----------------------------- | --------- | --------------------- |
+| `holder-none`                                    | `holderCheck` accepts anything              | `refines`                     | caught    | caught                |
+| `holder-ignores-expiry`                          | `holderCheck` ignores `expiresAt`           | `refines`                     | caught    | holds (see below)     |
+| `holder-ignores-released`                        | `holderCheck` ignores `releasedAt`          | `refines` and the invariants  | redundant | caught                |
+| `owner-none`                                     | `ownerCheck` accepts anything               | `refines` and the invariants  | redundant | holds                 |
+| `open-none`                                      | `openCheck` accepts anything                | `refines` and the invariants  | redundant | holds                 |
+| `holder-ignores-released-and-open-none`          | the two redundant guards above, together    | `refines`                     | caught    | caught                |
+| `open-always-rejects`                            | `openCheck` rejects everything              | `discardsJustified`           | caught    | caught                |
+| `claim-no-unreleased-check`                      | `claimCheck` only tests `queued`            | `everyTaskEnds`               | redundant | holds                 |
+| `sweep-no-release`                               | `sweepReleases` leaves the lease unreleased | `everyTaskEnds`               | caught    | caught                |
+| `sweep-no-release-and-claim-no-unreleased-check` | both of the two above                       | `everyTaskEnds`               | redundant | caught (support fact) |
+| `cancel-no-terminal-check`                       | `cancelCheck` accepts done and failed tasks | `refines`                     | caught    | caught                |
+| `results-never-delivered`                        | no result is ever delivered                 | `resultStoredUnlessLeaseGone` | caught    | holds                 |
+
+How to read the redundant ones (the code has them on purpose, as defence in depth):
+
+- `ownerCheck` repeats what `holderCheck` does for the sender (`lease.workerId`); `openCheck` repeats `releasedAt`, because
+  every path that closes a session also releases its lease. Removing both of the second pair together is caught.
+- `claimCheck`'s no-unreleased-lease test is what `leases_one_active` enforces in the database. In the model an expired lease
+  never becomes active again, so claiming over one is harmless for safety. Without `sweepReleases` it is what keeps a task
+  from being claimed again, so only liveness notices that `sweep-no-release` alone leaves the task stuck. Removing both makes
+  the stuck task claimable again, and the checks hold.
+- The induction step is stricter than the reachable states: it fails on `holder-ignores-released` and on the sweep pair
+  because they break a supporting fact (conjunct 3 or 4), not because any reachable state is unsafe. It holds on
+  `holder-ignores-expiry` because that mutant breaks a _step_ (a write by a non-owner), which `refines` sees and the state
+  invariants cannot.
+
+## Left out, and why
+
+- **Placement**: tags, runners, worker status and capacity in `claim`. They decide who gets a lease, not what a lease allows.
+- **Renewal**: `renew` and `renewAll` (a session with a queued result stops renewing) are folded into abstract time:
+  any active lease may expire. The model is therefore pessimistic; it covers every way renewal can fail.
+- **Claim replay** (a retried claim by the holder returns the same live lease): a stutter.
+- **Event plumbing**: payloads, seq gaps and batches, `cursorsFor`, `liveLeasesFor`, hello and socket frames, the outbox.
+  A message stands for one accepted item; the replay check is per message.
+- **`running` versus `leased`**: the first open moves a task from `leased` to `running`; both are `leased` here.
+- **Worker loss of queued results on a crash**: `crash` forgets beliefs only.
+- **Identity**: the connection's worker id is taken as unforgeable.
+- **A worker contradicting itself** (naming its own session with another lease) only hurts itself, so `sendRogue` always
+  targets another worker's session.
+- **Time**: expiry is nondeterministic, with a bound only for liveness; the worker's give-up clock is the same event as
+  `expire`. A worker with a clock that runs ahead of the server's would discard early; that is outside the model.
+
+## Sizes
+
+| Run              | Tasks | Workers | Attempts | Expiries | Rogue | Notes                                               |
+| ---------------- | ----- | ------- | -------- | -------- | ----- | --------------------------------------------------- |
+| `Lease` (safety) | 1     | 2       | 2        | 2        | 1     | 98,756 states; crashes 0 (they only forget beliefs) |
+| `LeaseLive`      | 1     | 2       | 2        | 2        | 0     | faults finite, so liveness can hold                 |
+| `LeaseSpecCheck` | 2     | -       | 2        | -        | -     | log up to 3                                         |
+| `LeaseProof`     | 1     | 3       | 2        | -        | -     | 2 tasks or 3 attempts did not finish in 9 minutes   |
+
+TLC runs with a 1200 MB heap (`TLC_HEAP` overrides); Quint's default of 8 GB gets a 2 GB container killed.
 
 ## Checked against
 
-Code at commit `0bb58cc` (main). See `.agents/skills/verify-lease-protocol/SKILL.md` for the coverage record.
+Sync commit **0bb58cc** (`main` where `fv-lease` branched): `tasks.ts` (`claim`, `cancel`, `sweep`), `sessions.ts`
+(`ingestEvents`), `holder.ts`, and `schema.ts` (`leases_one_active`) were read against the model on this commit; nothing under
+`packages/*/src` differs from it on this branch. See `.agents/skills/verify-lease-protocol/SKILL.md` for when to move it.
