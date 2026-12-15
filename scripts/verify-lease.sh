@@ -7,7 +7,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 src="$root/verification/lease"
 command -v java >/dev/null || { echo "verify-lease: java is required on PATH" >&2; exit 2; }
-command -v quint >/dev/null || { echo "verify-lease: quint is required on PATH (run it through `mise run verify:lease`)" >&2; exit 2; }
+command -v quint >/dev/null || { echo "verify-lease: quint is required on PATH (run it through \`mise run verify:lease\`)" >&2; exit 2; }
 quint --version | grep -q '^0\.35\.' || { echo "verify-lease: quint 0.35.x is required, found $(quint --version)" >&2; exit 2; }
 
 work="$(mktemp -d)"
@@ -15,6 +15,21 @@ trap '[ -n "${KEEP:-}" ] || rm -rf "$work"' EXIT
 # TLC defaults to an 8 GB heap, more than a small CI runner or container has
 echo "{\"maxHeap\":\"-Xmx${TLC_HEAP:-1200m}\"}" > "$work/tlc.json"
 fail=0
+
+# A free port for one quint invocation's Apalache server, so two runs on one machine do not meet on the default 8822.
+free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+command -v python3 >/dev/null || { echo "verify-lease: python3 is required (it picks a free port)" >&2; exit 2; }
+
+# quintq DIR ARGS...: quint in DIR with its own Apalache endpoint and no colour (its output is classified by text)
+quintq() { local dir="$1"; shift; (cd "$dir" && NO_COLOR=1 FORCE_COLOR=0 quint "$@" --server-endpoint "localhost:$(free_port)"); }
+
+# classify NAME: set $outcome from the result line of $work/NAME.txt, whatever escapes quint printed; exit 2 if there is none
+classify() {
+  sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$work/$1.txt" > "$work/$1.clean"
+  if grep -q '^\[ok\]' "$work/$1.clean"; then outcome=holds
+  elif grep -q '^\[violation\]' "$work/$1.clean"; then outcome=violated
+  else echo "verify-lease: $1 did not run to a result; output follows" >&2; tail -40 "$work/$1.clean" >&2; exit 2; fi
+}
 
 # prep DIR: a fresh copy of the model to run in
 prep() { rm -rf "$1"; mkdir -p "$1"; cp "$src"/*.qnt "$1"/; }
@@ -27,11 +42,9 @@ run() {
   [ ${#temps[@]} -gt 0 ] && args+=(--temporal "$(IFS=,; echo "${temps[*]}")")
   [ ${#invs[@]} -eq 0 ] && args+=(--no-invariant)
   echo "\$ (cd $dir && quint verify $inst.qnt --main $inst --backend tlc ${args[*]})" >"$work/$name.txt"
-  (cd "$dir" && quint verify "$inst.qnt" --main "$inst" --backend tlc --tlc-config "$work/tlc.json" "${args[@]}") >>"$work/$name.txt" 2>&1 </dev/null || true
-  if grep -q '^\[ok\]' "$work/$name.txt"; then outcome=holds
-  elif grep -q '^\[violation\]' "$work/$name.txt"; then outcome=violated
-  else echo "verify-lease: $name did not run to a result; output follows" >&2; tail -40 "$work/$name.txt" >&2; exit 2; fi
-  states="$(grep -o '[0-9,]* distinct states found' "$work/$name.txt" | tail -1 || true)"
+  quintq "$dir" verify "$inst.qnt" --main "$inst" --backend tlc --tlc-config "$work/tlc.json" "${args[@]}" >>"$work/$name.txt" 2>&1 </dev/null || true
+  classify "$name"
+  states="$(grep -o '[0-9,]* distinct states found' "$work/$name.clean" | tail -1 || true)"
   echo "  $name: $outcome in $(( SECONDS - start ))s (${states:-no state count})"
 }
 # prove NAME DIR INIT STEPS [INVARIANTS]: Apalache checks that the invariants (default `inductive`, comma separated) hold after
@@ -39,16 +52,14 @@ run() {
 prove() {
   local name="$1" dir="$2" init="$3" steps="$4" invs="${5:-inductive}" start=$SECONDS
   echo "\$ (cd $dir && quint verify LeaseProof.qnt --main LeaseProof --init $init --invariant $invs --max-steps $steps)" >"$work/$name.txt"
-  (cd "$dir" && quint verify LeaseProof.qnt --main LeaseProof --init "$init" --invariant "$invs" --max-steps "$steps") >>"$work/$name.txt" 2>&1 </dev/null || true
-  if grep -q '^\[ok\]' "$work/$name.txt"; then outcome=holds
-  elif grep -q '^\[violation\]' "$work/$name.txt"; then outcome=violated
-  else echo "verify-lease: $name did not run to a result; output follows" >&2; tail -40 "$work/$name.txt" >&2; exit 2; fi
+  quintq "$dir" verify LeaseProof.qnt --main LeaseProof --init "$init" --invariant "$invs" --max-steps "$steps" >>"$work/$name.txt" 2>&1 </dev/null || true
+  classify "$name"
   echo "  $name: $outcome in $(( SECONDS - start ))s (Apalache)"
 }
 # expect NAME holds|violated: the last run must have that outcome, otherwise name the check and show its output
 expect() {
   [ "$outcome" = "$2" ] && return 0
-  echo "  UNEXPECTED: $1 should be '$2' but is '$outcome'. Output:"; sed -n '/Error:/,$p' "$work/$1.txt" | head -70; fail=1
+  echo "  UNEXPECTED: $1 should be '$2' but is '$outcome'. Output:"; sed -n '/Error:/,$p' "$work/$1.clean" | head -70; fail=1
 }
 
 case "${1:-}" in
@@ -70,7 +81,8 @@ case "${1:-}" in
     ;;
   mutants)
     echo "every mutant replaces one guard of LeaseGuards.qnt and runs one check; 'caught' must violate it, 'passes' must hold (the guard is redundant):"
-    name=""; inst=""; check=""; want=""; ind=""
+    name=""; inst=""; check=""; want=""; ind=""; cases=0
+    [ -r "$src/mutants.txt" ] || { echo "verify-lease: $src/mutants.txt is missing or unreadable" >&2; exit 2; }
     flush() {
       [ -z "$name" ] && return 0
       [ -n "${ONLY:-}" ] && [ "$name" != "$ONLY" ] && return 0
@@ -81,14 +93,16 @@ case "${1:-}" in
     }
     while IFS='|' read -r kind a b c d e; do
       case "$kind" in
-        mutant) flush; name="$a"; inst="$b"; check="$c"; want="$d"; ind="$e"; prep "$work/m-$a" ;;
+        ""|"#"*) ;;
+        mutant) flush; cases=$((cases + 1)); name="$a"; inst="$b"; check="$c"; want="$d"; ind="$e"; prep "$work/m-$a" ;;
         edit) # replace the whole line that defines $c in file $b
           awk -v def="$b" -v line="$c" '(index($0, "def " def "(") > 0) || (def == "ResultsDelivered" && index($0, "ResultsDelivered = ") > 0) { print line; next } { print }' "$work/m-$name/$a" > "$work/m-$name/$a.new"
           cmp -s "$work/m-$name/$a" "$work/m-$name/$a.new" && { echo "verify-lease: mutant $name: the edit of $b in $a changed nothing" >&2; exit 2; }
           mv "$work/m-$name/$a.new" "$work/m-$name/$a" ;;
       esac
-    done < <(grep -v '^#' "$src/mutants.txt")
+    done < "$src/mutants.txt"
     flush
+    [ "$cases" -gt 0 ] || { echo "verify-lease: $src/mutants.txt has no mutant lines" >&2; exit 2; }
     ;;
   *) echo "usage: $0 check|mutants" >&2; exit 2 ;;
 esac
