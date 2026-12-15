@@ -11,7 +11,8 @@ command -v quint >/dev/null || { echo "verify-lease: quint is required on PATH (
 quint --version | grep -q '^0\.35\.' || { echo "verify-lease: quint 0.35.x is required, found $(quint --version)" >&2; exit 2; }
 
 work="$(mktemp -d)"
-trap '[ -n "${KEEP:-}" ] || rm -rf "$work"' EXIT
+keep="${KEEP:-}"   # set when a check misbehaves, so its logs survive for the person reading the failure
+trap '[ -n "$keep" ] || rm -rf "$work"' EXIT
 # TLC defaults to an 8 GB heap, more than a small CI runner or container has
 echo "{\"maxHeap\":\"-Xmx${TLC_HEAP:-1200m}\"}" > "$work/tlc.json"
 fail=0
@@ -28,7 +29,7 @@ classify() {
   sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$work/$1.txt" > "$work/$1.clean"
   if grep -q '^\[ok\]' "$work/$1.clean"; then outcome=holds
   elif grep -q '^\[violation\]' "$work/$1.clean"; then outcome=violated
-  else echo "verify-lease: $1 did not run to a result; output follows" >&2; tail -40 "$work/$1.clean" >&2; exit 2; fi
+  else keep=1; echo "verify-lease: $1 did not run to a result; last 60 lines of its log (kept: $work/$1.txt):" >&2; tail -60 "$work/$1.clean" >&2; exit 2; fi
 }
 
 # prep DIR: a fresh copy of the model to run in
@@ -59,7 +60,9 @@ prove() {
 # expect NAME holds|violated: the last run must have that outcome, otherwise name the check and show its output
 expect() {
   [ "$outcome" = "$2" ] && return 0
-  echo "  UNEXPECTED: $1 should be '$2' but is '$outcome'. Output:"; sed -n '/Error:/,$p' "$work/$1.clean" | head -70; fail=1
+  keep=1; fail=1
+  echo "  UNEXPECTED: $1 should be '$2' but is '$outcome'. Last 60 lines of its log (full log and trace files kept in $work, log: $work/$1.txt):"
+  tail -60 "$work/$1.clean" | sed 's/^/    | /'
 }
 
 case "${1:-}" in
@@ -82,27 +85,37 @@ case "${1:-}" in
     ;;
   mutants)
     echo "every mutant replaces one guard of LeaseGuards.qnt and runs one check; 'caught' must violate it, 'passes' must hold (the guard is redundant):"
-    name=""; inst=""; check=""; want=""; ind=""; cases=0
+    name=""; inst=""; check=""; want=""; ind=""; cases=0; ran=0; edits=0; lineno=0
     [ -r "$src/mutants.txt" ] || { echo "verify-lease: $src/mutants.txt is missing or unreadable" >&2; exit 2; }
     flush() {
       [ -z "$name" ] && return 0
+      [ "$edits" -gt 0 ] || { echo "verify-lease: mutants.txt: mutant '$name' has no edit line, so it would run the unbroken model" >&2; exit 2; }
       [ -n "${ONLY:-}" ] && [ "$name" != "$ONLY" ] && return 0
+      ran=$((ran + 1))
       run "$name" "$work/m-$name" "$inst" ${check//,/ }
       if [ "$want" = caught ]; then expect "$name" violated; else expect "$name" holds; fi
       # the induction step on the same mutant (slow, so opt in): it shows which broken guards the proof also catches
       if [ -n "${INDUCTION:-}" ]; then prove "$name-induction" "$work/m-$name" indInit 1; expect "$name-induction" "$ind"; fi
     }
     while IFS='|' read -r kind a b c d e; do
+      lineno=$((lineno + 1))
       case "$kind" in
         ""|"#"*) ;;
-        mutant) flush; cases=$((cases + 1)); name="$a"; inst="$b"; check="$c"; want="$d"; ind="$e"; prep "$work/m-$a" ;;
-        edit) # replace the whole line that defines $c in file $b
-          awk -v def="$b" -v line="$c" '(index($0, "def " def "(") > 0) || (def == "ResultsDelivered" && index($0, "ResultsDelivered = ") > 0) { print line; next } { print }' "$work/m-$name/$a" > "$work/m-$name/$a.new"
-          cmp -s "$work/m-$name/$a" "$work/m-$name/$a.new" && { echo "verify-lease: mutant $name: the edit of $b in $a changed nothing" >&2; exit 2; }
-          mv "$work/m-$name/$a.new" "$work/m-$name/$a" ;;
+        mutant) flush; cases=$((cases + 1)); edits=0; name="$a"; inst="$b"; check="$c"; want="$d"; ind="$e"; prep "$work/m-$a" ;;
+        edit) # replace the whole line that defines operator $b in file $a by $c
+          [ -n "$name" ] || { echo "verify-lease: mutants.txt:$lineno: an edit before any mutant line" >&2; exit 2; }
+          [ -f "$work/m-$name/$a" ] || { echo "verify-lease: mutants.txt:$lineno: mutant $name edits $a, which does not exist" >&2; exit 2; }
+          awk -v def="$b" -v line="$c" 'BEGIN { n = 0 }
+            (index($0, "def " def "(") > 0) || (def == "ResultsDelivered" && index($0, "ResultsDelivered = ") > 0) { print line; n++; next }
+            { print }
+            END { exit (n == 1 ? 0 : 3) }' "$work/m-$name/$a" > "$work/m-$name/$a.new" \
+            || { echo "verify-lease: mutants.txt:$lineno: mutant $name: '$b' is not defined exactly once in $a, so the edit applied nowhere" >&2; exit 2; }
+          mv "$work/m-$name/$a.new" "$work/m-$name/$a"; edits=$((edits + 1)) ;;
+        *) echo "verify-lease: mutants.txt:$lineno: unknown record type '$kind' (expected mutant, edit, a comment or a blank line)" >&2; exit 2 ;;
       esac
     done < "$src/mutants.txt"
     flush
+    [ -z "${ONLY:-}" ] || [ "$ran" -gt 0 ] || { echo "verify-lease: ONLY=$ONLY matched no mutant in mutants.txt, so nothing ran" >&2; exit 2; }
     [ "$cases" -gt 0 ] || { echo "verify-lease: $src/mutants.txt has no mutant lines" >&2; exit 2; }
     ;;
   *) echo "usage: $0 check|mutants" >&2; exit 2 ;;
