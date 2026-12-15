@@ -8,7 +8,7 @@ mutant|holder-ignores-expiry|Lease|T:refines|caught|holds
 edit|LeaseGuards.qnt|holderCheck|  pure def holderCheck(l: Lease, m: Msg, s: Session): bool = l.task == s.task and l.worker == m.from and not(l.released)
 mutant|holder-ignores-released|Lease|T:refines,I:abstractSafe,I:oneActiveLease,I:discardsJustified|passes|violated
 edit|LeaseGuards.qnt|holderCheck|  pure def holderCheck(l: Lease, m: Msg, s: Session): bool = l.task == s.task and l.worker == m.from and not(l.expired)
-mutant|owner-none|Lease|T:refines,I:abstractSafe,I:oneActiveLease,I:discardsJustified|passes|holds
+mutant|owner-none|Lease|T:refines,I:abstractSafe,I:oneActiveLease,I:discardsJustified|passes|violated
 edit|LeaseGuards.qnt|ownerCheck|  pure def ownerCheck(s: Session, m: Msg): bool = true
 mutant|open-none|Lease|T:refines,I:abstractSafe,I:oneActiveLease,I:discardsJustified|passes|holds
 edit|LeaseGuards.qnt|openCheck|  pure def openCheck(s: Session): bool = true
