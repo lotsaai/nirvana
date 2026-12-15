@@ -75,7 +75,7 @@ case "${1:-}" in
     echo "liveness under fairness, finitely many faults (TLC):"
     run live "$work/c" LeaseLive T:everyTaskEnds; expect live holds
     echo "inductive invariant at 3 workers, 1 task, 2 attempts, any execution length (Apalache):"
-    prove proof-init "$work/c" init 0; expect proof-init holds
+    prove proof-init "$work/c" init 0 inductive,domainClosed; expect proof-init holds
     prove proof-step "$work/c" indInit 1; expect proof-step holds
     prove proof-closed "$work/c" indInit 1 domainClosed; expect proof-closed holds
     prove proof-implies "$work/c" indInit 0 abstractSafe,oneActiveLease,discardsJustified; expect proof-implies holds
