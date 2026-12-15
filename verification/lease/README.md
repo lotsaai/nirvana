@@ -15,7 +15,7 @@ LeaseProtocol 171 lines   how it is achieved: leases, sessions, a grow-only mess
 
 `mise run verify:lease` (about 10 minutes: the induction step takes 4.5 minutes and the generator-closure check 3) runs every check below and fails on a surprise.
 `mise run verify:lease:mutants` (about 2.5 minutes) breaks one guard at a time. `mise run verify:lease:mutants:induction`
-adds the induction step to each mutant (about 55 minutes: each mutant adds a 4.5 minute induction step). They need `quint` 0.35.x and `java` 21, both pinned in `mise.toml`; Quint downloads Apalache on first use. `mise run verify:lease:mbt` (about 15 seconds) replays the model against the real code, see below. CI job `verify` runs the first two and that one.
+adds the induction step to each mutant (about 55 minutes: each mutant adds a 4.5 minute induction step). They need `quint` 0.35.x and `java` 21, both pinned in `mise.toml`; Quint downloads Apalache on first use. CI job `verify` runs the first two.
 
 ## LeaseSpec: what must be true
 
@@ -160,76 +160,6 @@ How to read the redundant ones (the code has them on purpose, as defence in dept
   `holder-ignores-expiry` because that mutant breaks a _step_ (a write by a non-owner), which `refines` sees and the state
   invariants cannot.
 
-## Model-based test: the code against the model
-
-Everything above checks the model. Nothing there reads the code, so the model can drift from it. `LeaseMbt.qnt` and
-`packages/nirvanad/test/mbt/` close that gap: Quint (`quint run --mbt`, seeded) generates random runs of the protocol,
-and a bun test replays each step against nirvanad's real `claim`, `renew`, `cancel`, `sweep`, `openSession` and
-`ingestEvents` on a real in-memory SQLite database, with an injected clock (`now`, advanced one tick per step, no
-sleeps). The library is `@firfi/quint-connect` 4.0.0; it works with Quint 0.35 and bun as it is.
-
-`mise run verify:lease:mbt`: 300 traces of up to 40 steps, seed 1, about 15 seconds. `MBT_SEED`, `MBT_TRACES` and
-`MBT_STEPS` override them (so does `bun test packages/nirvanad/test/mbt` with the same variables, 20 traces by default,
-which `mise run test` runs). Without `quint` on PATH the test skips with a warning (it never falls back to `npx`); `mise run verify:lease:mbt` sets `MBT_REQUIRE_QUINT=1`, so there a missing `quint` fails. A run is deterministic for a seed. With 100 traces or more the test also fails if a step
-it must reach was never reached (the list `REACHED` in `lease.mbt.test.ts`), so a lucky seed cannot pass quietly.
-
-**What is compared after every step**, in the model's vocabulary (`Proj` in `lease-driver.ts`):
-
-| Model                                   | Real tables                                                                                                                                                                                                      |
-| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| task status `Leased`                    | `tasks.status` is `leased` or `running`; `running` exactly when the active lease has a session                                                                                                                   |
-| `Queued` `Done` `Failed` `Cancelled`    | the same status                                                                                                                                                                                                  |
-| `att`                                   | `tasks.attempts`                                                                                                                                                                                                 |
-| the unreleased lease of a task, holder  | the lease row with `released_at` null, and its `worker_id`                                                                                                                                                       |
-| each lease: task, worker, `released`    | the lease row (`released_at` set or not); `expired` against `expires_at <= clock`, for unreleased ones                                                                                                           |
-| each session: `open`                    | `sessions.status` is `running`                                                                                                                                                                                   |
-| `stored` writes and results per session | the `events` rows by `seq` and `type`, and a result's `status` (`completed` or `failed`)                                                                                                                         |
-| `outcome`, `ack`                        | what the call answered: ok, replay, stale, expired, refused, accept, `nack:stale_lease` or `nack:lease_expired` (the model names the reason, any other fails), and the cursor an accept or replay was acked with |
-| session cursor                          | `sessions.last_event_seq`: the events the model stored for the session, the result included                                                                                                                      |
-
-Model lease ids are small integers and real ones are UUID v7: a table built as the run goes maps one to the other and
-the test only ever compares for equality. The outcome is how a refused call is checked: a stale write, renew or open
-must be refused by the real code (`stale_lease`, `lease_expired`, `bad_state`, `not_queued`), a replay must be
-acknowledged and store nothing, and the tables must not move.
-
-**Reading a failure.** The test prints `mbt FAILED: seed S, N traces, at step: <action> <picks> -> real: <what the call
-returned>`, then the first difference as `path: model=… real=…` (for example `tasks.t1.status: model="cancelled"
-real="failed"`). Rerun with `MBT_SEED=S MBT_TRACES=N`. If the real code is wrong, the step names the function; if the model is wrong, change `LeaseMbt.qnt` and say why.
-
-**How the two simplifications of the model are handled.**
-
-- Claim and session open are two steps (`claimLease`, `openSessionStep`) in `LeaseMbt`, as in the code, so a lease can have no
-  session. Opening is refused once the lease is released or expired (`stale`, `expired`), and an open of an open
-  session replays. `LeaseProtocol`'s atomic `claim` is not used by the test. Not covered: `openSession`'s other refusals
-  (`conflict`, `bad_request`) and a worker that sends events for a session that was never opened (`no_such_session`).
-- Discard: the worker is not nirvanad, so `discardStep` calls nothing. The test checks the fact discard relies on
-  (`discardsJustified`) against the real tables: the lease it drops is released or expired there. The over-approximation
-  itself (a worker discarding where the real one would not) stays outside, since the worker's code is not driven.
-
-**Where `LeaseMbt` differs from `LeaseProtocol`** (everything else is `LeaseProtocol` unchanged):
-
-- `sweepAll` sweeps every expired lease at once, as the real `sweep` does.
-- `deliverStep` skips a write that follows a gap in a session's events, and a write numbered like the stored result.
-  `ingestEvents` takes a contiguous prefix of one numbering, so these are not accepted there; `LeaseProtocol` accepts
-  a write at any `seq`. A result takes the next number when it is first sent. The result counts as one slot, so the original owner's next write after it is delivered, and the real code must refuse it
-  (`stale_lease`: the lease is released).
-- `expireStep` is the passing of time for one lease. The code has one clock, so the driver sets that lease's `expires_at`
-  to the clock reading: the one place the test writes a table itself. Every lease has a huge TTL otherwise.
-- `renewStep`, `claimAgain` (a retried claim) and `claimRefused` change nothing in the model; the test checks the
-  real code refuses or replays and leaves the tables alone.
-- `honestWrite` and `honestResult` are `learn` then `sendWrite`, or `learn`, `produce` then `sendResult`, in one step, so
-  random traces reach the deliveries. Two budgets (`MaxRefusals`, `MaxCancels`) keep refused steps from crowding out the rest.
-  A sweep of one task at a time, a gap, and more than two tasks or workers are not generated.
-
-**Not covered by the test**: placement (tags, runners, capacity: workers are online with ample slots), `server.ts` and
-the sockets, `cursorsFor`, `liveLeasesFor`, event payloads, batches of several events, a gap (the code keeps the
-cursor, the model does not generate one), worker code (`workspaced`), concurrency between processes, and the real clock
-(a lease expires when the model says so). Like any test it shows the code agrees with the model on the runs it
-generated, not on every run. A guard the model records as redundant (`owner-none`, `open-none`) cannot be shown
-necessary by it either: dropping the lease-id test of `ingestEvents`, or its `running` test, is not caught, because
-`holder` and the single active lease back them up. Dropping its worker test is caught (a stranger's replay is
-acknowledged).
-
 ## Left out, and why
 
 - **Placement**: tags, runners, worker status and capacity in `claim`. They decide who gets a lease, not what a lease allows.
@@ -241,10 +171,10 @@ acknowledged).
 - **`running` versus `leased`**: the first open moves a task from `leased` to `running`; both are `leased` here.
 - **Session open** (assumption): `claim` creates the lease and its open session in one step, once per lease, and the
   open succeeds. The code claims the lease (`tasks.ts claim`) and opens the session in a separate transaction
-  (`sessions.ts openSession`) that can fail. A lease whose open fails is not modelled here (it is left to expire and be swept); `LeaseMbt` splits the two steps and the model-based test drives both.
+  (`sessions.ts openSession`) that can fail. A lease whose open fails is not modelled (it is left to expire and be swept).
   Neither `openSession`'s own checks nor the uniqueness of a session per lease are verified; `openCheck` is the open
   flag that `ingestEvents` tests.
-- **Discard is an over-approximation** (next to `discard`; the model-based test only checks the lease is gone in the real tables): the model lets a worker drop its queued result on any nack for
+- **Discard is an over-approximation** (next to `discard`): the model lets a worker drop its queued result on any nack for
   that lease, or when its clock says the lease ran out. The real worker (`transport.ts` `leaseLost`, hello reconciliation)
   only reconnects on a nack and discards after checking the server's cursor and its live leases. Safety results stay
   sound, since the model has more behaviours. The result-loss finding (`everyResultStored` fails) is an upper bound, and
