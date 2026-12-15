@@ -47,6 +47,8 @@ is stopped and removed.
 
 ## Development
 
+Activate mise in your shell (`mise activate`) or prefix commands with `mise exec --`, otherwise the installed tools are not on PATH.
+
 ```sh
 mise install              # bun, jj, hk, pkl, betterleaks, pinned in mise.toml and mise.lock
 bun install
