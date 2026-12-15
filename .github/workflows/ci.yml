@@ -69,8 +69,16 @@ jobs:
         with:
           bun-version: 1.4.5
 
-      - name: Check the lease protocol model (properties 1-5, expected finding 6)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Quint downloads its own Apalache (and TLC) on first use
+      - name: Install Quint
+        run: npm install -g @informalsystems/quint@0.35.0
+
+      - name: Check the lease protocol (refinement, invariants, liveness, induction, accepted risk)
         run: bun run verify:lease
 
-      - name: Check that every broken variant is caught
+      - name: Check that every broken guard is caught
         run: bun run verify:lease:mutants
