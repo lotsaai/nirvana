@@ -1,0 +1,53 @@
+amends "package://github.com/jdx/hk/releases/download/v2.16.0/hk@2.16.0#/Config.pkl"
+
+local linters = new Mapping<String, Step> {
+  ["betterleaks"] = new Step {
+    glob = List("**/*")
+    exclude = List("mise.local.toml", ".agents/**")
+    check = "betterleaks dir --redact --no-banner --verbose {{files}}"
+  }
+  ["oxfmt"] = new Step {
+    glob = List("**/*.ts", "**/*.tsx", "**/*.json")
+    exclude = List("**/.agents/skills/**")
+    check = "node_modules/.bin/oxfmt --check {{files}}"
+    fix = "node_modules/.bin/oxfmt {{files}}"
+  }
+  ["oxlint"] = new Step {
+    glob = List("**/*.ts", "**/*.tsx")
+    exclude = List("**/.agents/skills/**")
+    check = "node_modules/.bin/oxlint {{files}}"
+    fix = "node_modules/.bin/oxlint --fix {{files}}"
+  }
+  ["typecheck"] = new Step {
+    glob = List("**/*.ts", "**/*.tsx", "tsconfig*.json", "package.json")
+    exclude = List("**/.agents/skills/**")
+    check = "node_modules/.bin/tsc -p tsconfig.json"
+    fix = "node_modules/.bin/tsc -p tsconfig.json"
+    check_first = true
+    depends = List("oxfmt", "oxlint")
+  }
+  ["pkl"] {
+    glob = "*.pkl"
+    check = "pkl eval {{files}}"
+  }
+}
+
+hooks {
+  ["pre-commit"] {
+    fix = true
+    stash = "git"
+    steps {
+      ...linters
+    }
+  }
+  ["pre-push"] {
+    steps = linters
+  }
+  ["fix"] {
+    fix = true
+    steps = linters
+  }
+  ["check"] {
+    steps = linters
+  }
+}
