@@ -37,7 +37,7 @@ module LeaseProtocol {
     l.active(), w.expiries < MaxExpiries,
     w' = { ...w, expiries: w.expiries + 1, leases: w.leases.map(k => if (k.id == l.id) { ...k, expired: true } else k) } }
   action sweep(l: Lease): bool = all {
-    l.released == false, l.expired, w.st.get(l.task) == Leased,
+    l.released == false, l.expired,   // tasks.ts sweep has no task-status check
     w' = { ...w, st: w.st.set(l.task, if (w.att.get(l.task) >= MaxAttempts) Failed else Queued),
       leases: w.leases.map(k => if (k.id == l.id) sweepReleases(k) else k),
       sessions: w.sessions.map(s => if (s.lease == l.id) { ...s, open: false } else s) } }
