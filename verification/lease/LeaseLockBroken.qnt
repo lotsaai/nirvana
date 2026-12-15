@@ -1,92 +1,95 @@
 // A lease is a named lock with an expiry. One lock; locks are independent, so one is enough.
-// BROKEN: the resource accepts a write on the client's own belief, without checking the lock.
-// Tokens are only compared for equality. A client "pauses" by simply not being scheduled
-// while time passes and other clients act; its belief stays stale.
+// BROKEN: the resource accepts a write on the client's own belief and its local clock check.
+// Tokens are only compared for equality. `now` is real time, read only by the lock server and
+// the resource. Client clocks may lag `now` (by at most DRIFT), never lead. A paused client is
+// one that is not scheduled while `now` moves on.
 module LeaseLockBroken {
   type Client = int
-  type Token = int // 0 = none; fresh tokens come from a counter and are never ordered
+  type Token = int // 0 = none; fresh tokens are minted in grant order
   type Lock = { token: Token, expiry: int }
-  // Snapshot of the lock and clock taken in the step where the resource accepted the write.
-  type Write = { client: Client, token: Token, lockToken: Token, expiry: int, at: int }
+  type ClientState = { belief: Token, clock: int, until: int } // until = local expiry
+  type Grant = { token: Token, at: int, expiry: int } // ghost; expiry = latest, after renews
+  type Write = { client: Client, token: Token, at: int } // ghost; at = real time accepted
+  type Sys = { lock: Lock, now: int, cs: Client -> ClientState, grants: List[Grant], writes: List[Write] }
 
   pure val NONE: Token = 0
   pure val CLIENTS: Set[Client] = Set(1, 2)
   pure val TTL = 2        // lease length
-  pure val MAX_TIME = 5   // bound on the clock
-  pure val MAX_TOKENS = 3 // bound on how many tokens are ever minted
+  pure val DRIFT = 2      // max lag of a client clock behind real time
+  pure val MAX_TIME = 5   // bounds: real time, and number of grants
+  pure val MAX_TOKENS = 3
 
-  var lock: Lock
-  var now: int
-  var minted: int                 // tokens minted so far; only used to mint a fresh one
-  var belief: Client -> Token     // what each client thinks it holds
-  var writes: Set[Write]          // accepted writes
-
-  pure def expired(l: Lock, t: int): bool = t >= l.expiry
-  pure def isFree(l: Lock): bool = l.token == NONE
-  pure def isLive(l: Lock, t: int): bool = l.token != NONE and not(expired(l, t))
-
-  action init: bool = all {
-    lock' = { token: NONE, expiry: 0 },
-    now' = 0,
-    minted' = 0,
-    belief' = CLIENTS.mapBy(_ => NONE),
-    writes' = Set(),
+  var m: Sys
+  pure def isLive(l: Lock, t: int): bool = l.token != NONE and t < l.expiry
+  pure def setLastExpiry(gs: List[Grant], e: int): List[Grant] =
+    gs.replaceAt(gs.length() - 1, { ...gs.nth(gs.length() - 1), expiry: e })
+  action init: bool = m' = {
+    lock: { token: NONE, expiry: 0 }, now: 0, grants: List(), writes: List(),
+    cs: CLIENTS.mapBy(_ => { belief: NONE, clock: 0, until: 0 }),
   }
 
-  action acquire(c: Client): bool = all {
-    isFree(lock) or expired(lock, now),
-    minted < MAX_TOKENS,
-    lock' = { token: minted + 1, expiry: now + TTL },
-    belief' = belief.set(c, minted + 1),
-    minted' = minted + 1,
-    now' = now,
-    writes' = writes,
+  // The client stamps its local time when it sends; sending and granting are one step here.
+  action acquire(c: Client): bool = {
+    val tok = m.grants.length() + 1
+    val s = m.cs.get(c)
+    all {
+      m.lock.token == NONE or m.now >= m.lock.expiry,
+      m.grants.length() < MAX_TOKENS,
+      m' = { ...m, lock: { token: tok, expiry: m.now + TTL },
+             cs: m.cs.set(c, { ...s, belief: tok, until: s.clock + TTL }),
+             grants: m.grants.append({ token: tok, at: m.now, expiry: m.now + TTL }) },
+    }
   }
-
-  action renew(c: Client): bool = all {
-    belief.get(c) == lock.token,
-    isLive(lock, now),
-    lock' = { ...lock, expiry: now + TTL },
-    now' = now, minted' = minted, belief' = belief, writes' = writes,
+  action renew(c: Client): bool = {
+    val s = m.cs.get(c)
+    all {
+      s.belief == m.lock.token,
+      isLive(m.lock, m.now),
+      m' = { ...m, lock: { ...m.lock, expiry: m.now + TTL },
+             cs: m.cs.set(c, { ...s, until: s.clock + TTL }),
+             grants: setLastExpiry(m.grants, m.now + TTL) },
+    }
   }
-
-  action release(c: Client): bool = all {
-    belief.get(c) != NONE,
-    belief.get(c) == lock.token,
-    lock' = { token: NONE, expiry: 0 },
-    belief' = belief.set(c, NONE),
-    now' = now, minted' = minted, writes' = writes,
+  action release(c: Client): bool = {
+    val s = m.cs.get(c)
+    all {
+      s.belief != NONE,
+      s.belief == m.lock.token,
+      m' = { ...m, lock: { token: NONE, expiry: 0 }, cs: m.cs.set(c, { ...s, belief: NONE }) },
+    }
   }
-
   action tick: bool = all {
-    now < MAX_TIME,
-    now' = now + 1,
-    lock' = lock, minted' = minted, belief' = belief, writes' = writes,
+    m.now < MAX_TIME,
+    CLIENTS.forall(c => m.now + 1 - m.cs.get(c).clock <= DRIFT),
+    m' = { ...m, now: m.now + 1 },
   }
-
-  // BUG: accepted on the client's belief alone.
-  action write(c: Client): bool = all {
-    belief.get(c) != NONE,
-    writes' = writes.union(Set({ client: c, token: belief.get(c), lockToken: lock.token,
-                                 expiry: lock.expiry, at: now })),
-    lock' = lock, now' = now, minted' = minted, belief' = belief,
+  action clockTick(c: Client): bool = all {
+    m.cs.get(c).clock < m.now,
+    m' = { ...m, cs: m.cs.set(c, { ...m.cs.get(c), clock: m.cs.get(c).clock + 1 }) },
   }
-
+  // BUG: accepted on the client's belief and its own clock alone.
+  action write(c: Client): bool = {
+    val s = m.cs.get(c)
+    all {
+      s.belief != NONE,
+      s.clock < s.until,
+      m' = { ...m, writes: m.writes.append({ client: c, token: s.belief, at: m.now }) },
+    }
+  }
   action step: bool = {
     nondet c = CLIENTS.oneOf()
-    any { acquire(c), renew(c), release(c), tick, write(c) }
+    any { acquire(c), renew(c), release(c), tick, clockTick(c), write(c) }
   }
-
   // At most one client holds a live lease (current token, not expired).
   val singleLiveHolder: bool =
-    CLIENTS.filter(c => belief.get(c) == lock.token and isLive(lock, now)).size() <= 1
-
-  // Every accepted write used the token that was current and live at that moment.
-  val writeWasLive: bool = writes.forall(w =>
-    w.token == w.lockToken and w.lockToken != NONE and w.at < w.expiry)
-
-  // Two clients' writes accepted under overlapping leases: one used the current token,
-  // another client's write used a different token in the same lock epoch.
-  val noOverlappingWriters: bool = writes.forall(a => writes.forall(b =>
-    (a.client != b.client and a.token == b.lockToken) implies b.token == b.lockToken))
+    CLIENTS.filter(c => m.cs.get(c).belief == m.lock.token and isLive(m.lock, m.now)).size() <= 1
+  // From the write and grant logs only: each write's token was granted, and the write
+  // happened before that grant's latest expiry.
+  val writesWereLive: bool = m.writes.indices().forall(i => m.grants.indices().exists(j =>
+    m.grants.nth(j).token == m.writes.nth(i).token and m.writes.nth(i).at < m.grants.nth(j).expiry))
+  // From the logs only: a token granted earlier is never written after a later-granted one.
+  val writesInGrantOrder: bool = m.writes.indices().forall(i => m.writes.indices().forall(j =>
+    i < j implies m.grants.indices().forall(a => m.grants.indices().forall(b =>
+      (m.grants.nth(a).token == m.writes.nth(j).token and
+       m.grants.nth(b).token == m.writes.nth(i).token) implies b <= a))))
 }

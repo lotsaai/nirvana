@@ -19,15 +19,15 @@ check() {
   if [ "$got" = "$want" ]; then echo "PASS $mod quint $tool $inv: $got"
   else echo "FAIL $mod quint $tool $inv: wanted $want, got $got"; fail=1; fi
   # show the counterexample for the broken write invariant
-  if [ "$1" = Broken ] && [ "$inv" = noOverlappingWriters ] && [ "$got" = violated ]; then sed -n "/^\[State 0\]/,\$p" <<<"$out"; fi
+  if [ "$1" = Broken ] && [ "$inv" = writesInGrantOrder ] && [ "$got" = violated ]; then sed -n "/^\[State 0\]/,\$p" <<<"$out"; fi
   [ "$got" = error ] && echo "$out"
 }
 
 for m in Broken Fixed; do quint typecheck "LeaseLock$m.qnt" >/dev/null && echo "PASS typecheck $m" || { echo "FAIL typecheck $m"; fail=1; }; done
 for tool in run verify; do
   check Broken "$tool" singleLiveHolder holds
-  check Broken "$tool" writeWasLive violated
-  check Broken "$tool" noOverlappingWriters violated
-  for inv in singleLiveHolder writeWasLive noOverlappingWriters; do check Fixed "$tool" "$inv" holds; done
+  check Broken "$tool" writesWereLive violated
+  check Broken "$tool" writesInGrantOrder violated
+  for inv in singleLiveHolder writesWereLive writesInGrantOrder; do check Fixed "$tool" "$inv" holds; done
 done
 exit $fail
