@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+
+#MISE description="Check the lease protocol: refinement, invariants, induction, liveness, accepted risk"
+#MISE dir="{{config_root}}"
+
+set -euo pipefail
+
+bash scripts/verify-lease.sh check

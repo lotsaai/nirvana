@@ -33,3 +33,22 @@ jobs:
       - run: bun install --frozen-lockfile
 
       - run: mise run verify
+
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: jdx/mise-action@v4
+        with:
+          experimental: true
+          install: true
+          cache: true
+
+      # Quint downloads its own Apalache (and TLC) on first use
+      - name: Check the lease protocol (refinement, invariants, liveness, induction, accepted risk)
+        run: mise run verify:lease
+
+      - name: Check that every broken guard is caught
+        run: mise run verify:lease:mutants
