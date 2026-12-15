@@ -7,8 +7,9 @@ local linters = new Mapping<String, Step> {
     check = "betterleaks dir --redact --no-banner --verbose {{files}}"
   }
   ["oxfmt"] = new Step {
-    glob = List("**/*.ts", "**/*.tsx", "**/*.json")
+    glob = List("**/*.ts", "**/*.tsx", "**/*.json", "**/*.jsonc", "**/*.md", "**/*.mdx", "**/*.yml", "**/*.yaml", "**/*.toml")
     exclude = List("**/.agents/skills/**")
+    depends = "oxlint"
     check = "node_modules/.bin/oxfmt --check {{files}}"
     fix = "node_modules/.bin/oxfmt {{files}}"
   }
