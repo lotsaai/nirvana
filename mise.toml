@@ -11,3 +11,7 @@ jj = "0.48.0"
 hk = "latest"
 pkl = "latest"
 betterleaks = "latest"
+
+[tasks."verify:lease"]
+description = "Quint lease lock: Broken must fail its write invariants, Fixed must hold"
+run = "verification/lease/verify.sh"
