@@ -13,9 +13,9 @@ LeaseProtocol 158 lines   how it is achieved: leases, sessions, a grow-only mess
    '- LeaseInductive      34 lines, the inductive invariant `indInv` (the proof)
 ```
 
-`mise run verify:lease` (about 3 minutes on 2 cores) runs every check below and fails on a surprise.
-`mise run verify:lease:mutants` (about 2 minutes) breaks one guard at a time. `mise run verify:lease:mutants:induction`
-adds the induction step to each mutant (about 17 minutes). They need `quint` 0.35.x and `java` 21, both pinned in `mise.toml`; Quint downloads Apalache on first use. CI job `verify` runs the first two.
+`mise run verify:lease` (about 10 minutes: the induction step takes 4.5 minutes and the generator-closure check 3) runs every check below and fails on a surprise.
+`mise run verify:lease:mutants` (about 2.5 minutes) breaks one guard at a time. `mise run verify:lease:mutants:induction`
+adds the induction step to each mutant (about 55 minutes: each mutant adds a 4.5 minute induction step). They need `quint` 0.35.x and `java` 21, both pinned in `mise.toml`; Quint downloads Apalache on first use. CI job `verify` runs the first two.
 
 ## LeaseSpec: what must be true
 
@@ -57,14 +57,15 @@ stored write comes from the latest attempt.
 
 ## What is proved, what is model-checked
 
-| Check                                                                                                 | Method                                                        | Holds for                                                                 |
-| ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| `indInv` holds in the initial state (`proof-init`)                                                    | Apalache, `--max-steps 0`                                     | 1 task, 3 workers, 2 attempts                                             |
-| `indInv /\ step => indInv'` (`proof-step`)                                                            | Apalache, `--init indInit --max-steps 1`                      | every state satisfying `indInv` at that size, so executions of ANY length |
-| `indInv => LeaseSpec safety` (`proof-implies`: `abstractSafe`, `oneActiveLease`, `discardsJustified`) | Apalache, `--init indInit --max-steps 0`                      | every state satisfying `indInv` at that size                              |
-| `LeaseProtocol` refines `LeaseSpec` (`refines`)                                                       | TLC                                                           | 1 task, 2 workers, 2 attempts, 2 expiries, 1 rogue frame (98,756 states)  |
-| `LeaseSpec` theorems                                                                                  | TLC                                                           | 2 tasks, 2 attempts (5,184 states)                                        |
-| `everyTaskEnds` (liveness)                                                                            | TLC, weak fairness of every honest action, at most 2 expiries | 1 task, 2 workers, 2 attempts (11,120 states)                             |
+| Check                                                                                                                                 | Method                                                        | Holds for                                                                 |
+| ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `indInv` holds in the initial state (`proof-init`)                                                                                    | Apalache, `--max-steps 0`                                     | 1 task, 3 workers, 2 attempts                                             |
+| `indInv /\ step => indInv'` (`proof-step`)                                                                                            | Apalache, `--init indInit --max-steps 1`                      | every state satisfying `indInv` at that size, so executions of ANY length |
+| The generator covers every state of its size: from an `indInit` state, one step stays in its domains (`proof-closed`, `domainClosed`) | Apalache, `--init indInit --max-steps 1`                      | the pre-states of `proof-step` include every state reachable at that size |
+| `indInv => LeaseSpec safety` (`proof-implies`: `abstractSafe`, `oneActiveLease`, `discardsJustified`)                                 | Apalache, `--init indInit --max-steps 0`                      | every state satisfying `indInv` at that size                              |
+| `LeaseProtocol` refines `LeaseSpec` (`refines`)                                                                                       | TLC                                                           | 1 task, 2 workers, 2 attempts, 2 expiries, 1 rogue frame (216,758 states) |
+| `LeaseSpec` theorems                                                                                                                  | TLC                                                           | 2 tasks, 2 attempts (7,396 states)                                        |
+| `everyTaskEnds` (liveness)                                                                                                            | TLC, weak fairness of every honest action, at most 2 expiries | 1 task, 2 workers, 2 attempts (24,302 states)                             |
 
 The induction **proves safety for executions of any length at that size**. It does not prove it for every number of
 tasks, workers or attempts: **a TLAPS proof (all sizes) is not done**. Two tasks, or three attempts, did not finish the
@@ -177,12 +178,12 @@ How to read the redundant ones (the code has them on purpose, as defence in dept
 
 ## Sizes
 
-| Run              | Tasks | Workers | Attempts | Expiries | Rogue | Notes                                               |
-| ---------------- | ----- | ------- | -------- | -------- | ----- | --------------------------------------------------- |
-| `Lease` (safety) | 1     | 2       | 2        | 2        | 1     | 98,756 states; crashes 0 (they only forget beliefs) |
-| `LeaseLive`      | 1     | 2       | 2        | 2        | 0     | faults finite, so liveness can hold                 |
-| `LeaseSpecCheck` | 2     | -       | 2        | -        | -     | log up to 3                                         |
-| `LeaseProof`     | 1     | 3       | 2        | -        | -     | 2 tasks or 3 attempts did not finish in 9 minutes   |
+| Run              | Tasks | Workers | Attempts | Expiries | Rogue | Notes                                                |
+| ---------------- | ----- | ------- | -------- | -------- | ----- | ---------------------------------------------------- |
+| `Lease` (safety) | 1     | 2       | 2        | 2        | 1     | 216,758 states; crashes 0 (they only forget beliefs) |
+| `LeaseLive`      | 1     | 2       | 2        | 2        | 0     | faults finite, so liveness can hold                  |
+| `LeaseSpecCheck` | 2     | -       | 2        | -        | -     | log up to 3                                          |
+| `LeaseProof`     | 1     | 3       | 2        | -        | -     | 2 tasks or 3 attempts did not finish in 9 minutes    |
 
 TLC runs with a 1200 MB heap (`TLC_HEAP` overrides); Quint's default of 8 GB gets a 2 GB container killed.
 
