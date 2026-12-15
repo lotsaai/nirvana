@@ -1,0 +1,12 @@
+min_version = "2026.10.4"
+
+[settings]
+experimental = true
+lockfile = true
+
+[tools]
+bun = "1.4.5"
+jj = "0.48.0"
+hk = "latest"
+pkl = "latest"
+betterleaks = "latest"
