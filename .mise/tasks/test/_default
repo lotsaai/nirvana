@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+
+#MISE description="Run the offline test suite"
+#MISE dir="{{config_root}}"
+
+set -euo pipefail
+
+bun test "$@"
