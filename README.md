@@ -48,11 +48,14 @@ is stopped and removed.
 ## Development
 
 ```sh
+mise install              # bun, jj, hk, pkl, betterleaks, pinned in mise.toml and mise.lock
 bun install
+hk install --mise         # git hooks: fix on commit, check on push
+mise run check            # oxfmt, oxlint, tsc, betterleaks, pkl (hk check --all)
+mise run verify           # check + bun test
 bun test                  # offline, includes the end-to-end test; suites skip with a warning without git/jj
 bun run test:m3           # the M3 check (daemon SIGKILLed three times mid-stream) 20 times in a row
 bun run test:integration  # opt-in, real Claude and Pi, costs money (see packages/agents/README.md)
-bun run typecheck && bun run lint && bun run fmt:check
 ```
 
 `test:integration` runs the agent adapter tests and the end-to-end flow with the real agents
