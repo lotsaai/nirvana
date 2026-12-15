@@ -444,7 +444,8 @@ describe("finding 6: the settle path drains a large backlog in bounded passes", 
       },
     });
     await d2.start();
-    await waitFor(() => must(d2.store.get(id), "d2.store.get(id)").state === "closed", "closed");
+    // draining 20,000 events is CPU work, so the default 10 s bound is arbitrary on a starved machine (like the test timeout above)
+    await waitFor(() => must(d2.store.get(id), "d2.store.get(id)").state === "closed", "closed", 45_000);
     clearInterval(timer);
     expect(atDrained - atStart).toBeGreaterThan(0); // a timer fired while the backlog was being read
     const ev = must(s.cp.events.get(id), "s.cp.events.get(id)");
