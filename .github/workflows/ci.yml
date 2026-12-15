@@ -19,21 +19,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: jdx/mise-action@v4
         with:
-          bun-version: 1.4.5
-
-      - name: Install jj
-        env:
-          JJ_VERSION: 0.48.0
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/jj" "$HOME/.local/bin"
-          curl -fsSL "https://github.com/jj-vcs/jj/releases/download/v${JJ_VERSION}/jj-v${JJ_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP/jj"
-          install -m 0755 "$(find "$RUNNER_TEMP/jj" -type f -name jj | head -n 1)" "$HOME/.local/bin/jj"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/jj" --version
+          experimental: true
+          install: true
+          cache: true
 
       - name: Set git identity
         run: |
@@ -42,17 +32,7 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Lint
-        run: bun run lint
-
-      - name: Format check
-        run: bun run fmt:check
-
-      - name: Test
-        run: bun test
+      - run: mise run verify
 
   verify:
     name: verify
@@ -60,25 +40,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - uses: jdx/mise-action@v4
         with:
-          distribution: temurin
-          java-version: "21"
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
+          experimental: true
+          install: true
+          cache: true
 
       # Quint downloads its own Apalache (and TLC) on first use
-      - name: Install Quint
-        run: npm install -g @informalsystems/quint@0.35.0
-
       - name: Check the lease protocol (refinement, invariants, liveness, induction, accepted risk)
-        run: bun run verify:lease
+        run: mise run verify:lease
 
       - name: Check that every broken guard is caught
-        run: bun run verify:lease:mutants
+        run: mise run verify:lease:mutants

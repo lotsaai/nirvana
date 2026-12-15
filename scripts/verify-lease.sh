@@ -7,7 +7,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 src="$root/verification/lease"
 command -v java >/dev/null || { echo "verify-lease: java is required on PATH" >&2; exit 2; }
-command -v quint >/dev/null || { echo "verify-lease: quint is required on PATH (npm i -g @informalsystems/quint@0.35.0)" >&2; exit 2; }
+command -v quint >/dev/null || { echo "verify-lease: quint is required on PATH (run it through `mise run verify:lease`)" >&2; exit 2; }
 quint --version | grep -q '^0\.35\.' || { echo "verify-lease: quint 0.35.x is required, found $(quint --version)" >&2; exit 2; }
 
 work="$(mktemp -d)"

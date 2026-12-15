@@ -18,10 +18,7 @@
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
     "lint": "oxlint",
-    "lint:fix": "oxlint --fix",
-    "verify:lease": "bash scripts/verify-lease.sh check",
-    "verify:lease:mutants": "bash scripts/verify-lease.sh mutants",
-    "verify:lease:mutants:induction": "INDUCTION=1 bash scripts/verify-lease.sh mutants"
+    "lint:fix": "oxlint --fix"
   },
   "devDependencies": {
     "@types/bun": "latest",

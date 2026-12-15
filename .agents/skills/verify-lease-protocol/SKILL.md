@@ -40,10 +40,10 @@ formatting change needs no model change, but still run step 2.
 
 ## 2. Run it
 
-`bun run verify:lease` (about 3 minutes: refinement, invariants, induction, liveness, accepted risk) and
-`bun run verify:lease:mutants` (about 2 minutes). `bun run verify:lease:mutants:induction` adds the induction step to
+`mise run verify:lease` (about 3 minutes: refinement, invariants, induction, liveness, accepted risk) and
+`mise run verify:lease:mutants` (about 2 minutes). `mise run verify:lease:mutants:induction` adds the induction step to
 every mutant (about 17 minutes; run it when you change `LeaseInductive.qnt`). They need `quint` 0.35.x
-(`npm i -g @informalsystems/quint@0.35.0`), Node 22 and `java` on PATH; Quint downloads Apalache on first use. On a small
+(pinned with Java 21 in `mise.toml`, so `mise run` has them); Quint downloads Apalache on first use. On a small
 machine keep the heap down: `TLC_HEAP=1200m` is the default, because Quint's own default (8 GB) gets a 2 GB container
 killed. Both commands exit non-zero on a surprise and name the check and print its output.
 

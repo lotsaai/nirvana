@@ -13,10 +13,9 @@ LeaseProtocol 158 lines   how it is achieved: leases, sessions, a grow-only mess
    '- LeaseInductive      34 lines, the inductive invariant `indInv` (the proof)
 ```
 
-`bun run verify:lease` (about 3 minutes on 2 cores) runs every check below and fails on a surprise.
-`bun run verify:lease:mutants` (about 2 minutes) breaks one guard at a time. `bun run verify:lease:mutants:induction`
-adds the induction step to each mutant (about 17 minutes). They need `quint` 0.35.x (`npm i -g @informalsystems/quint@0.35.0`),
-Node 22 and `java`; Quint downloads Apalache on first use. CI job `verify` runs the first two.
+`mise run verify:lease` (about 3 minutes on 2 cores) runs every check below and fails on a surprise.
+`mise run verify:lease:mutants` (about 2 minutes) breaks one guard at a time. `mise run verify:lease:mutants:induction`
+adds the induction step to each mutant (about 17 minutes). They need `quint` 0.35.x and `java` 21, both pinned in `mise.toml`; Quint downloads Apalache on first use. CI job `verify` runs the first two.
 
 ## LeaseSpec: what must be true
 
