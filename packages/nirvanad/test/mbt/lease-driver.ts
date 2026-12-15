@@ -39,14 +39,16 @@ const World = z.object({
   sessions: z.set(z.object({ id: z.bigint(), lease: z.bigint(), open: z.boolean() })),
   stored: z.array(z.object({ sid: z.bigint(), seq: z.bigint(), kind: z.object({ tag: z.string() }), ok: z.boolean() })),
 });
-const SpecState = z.object({ "LeaseMbt::LeaseProtocol::w": World, meta: z.object({ outcome: z.string() }) });
+const SpecState = z.object({ "LeaseMbt::LeaseProtocol::w": World, meta: z.object({ outcome: z.string(), ack: z.bigint() }) });
 
 /** The part of the state both sides must agree on, in the model's vocabulary. */
 export type Proj = {
   outcome: string;
+  /** the cursor a delivery was acked with, -1 when it was refused or was not a delivery */
+  ack: number;
   tasks: Record<string, { status: string; running: boolean; attempts: number; active: { lease: number; worker: string } | null }>;
   leases: { id: number; task: string; worker: string; released: boolean; expired: boolean | null }[];
-  sessions: { id: number; open: boolean; events: string[] }[];
+  sessions: { id: number; open: boolean; cursor: number; events: string[] }[];
 };
 
 /** What the model's own states exercised, summed over the run: "action:outcome". */
@@ -91,11 +93,13 @@ function modelProj(raw: z.infer<typeof SpecState>): Proj {
     return {
       id: Number(s.id),
       open: s.open,
+      cursor: mine.length,
       events: mine.map((e, i) => (e.kind.tag === "WriteK" ? `${e.seq}:msg` : `${i + 1}:result:${e.ok ? "completed" : "failed"}`)),
     };
   });
   return {
     outcome: raw.meta.outcome,
+    ack: Number(raw.meta.ack),
     tasks: taskProj,
     leases: ls
       .map((l) => ({ id: Number(l.id), task: l.task, worker: l.worker, released: l.released, expired: l.released ? null : l.expired }))
@@ -142,6 +146,7 @@ export const leaseDriver = defineDriver(picks, () => {
   const now = () => clock;
   let claims = 0;
   let outcome = "init";
+  let ack = -1;
 
   const need = <K, T>(m: Map<K, T>, k: K, what: string): T => {
     const v = m.get(k);
@@ -159,6 +164,7 @@ export const leaseDriver = defineDriver(picks, () => {
     done(map[r.reason] ?? `unexpected:${r.reason}`, `${r.reason}${r.detail ? ` (${r.detail})` : ""}`);
   const step = (name: string, picks: object) => {
     clock++;
+    ack = -1;
     steps.count++;
     current.action = name;
     current.detail = "";
@@ -201,6 +207,7 @@ export const leaseDriver = defineDriver(picks, () => {
     const sessionRows = db.select().from(sessions).all();
     return {
       outcome,
+      ack,
       tasks: taskProj,
       leases: rows
         .map((l) => ({
@@ -215,6 +222,7 @@ export const leaseDriver = defineDriver(picks, () => {
         .map((s) => ({
           id: sessionModelId(s.id),
           open: s.status === "running",
+          cursor: s.lastEventSeq,
           events: db
             .select()
             .from(events)
@@ -319,6 +327,7 @@ export const leaseDriver = defineDriver(picks, () => {
       const cursor = row?.lastEventSeq ?? 0;
       const isResult = m.kind.tag === "ResultK";
       const seq = isResult ? (resultSeq.get(Number(m.sid)) ?? cursor + 1) : Number(m.seq);
+      if (!isResult && resultSeq.has(Number(m.sid)) && seq > cursor) hit("deliver:write-after-result");
       const ev: InEvent = isResult
         ? { seq, ts: "t", type: "result", payload: { status: m.ok ? "completed" : "failed", summary: "s" } }
         : { seq, ts: "t", type: "msg", payload: { n: seq } };
@@ -326,8 +335,9 @@ export const leaseDriver = defineDriver(picks, () => {
       const kind = isResult ? `result:${m.ok ? "completed" : "failed"}` : "write";
       if (!r.ok) {
         hit(`deliver:nack:${isResult ? "result" : "write"}:${r.reason}`);
-        return done("nack", `${kind} refused: ${r.reason}${r.detail ? ` (${r.detail})` : ""}`);
+        return done(`nack:${r.reason}`, `${kind} refused: ${r.reason}${r.detail ? ` (${r.detail})` : ""}`);
       }
+      ack = r.ack;
       if (r.inserted > 0) {
         if (isResult) resultSeq.set(Number(m.sid), seq);
         hit(`deliver:accept:${kind}`);

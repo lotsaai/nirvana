@@ -5,9 +5,10 @@
 //     of LeaseProtocol is not used here). Opening fails once the lease is released or expired.
 //   - `sweepAll` sweeps every expired lease at once, as tasks.ts `sweep` does (LeaseProtocol sweeps one lease at a time).
 //   - `deliverStep` delivers only what the code orders the same way. ingestEvents takes a contiguous prefix of one
-//     numbering (writes and the result share it), so a write ahead of a gap, and a write numbered like the stored result,
-//     are never delivered (LeaseProtocol accepts a write at any seq; the code does not). Every other delivery is
-//     LeaseProtocol's `deliver`, unchanged.
+//     numbering (writes and the result share it, the result being one slot), so a write ahead of a gap, and a write
+//     numbered like the stored result, are never delivered (LeaseProtocol accepts a write at any seq; the code does not).
+//     A write numbered after the result is delivered: it must be refused. Every other delivery is LeaseProtocol's
+//     `deliver`, unchanged. The step also says the reason of a refusal and the cursor the code must ack.
 //   - `renewStep` (a renew changes no model state while the lease is active, and is refused when it is not),
 //     `claimAgain` and `claimRefused` (the code's retried and refused claims) are no-ops of the model.
 module LeaseMbt {
@@ -20,26 +21,33 @@ module LeaseMbt {
   // without a budget they would crowd out the rest. Like MaxExpiries they only bound the runs.
   pure val MaxRefusals = 6
   pure val MaxCancels = 1
-  var meta: { outcome: str, refusals: int, cancels: int }
-  action say(o: str, refused: bool, cancelled: bool): bool = meta' = { outcome: o,
+  // `ack` is the cursor an accepted or replayed delivery must return, -1 otherwise.
+  var meta: { outcome: str, refusals: int, cancels: int, ack: int }
+  action sayAck(o: str, refused: bool, cancelled: bool, ack: int): bool = meta' = { outcome: o, ack: ack,
     refusals: meta.refusals + (if (refused) 1 else 0), cancels: meta.cancels + (if (cancelled) 1 else 0) }
+  action say(o: str, refused: bool, cancelled: bool): bool = sayAck(o, refused, cancelled, -1)
   def mayRefuse: bool = meta.refusals < MaxRefusals
 
-  def storedWrites(sid: int): int = w.stored.select(e => e.sid == sid and e.kind == WriteK).length()
+  // the cursor ingestEvents keeps: every event stored in the session, writes and result alike
+  def cursor(sid: int): int = w.stored.select(e => e.sid == sid).length()
   def deliverable(m: Msg): bool = or {
-    m.kind == ResultK, isStored(m),
-    and { m.seq == storedWrites(m.sid) + 1, not(resultStored(m.sid)) },
+    m.kind == ResultK, isStored(m), m.seq == cursor(m.sid) + 1,
     sessionOf(m.sid).forall(s => not(ownerCheck(s, m))) }
+  // "accept", "replay", or "nack:<reason>" with the reason the code gives, in the order of ingestEvents and holder
   def deliverOutcome(m: Msg): str = {
     val ss = sessionOf(m.sid)
-    if (ss.exists(s => not(ownerCheck(s, m)))) "nack"
+    if (ss.exists(s => not(ownerCheck(s, m)))) "nack:stale_lease"
     else if (isStored(m)) "replay"
     else if (ss.exists(s => w.leases.exists(l => l.id == m.lease and holderCheck(l, m, s)) and openCheck(s))) "accept"
-    else "nack" }
+    else if (ss.exists(s => w.leases.exists(l => l.id == m.lease and l.task == s.task and l.worker == m.from and not(l.released) and l.expired))) "nack:lease_expired"
+    else "nack:stale_lease" }
+  def deliverAck(m: Msg): int = {
+    val o = deliverOutcome(m)
+    if (o == "accept") cursor(m.sid) + 1 else if (o == "replay") cursor(m.sid) else -1 }
   def leaseState(l: Lease): str = if (active(l)) "ok" else if (l.released) "stale" else "expired"
   def unreleasedOf(t: str, x: str): Set[Lease] = leasesOf(t).filter(l => l.worker == x and not(l.released))
 
-  action mbtInit = all { init, meta' = { outcome: "init", refusals: 0, cancels: 0 } }
+  action mbtInit = all { init, meta' = { outcome: "init", refusals: 0, cancels: 0, ack: -1 } }
   action claimLease = {
     nondet t = Tasks.oneOf()
     nondet x = Workers.oneOf()
@@ -81,7 +89,8 @@ module LeaseMbt {
     else all { mayRefuse, say("refused", true, false), w' = w } }
   action deliverStep = {
     nondet m = w.msgs.oneOf()
-    all { deliverable(m), deliverOutcome(m) != "nack" or mayRefuse, say(deliverOutcome(m), deliverOutcome(m) == "nack", false), deliver(m) } }
+    all { deliverable(m), deliverAck(m) >= 0 or mayRefuse,
+      sayAck(deliverOutcome(m), deliverAck(m) < 0, false, deliverAck(m)), deliver(m) } }
   // worker side: nothing for nirvanad to run, the state check proves the real tables do not move
   action workerStep = all { say("ok", false, false), any { stepLearn, stepCrash, stepWrite, stepProduce, stepSendResult, stepRogue } }
   // A worker learns its lease and sends under it in one step: `learn` then `sendWrite`, or `learn`, `produce` then
