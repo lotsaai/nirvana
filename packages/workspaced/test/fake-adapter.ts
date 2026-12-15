@@ -1,5 +1,6 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { waitForEscaped } from "./escapees.ts";
 import type { AgentAdapter, AgentEvent, AgentEventEnvelope, AgentRun, ResultEnvelope, SessionSpec } from "@nirvana/agents";
 import type { Workspace } from "@nirvana/workspace";
 
@@ -58,6 +59,8 @@ export default function create(spec: SessionSpec): AgentAdapter {
           const sess = Bun.spawn(["setsid", "sleep", "304"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
           sess.unref();
           const orphan = Bun.spawnSync(["bash", "-c", `(setsid sleep 305 > /dev/null 2>&1 & echo $!)`]).stdout.toString().trim();
+          waitForEscaped(sess.pid, "sleep");
+          waitForEscaped(Number(orphan), "sleep");
           writeFileSync(cfg.escape, `${sess.pid}\n${orphan}\n`);
         }
         if (cfg.echoEnv) yield ev(++n, { type: "tool_result", callId: "c", isError: false, output: `env: ${echoes}` });
