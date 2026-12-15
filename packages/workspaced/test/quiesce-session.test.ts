@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SESSION_ENV, markedMembers, quiesceGroup, quiesceSession, readProcStat } from "../src/index.ts";
+import { waitForExec } from "./escapees.ts";
 import { alive, gone, waitFor } from "./utils.ts";
 
 // These tests start many processes; the default 5 s bound is arbitrary under load (they wait on observed state).
@@ -52,6 +53,7 @@ const sleeperWith = (value: string) => {
     env: { PATH: must(process.env.PATH, "process.env.PATH"), [SESSION_ENV]: value },
   });
   killLater(p.pid);
+  waitForExec(p.pid, "sleep", `${SESSION_ENV}=${value}`); // until it has exec'd, /proc shows our own environment
   return p.pid;
 };
 

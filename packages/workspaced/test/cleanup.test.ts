@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTask, mirrorPath, readProcStat, workerDir } from "../src/index.ts";
 import { newId } from "@nirvana/protocol";
-import { makeDaemon, waitFor } from "./utils.ts";
+import { waitForExec } from "./escapees.ts";
+import { killIfRunning, makeDaemon, waitFor } from "./utils.ts";
 import { prompt } from "./daemon-utils.ts";
 import { must } from "../src/must.ts";
 import { git, isolateHome, makeUpstream, noJj, type Upstream } from "./helpers.ts";
@@ -115,20 +116,23 @@ function finalSession(over: { workspace?: boolean; pgid?: number | null; state?:
   d.sqlite.close(); // cleanupTask opens its own connection; the daemon's stop() tolerates a closed one
   return { d, row, taskId, path };
 }
-const sleeper = (env: Record<string, string> = {}, detached = false) =>
-  Bun.spawn(["sleep", "300"], {
+const sleeper = (env: Record<string, string> = {}, detached = false) => {
+  const p = Bun.spawn(["sleep", "300"], {
     env: { PATH: process.env.PATH ?? "", ...env },
     detached,
     stdin: "ignore",
     stdout: "ignore",
     stderr: "ignore",
   });
-const killAll = (...ps: ReturnType<typeof sleeper>[]) => cleanup.push(() => ps.forEach((p) => p.kill("SIGKILL")));
+  cleanup.push(() => killIfRunning(p.pid)); // before waiting: a timeout below must not leak the child
+  const [marker] = Object.entries(env).map(([k, v]) => `${k}=${v}`);
+  waitForExec(p.pid, "sleep", marker); // until it has exec'd, /proc shows our own environment
+  return p;
+};
 
 test("cleanup refuses while the child published in the session dir is alive, though the row has no pgid", async () => {
   const s = finalSession();
   const child = sleeper({}, true); // detached: leads its own group, like a session child
-  killAll(child);
   const st = must(readProcStat(child.pid), "the child's /proc stat");
   const tmp = join(s.row.dir, "child.pid.tmp");
   writeFileSync(tmp, JSON.stringify({ pid: child.pid, pgid: child.pid, pid_start: st.start }));
@@ -139,7 +143,6 @@ test("cleanup refuses while the child published in the session dir is alive, tho
 test("cleanup does not mistake a reused pid for the published child", async () => {
   const s = finalSession();
   const other = sleeper(); // alive, but not the process that was published (wrong start time)
-  killAll(other);
   writeFileSync(join(s.row.dir, "child.pid"), JSON.stringify({ pid: other.pid, pgid: other.pid, pid_start: 1 }));
   const err = await cleanupTask(s.d.config, s.taskId).catch((e: Error) => e);
   expect(String(err)).not.toContain(`${other.pid}`);
@@ -148,7 +151,6 @@ test("cleanup does not mistake a reused pid for the published child", async () =
 test("cleanup refuses while a process carrying the session marker is alive outside the group", async () => {
   const s = finalSession();
   const tool = sleeper({ NIRVANA_SESSION_ID: s.row.id }); // not in the (absent) session group
-  killAll(tool);
   await expect(cleanupTask(s.d.config, s.taskId)).rejects.toThrow(new RegExp(`live.*pids? ${tool.pid}\\b`, "u"));
 });
 
