@@ -19,7 +19,7 @@ check() {
   if [ "$got" = "$want" ]; then echo "PASS $mod quint $tool $inv: $got"
   else echo "FAIL $mod quint $tool $inv: wanted $want, got $got"; fail=1; fi
   # show the counterexample for the broken write invariant
-  if [ "$1" = Broken ] && [ "$inv" = writesInGrantOrder ] && [ "$got" = violated ]; then sed -n "/^\[State 0\]/,\$p" <<<"$out"; fi
+  if [ "$1" = Broken ] && [ "$inv" != singleLiveHolder ] && [ "$inv" != writesWereLive ] && [ "$got" = violated ]; then sed -n "/^\[State 0\]/,\$p" <<<"$out"; fi
   [ "$got" = error ] && echo "$out"
 }
 
@@ -28,6 +28,7 @@ for tool in run verify; do
   check Broken "$tool" singleLiveHolder holds
   check Broken "$tool" writesWereLive violated
   check Broken "$tool" writesInGrantOrder violated
-  for inv in singleLiveHolder writesWereLive writesInGrantOrder; do check Fixed "$tool" "$inv" holds; done
+  check Broken "$tool" noWriteAfterRelease violated
+  for inv in singleLiveHolder writesWereLive writesInGrantOrder noWriteAfterRelease; do check Fixed "$tool" "$inv" holds; done
 done
 exit $fail

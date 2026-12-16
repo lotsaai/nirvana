@@ -8,7 +8,7 @@ module LeaseLockBroken {
   type Token = int // 0 = none; fresh tokens are minted in grant order
   type Lock = { token: Token, expiry: int }
   type ClientState = { belief: Token, clock: int, until: int } // until = local expiry
-  type Grant = { token: Token, at: int, expiry: int } // ghost; expiry = latest, after renews
+  type Grant = { token: Token, at: int, expiry: int, endWrite: int } // ghost; endWrite = #writes at release
   type Write = { client: Client, token: Token, at: int } // ghost; at = real time accepted
   type Sys = { lock: Lock, now: int, cs: Client -> ClientState, grants: List[Grant], writes: List[Write] }
 
@@ -21,13 +21,12 @@ module LeaseLockBroken {
 
   var m: Sys
   pure def isLive(l: Lock, t: int): bool = l.token != NONE and t < l.expiry
-  pure def setLastExpiry(gs: List[Grant], e: int): List[Grant] =
-    gs.replaceAt(gs.length() - 1, { ...gs.nth(gs.length() - 1), expiry: e })
+  pure def lastGrant(gs: List[Grant]): Grant = gs.nth(gs.length() - 1)
+  pure def setLast(gs: List[Grant], g: Grant): List[Grant] = gs.replaceAt(gs.length() - 1, g)
   action init: bool = m' = {
     lock: { token: NONE, expiry: 0 }, now: 0, grants: List(), writes: List(),
     cs: CLIENTS.mapBy(_ => { belief: NONE, clock: 0, until: 0 }),
   }
-
   // The client stamps its local time when it sends; sending and granting are one step here.
   action acquire(c: Client): bool = {
     val tok = m.grants.length() + 1
@@ -37,7 +36,8 @@ module LeaseLockBroken {
       m.grants.length() < MAX_TOKENS,
       m' = { ...m, lock: { token: tok, expiry: m.now + TTL },
              cs: m.cs.set(c, { ...s, belief: tok, until: s.clock + TTL }),
-             grants: m.grants.append({ token: tok, at: m.now, expiry: m.now + TTL }) },
+             grants: m.grants.append({ token: tok, at: m.now, expiry: m.now + TTL,
+                                      endWrite: MAX_TOKENS * 100 }) },
     }
   }
   action renew(c: Client): bool = {
@@ -47,16 +47,15 @@ module LeaseLockBroken {
       isLive(m.lock, m.now),
       m' = { ...m, lock: { ...m.lock, expiry: m.now + TTL },
              cs: m.cs.set(c, { ...s, until: s.clock + TTL }),
-             grants: setLastExpiry(m.grants, m.now + TTL) },
+             grants: setLast(m.grants, { ...lastGrant(m.grants), expiry: m.now + TTL }) },
     }
   }
-  action release(c: Client): bool = {
-    val s = m.cs.get(c)
-    all {
-      s.belief != NONE,
-      s.belief == m.lock.token,
-      m' = { ...m, lock: { token: NONE, expiry: 0 }, cs: m.cs.set(c, { ...s, belief: NONE }) },
-    }
+  // Release frees the lock; the client may not learn it (lost reply), so its belief stays.
+  action release(c: Client): bool = all {
+    m.cs.get(c).belief != NONE,
+    m.cs.get(c).belief == m.lock.token,
+    m' = { ...m, lock: { token: NONE, expiry: 0 },
+           grants: setLast(m.grants, { ...lastGrant(m.grants), endWrite: m.writes.length() }) },
   }
   action tick: bool = all {
     m.now < MAX_TIME,
@@ -92,4 +91,7 @@ module LeaseLockBroken {
     i < j implies m.grants.indices().forall(a => m.grants.indices().forall(b =>
       (m.grants.nth(a).token == m.writes.nth(j).token and
        m.grants.nth(b).token == m.writes.nth(i).token) implies b <= a))))
+  // From the logs only: no write with a token after its grant was released.
+  val noWriteAfterRelease: bool = m.writes.indices().forall(i => m.grants.indices().forall(j =>
+    m.grants.nth(j).token == m.writes.nth(i).token implies i < m.grants.nth(j).endWrite))
 }
