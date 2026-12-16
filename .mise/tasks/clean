@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 
-#MISE description="Delete gitignored files (build artifacts, node_modules), keeping .data/"
+#MISE description="Remove build and test output (node_modules, Quint/Apalache output)"
 #MISE dir="{{config_root}}"
 
 set -euo pipefail
 
-# Not `git clean -X`: it cannot exclude .data.
-git ls-files -z --others --ignored --exclude-standard --directory | grep -zv -E '(^|/)\.data/' | xargs -0 -r rm -rf --
+find . -path ./.git -prune -o -type d -name node_modules -prune -exec rm -rf {} +
+rm -rf verification/*/_apalache-out verification/*/tmp
