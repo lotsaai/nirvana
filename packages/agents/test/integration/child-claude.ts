@@ -10,6 +10,8 @@ interface ChildArgs {
   mode: "start" | "resume";
   ws: Workspace;
   prompt: string;
+  /** The sandbox HOME/TMPDIR/CLAUDE_CONFIG_DIR: reaches the CLI as the session env. */
+  env: Record<string, string>;
   model: string;
   handle?: ResumeHandle;
   /** Written as soon as session_started arrives, so the parent can resume after a SIGKILL. */
@@ -23,7 +25,7 @@ const adapter = createClaudeAdapter({
     if (process.env.NIRVANA_IT_STDERR) process.stderr.write(`[claude stderr] ${d}`);
   },
 });
-const spec = { taskId: args.ws.taskId, prompt: args.prompt };
+const spec = { taskId: args.ws.taskId, prompt: args.prompt, env: args.env };
 const r =
   args.mode === "resume"
     ? adapter.resume(must(args.handle, "a resume handle"), spec, args.ws, { prompt: args.prompt })

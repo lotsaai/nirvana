@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+
+#MISE description="Remove build and test artifacts (node_modules, dist, ...) from this checkout"
+#MISE dir="{{config_root}}"
+
+set -euo pipefail
+
+# Works only inside this checkout. `find` never follows symlinks, every candidate's parent is checked to resolve inside the
+# root, and tracked files, .git, .data/ (nirvanad's runtime state) and .env* are never touched. Prints one line per removed path.
+root=$(pwd -P)
+
+# Artifacts, matched by name at any depth (never by contents):
+#   directories: node_modules, dist, coverage, _apalache-out, .quint, .lake, "with space-*" (packages/db/test/path.test.ts)
+#                verification/**/tmp (an empty directory that `quint verify` leaves next to _apalache-out)
+#   files:       *.tsbuildinfo, *.db, *.db-wal, *.db-shm
+candidates=()
+while IFS= read -r -d '' p; do
+  candidates+=("$p")
+done < <(
+  find . \( -name .git -o -name .data \) -prune -o \
+    \( \
+      \( \( -type d -o -type l \) \( -name node_modules -o -name dist -o -name coverage -o -name _apalache-out -o -name .quint -o -name .lake -o -name 'with space-*' \) \) -o \
+      \( -type d -path './verification/*' -name tmp \) -o \
+      \( -type f \( -name '*.tsbuildinfo' -o -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' \) \) \
+    \) -print0 -prune
+)
+
+status=0
+removed=()
+for p in ${candidates[@]+"${candidates[@]}"}; do
+  parent=$(realpath -e -- "$(dirname -- "$p")")
+  case "$parent/" in
+    "$root"/*) ;;
+    *)
+      echo "clean: refusing $p: outside $root" >&2
+      status=1
+      continue
+      ;;
+  esac
+  if [ -n "$(git ls-files -- "$p" | head -n 1)" ]; then
+    echo "clean: refusing $p: it holds tracked files" >&2
+    status=1
+    continue
+  fi
+  rm -rf -- "$p"
+  echo "${p#./}"
+  removed+=("$p")
+done
+
+# A directory under packages/ that this run emptied held only artifacts (a renamed package keeps its node_modules):
+# remove it. rmdir fails on a directory that still holds anything, and one that was already empty is never visited.
+for p in ${removed[@]+"${removed[@]}"}; do
+  dir=$(dirname -- "$p")
+  while [[ "$dir" == ./packages/* ]] && rmdir -- "$dir" 2>/dev/null; do
+    echo "${dir#./}"
+    dir=$(dirname -- "$dir")
+  done
+done
+
+exit "$status"

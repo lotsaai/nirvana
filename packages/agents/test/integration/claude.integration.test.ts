@@ -49,7 +49,7 @@ describe.skipIf(!INTEGRATION)(`claude adapter (real model ${MODEL})`, () => {
 
   beforeEach(async () => {
     requireClaudeCredentials();
-    sb = await makeSandbox("claude-it");
+    sb = await makeSandbox("claude-it", "claude");
   });
   afterEach(async () => {
     await sb?.cleanup();
@@ -60,7 +60,10 @@ describe.skipIf(!INTEGRATION)(`claude adapter (real model ${MODEL})`, () => {
     async () => {
       const ws = await sb.mk("it-a");
       const a = await drive(
-        adapter.start({ taskId: "it-a", prompt: "Create hello.ts that prints hi, then run it with `bun hello.ts`. Be brief." }, ws),
+        adapter.start(
+          { taskId: "it-a", prompt: "Create hello.ts that prints hi, then run it with `bun hello.ts`. Be brief.", env: sb.agentEnv },
+          ws,
+        ),
       );
       expect(a.status, a.summary).toBe("completed");
       expect(existsSync(join(ws.path, "hello.ts"))).toBe(true);
@@ -76,9 +79,15 @@ describe.skipIf(!INTEGRATION)(`claude adapter (real model ${MODEL})`, () => {
       const handleFile = join(sb.root, "handleB.json");
       const doneFile = join(ws.path, "done.txt");
       const prompt = "First run `sleep 25` with the Bash tool. After it finishes, create done.txt containing exactly: ok";
-      const b1 = await runChild(sb, CHILD, { mode: "start", ws, prompt, model: MODEL, handleFile }, process.env, {
-        killAfterToolCallMs: 1500,
-      });
+      const b1 = await runChild(
+        sb,
+        CHILD,
+        { mode: "start", ws, prompt, model: MODEL, handleFile, env: sb.agentEnv },
+        { ...process.env, ...sb.agentEnv },
+        {
+          killAfterToolCallMs: 1500,
+        },
+      );
       expect(b1.events.some((e) => e.event.type === "tool_call")).toBe(true); // saw a tool_call before kill
       // killed by SIGKILL (OS-reported) and never settled / produced a result
       expect(b1.killSent).toBe(true);
@@ -102,9 +111,10 @@ describe.skipIf(!INTEGRATION)(`claude adapter (real model ${MODEL})`, () => {
           model: MODEL,
           handle,
           handleFile,
+          env: sb.agentEnv,
           prompt: "You were interrupted. Continue the task; skip the sleep if already done.",
         },
-        process.env,
+        { ...process.env, ...sb.agentEnv },
       );
       expect(b2.result?.status).toBe("completed");
       expect(b2.result?.handle.sessionId).toBe(handle.sessionId);
@@ -124,6 +134,7 @@ describe.skipIf(!INTEGRATION)(`claude adapter (real model ${MODEL})`, () => {
         adapter.start(
           {
             taskId: "it-c",
+            env: sb.agentEnv,
             prompt:
               "Before doing anything else, use the AskUserQuestion tool (as your only tool call) to ask me which color to use, with options Red and Blue. Then create color.txt containing the chosen color.",
           },
@@ -133,7 +144,7 @@ describe.skipIf(!INTEGRATION)(`claude adapter (real model ${MODEL})`, () => {
       expect(c1.status).toBe("waiting");
       expect(c1.question).toBeDefined();
       const c2 = await drive(
-        adapter.resume(c1.handle, { taskId: "it-c", prompt: "" }, ws, {
+        adapter.resume(c1.handle, { taskId: "it-c", prompt: "", env: sb.agentEnv }, ws, {
           answer: { questionId: must(c1.question, "a pending question").questionId, text: "Blue" },
         }),
       );

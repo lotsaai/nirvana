@@ -3,7 +3,7 @@
  * Opt in with NIRVANA_INTEGRATION=1; see packages/agents/README.md.
  */
 import { existsSync } from "node:fs";
-import { mkdtemp, readdir, readFile, readlink, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWorktreeDriver, run, safeEnv, type Workspace, type WorkspaceDriver } from "@nirvana/workspace";
@@ -36,6 +36,11 @@ export function requirePiCredentials(): void {
 export interface Sandbox {
   root: string;
   repo: string;
+  /**
+   * HOME, TMPDIR (and, for Claude, CLAUDE_CONFIG_DIR) inside `root`, so the agent CLI writes nothing to the real ~/.claude,
+   * ~/.pi or /tmp. Pass it as the session's env (safeEnv(agentEnv) for a child process). `root` is removed by cleanup().
+   */
+  agentEnv: Record<string, string>;
   driver: WorkspaceDriver;
   mk(taskId: string): Promise<Workspace>;
   /** Kill leftover processes (cwd inside root, or registered children) and delete the temp dir. */
@@ -44,10 +49,42 @@ export interface Sandbox {
   track(proc: { pid: number; kill(sig?: number | NodeJS.Signals): void }): void;
 }
 
-/** A temp git repo with one commit and a worktree driver rooted next to it. */
-export async function makeSandbox(prefix: string): Promise<Sandbox> {
+/**
+ * A HOME and TMPDIR for the agent inside `root`: a git identity plus only the login the CLI needs, symlinked (never
+ * copied) so a token refresh is written back to the real login. Claude: CLAUDE_CODE_OAUTH_TOKEN comes from the env,
+ * else a link to ~/.claude/.credentials.json. Pi: a link to ~/.pi/agent/auth.json.
+ */
+async function makeAgentEnv(root: string, runner: "claude" | "pi"): Promise<Record<string, string>> {
+  const home = join(root, "home");
+  const tmp = join(root, "tmp");
+  await mkdir(tmp, { recursive: true });
+  await mkdir(home, { recursive: true });
+  await writeFile(join(home, ".gitconfig"), "[user]\n\tname = it\n\temail = it@example.invalid\n[commit]\n\tgpgsign = false\n");
+  const env: Record<string, string> = { HOME: home, TMPDIR: tmp };
+  if (runner === "pi") {
+    await mkdir(join(home, ".pi", "agent"), { recursive: true });
+    await symlink(join(homedir(), ".pi", "agent", "auth.json"), join(home, ".pi", "agent", "auth.json"));
+  } else {
+    env.CLAUDE_CONFIG_DIR = join(home, ".claude");
+    await mkdir(env.CLAUDE_CONFIG_DIR, { recursive: true });
+    if (!process.env.CLAUDE_CODE_OAUTH_TOKEN) {
+      await symlink(join(homedir(), ".claude", ".credentials.json"), join(env.CLAUDE_CONFIG_DIR, ".credentials.json"));
+    }
+  }
+  return env;
+}
+
+/** A temp git repo with one commit and a worktree driver rooted next to it. Call before changing process.env.HOME. */
+export async function makeSandbox(prefix: string, runner: "claude" | "pi"): Promise<Sandbox> {
   const root = await mkdtemp(join(tmpdir(), `${prefix}-`));
   const repo = join(root, "repo");
+  let agentEnv: Record<string, string>;
+  try {
+    agentEnv = await makeAgentEnv(root, runner);
+  } catch (e) {
+    await rm(root, { recursive: true, force: true });
+    throw e;
+  }
   const env = safeEnv({
     GIT_AUTHOR_NAME: "it",
     GIT_AUTHOR_EMAIL: "it@example.invalid",
@@ -71,6 +108,7 @@ export async function makeSandbox(prefix: string): Promise<Sandbox> {
   return {
     root,
     repo,
+    agentEnv,
     driver,
     mk: (taskId) => driver.create({ taskId, repoPath: repo, baseRef: "main" }),
     track: (p) => void tracked.push(p),

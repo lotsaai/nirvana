@@ -27,17 +27,25 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
   let sb: Sandbox;
   let sessionDir: string;
   const savedToken = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  const savedDirs = { HOME: process.env.HOME, TMPDIR: process.env.TMPDIR };
 
   beforeEach(async () => {
     requirePiCredentials();
     // A dummy token in the parent makes the env check meaningful: safeEnv() must strip it.
     process.env.CLAUDE_CODE_OAUTH_TOKEN = "dummy-token-for-env-scrub-check";
-    sb = await makeSandbox("pi-it");
+    sb = await makeSandbox("pi-it", "pi");
+    // The in-process Pi SDK (pong test) and every spawned process read the sandbox, not the real HOME and TMPDIR.
+    process.env.HOME = sb.agentEnv.HOME;
+    process.env.TMPDIR = sb.agentEnv.TMPDIR;
     sessionDir = join(sb.root, "sessions");
   });
   afterEach(async () => {
     if (savedToken === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
     else process.env.CLAUDE_CODE_OAUTH_TOKEN = savedToken;
+    for (const [k, v] of Object.entries(savedDirs)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     await sb?.cleanup();
   });
 
@@ -72,7 +80,7 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
   test(
     "small real task in a worktree; session env has no CLAUDE_CODE_OAUTH_TOKEN",
     async () => {
-      const env = safeEnv(); // HOME is allowlisted, so ~/.pi/agent/auth.json is found; nothing else leaks in
+      const env = safeEnv(sb.agentEnv); // the sandbox HOME holds a link to ~/.pi/agent/auth.json; nothing else leaks in
       expect("CLAUDE_CODE_OAUTH_TOKEN" in env).toBe(false);
       const ws = await sb.mk("it-a");
       const spec: SessionSpec = {
@@ -98,7 +106,7 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
   test(
     "SIGKILL mid-run, reap orphans, resume in a new process",
     async () => {
-      const env = safeEnv();
+      const env = safeEnv(sb.agentEnv);
       const ws = await sb.mk("it-b");
       const spec: SessionSpec = {
         taskId: "it-b",
@@ -138,7 +146,7 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
   test(
     "ask_owner question round trip across two processes",
     async () => {
-      const env = safeEnv();
+      const env = safeEnv(sb.agentEnv);
       const ws = await sb.mk("it-c");
       const spec: SessionSpec = {
         taskId: "it-c",

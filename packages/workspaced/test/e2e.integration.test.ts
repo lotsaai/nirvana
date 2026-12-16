@@ -47,28 +47,40 @@ const PROMPT =
   "Then commit it with git (`git add hello.txt` and `git commit -m 'add hello.txt'`). " +
   "Change and commit nothing else, and do not push anywhere. When the commit exists, reply with the word done.";
 
-/** A HOME for the agent: a git identity, plus only the login files it needs (symlinked, so a token refresh is kept). */
-function agentHome(runner: "claude" | "pi"): string {
-  const dir = mkdtempSync(join(tmpdir(), "nirvana-e2e-home-"));
-  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(join(dir, ".gitconfig"), "[user]\n\tname = nirvana e2e\n\temail = e2e@example.invalid\n[commit]\n\tgpgsign = false\n");
+/**
+ * A HOME and TMPDIR for the agent inside the test's own `dir`: a git identity, plus only the login files it needs
+ * (symlinked, so a token refresh is kept). Nothing of the CLI lands in the real ~/.claude, ~/.pi or /tmp.
+ * CLAUDE_CONFIG_DIR is the default (HOME/.claude) spelled out; the session child's env allowlist drops it, HOME carries it.
+ */
+function agentHome(runner: "claude" | "pi", dir: string): { home: string; env: Record<string, string> } {
+  const home = join(dir, "agent-home");
+  const tmp = join(dir, "agent-tmp");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(tmp, { recursive: true });
+  writeFileSync(join(home, ".gitconfig"), "[user]\n\tname = nirvana e2e\n\temail = e2e@example.invalid\n[commit]\n\tgpgsign = false\n");
+  const env: Record<string, string> = { TMPDIR: tmp };
   if (runner === "pi") {
-    mkdirSync(join(dir, ".pi", "agent"), { recursive: true });
-    symlinkSync(piLogin, join(dir, ".pi", "agent", "auth.json"));
-  } else if (!claudeToken) {
-    mkdirSync(join(dir, ".claude"), { recursive: true });
-    symlinkSync(claudeLogin, join(dir, ".claude", ".credentials.json"));
+    mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+    symlinkSync(piLogin, join(home, ".pi", "agent", "auth.json"));
+  } else {
+    env.CLAUDE_CONFIG_DIR = join(home, ".claude");
+    mkdirSync(env.CLAUDE_CONFIG_DIR, { recursive: true });
+    if (!claudeToken) symlinkSync(claudeLogin, join(env.CLAUDE_CONFIG_DIR, ".credentials.json"));
   }
-  return dir;
+  return { home, env };
 }
 
 async function runFlow(runner: "claude" | "pi", extra: Partial<StackOptions>) {
   const t0 = Date.now();
+  const dir = mkdtempSync(join(tmpdir(), "nirvana-e2e-real-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const agent = agentHome(runner, dir);
   const stack: Stack = await startStack({
-    dir: mkdtempSync(join(tmpdir(), "nirvana-e2e-real-")),
-    home: agentHome(runner),
+    dir,
+    home: agent.home,
     runners: [runner],
     ...extra,
+    daemonEnv: { ...extra.daemonEnv, ...agent.env },
   });
   cleanup.push(() => stack.stop());
   const taskId = await stack.createTask({ title: `e2e ${runner}`, repo: up.bare, baseRef: "main", prompt: PROMPT, runner });
