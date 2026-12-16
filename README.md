@@ -55,7 +55,7 @@ bun install
 hk install --mise         # git hooks: fix on commit, check on push
 mise run check            # oxfmt, oxlint, tsc, betterleaks, pkl (hk check --all)
 mise run verify           # check + bun test
-mise run clean            # reset to a fresh clone (git clean -fdx), keeps .data/; then bun install
+mise run clean            # delete gitignored files and directories, keeps .data/; then bun install
 bun test                  # offline, includes the end-to-end test; suites skip with a warning without git/jj
 bun run test:m3           # the M3 check (daemon SIGKILLed three times mid-stream) 20 times in a row
 bun run test:integration  # opt-in, real Claude and Pi, costs money (see packages/agents/README.md)
@@ -65,5 +65,5 @@ bun run test:integration  # opt-in, real Claude and Pi, costs money (see package
 (`packages/workspaced/test/e2e.integration.test.ts`; Claude needs `CLAUDE_CODE_OAUTH_TOKEN` or a `claude` login, Pi needs
 `~/.pi/agent/auth.json`; a runner without credentials is skipped with a warning there).
 
-`mise run clean` resets the checkout to a fresh clone (`git clean -fdx`) and keeps every `.data/` directory. It deletes
-uncommitted new files (anything you have not `git add`ed) and `.env*` along with `node_modules` and all build artifacts.
+`mise run clean` deletes gitignored files and directories (`node_modules`, build artifacts, `*.db`). It keeps every
+`.data/` directory and untracked files you have not `git add`ed. Run `bun install` afterwards.

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 
-#MISE description="Reset this checkout to a fresh clone, keeping .data/"
+#MISE description="Delete gitignored files (build artifacts, node_modules), keeping .data/"
 #MISE dir="{{config_root}}"
 
 set -euo pipefail
 
-# Also deletes untracked files you have not `git add`ed and .env*.
-exec git clean -fdx -e .data
+# Not `git clean -X`: it cannot exclude .data.
+git ls-files -z --others --ignored --exclude-standard --directory | grep -zv -E '(^|/)\.data/' | xargs -0 -r rm -rf --
