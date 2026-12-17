@@ -29,7 +29,7 @@ test("expiry requeue fences the old holder; the new claim gets a different lease
     ok: false,
     reason: "lease_expired",
   });
-  expect(sweep(db, { now: at(1500) })).toEqual({ requeued: [T1], failed: [] });
+  // the lease_expired answer recorded the expiry in its own transaction: the expiry check finds nothing left
   expect(sweep(db, { now: at(1500) })).toEqual({ requeued: [], failed: [] });
   expect(renew(db, { taskId: T1, workerId: wa, leaseId: l1, ttlMs: 1000, now: at(1600) })).toMatchObject({
     ok: false,
@@ -82,18 +82,38 @@ test("an unknown lease id is stale_lease", () => {
   });
 });
 
-test("expired replay: a claim replay never returns an already-expired lease", () => {
+test("expired replay: a claim replay never returns an already-expired lease; the expired holder gets a new attempt", () => {
   const { db, wa, T1 } = setup();
-  expect(claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(0) })).toMatchObject({ ok: true });
+  const l1 = leaseOf(claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(0) }));
   expect(claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(999) })).toMatchObject({ ok: true, replay: true });
-  for (const now of [1000, 5000]) {
-    // exactly at expires_at, and well past it, before any sweep
-    const r = claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(now) });
-    expect(r).toMatchObject({ ok: false, reason: "lease_expired" });
-    expect((r as { leaseId?: string }).leaseId).toBeUndefined();
-  }
-  expect(sweep(db, { now: at(5000) })).toEqual({ requeued: [T1], failed: [] }); // swept: claimable again, with a NEW id
-  expect(claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(5001) })).toMatchObject({ ok: true });
+  // exactly at expires_at, before any sweep: the dead lease is recorded expired and a new one is issued
+  const l2 = leaseOf(claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(1000) }));
+  expect(l2).not.toBe(l1);
+  // well past that one's expires_at (2000): again a new lease, the last of the default 3 attempts
+  const l3 = leaseOf(claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(5000) }));
+  expect(new Set([l1, l2, l3]).size).toBe(3);
+  expect(sweep(db, { now: at(5000) })).toEqual({ requeued: [], failed: [] }); // nothing left for the expiry check
+  expect(claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(5001) })).toMatchObject({ ok: true, replay: true, leaseId: l3 });
+});
+
+test("cancel of a task whose last attempt's lease is past expires_at is refused failed, before any sweep", () => {
+  const { db, wa, T1 } = setup();
+  for (const t of [0, 1000, 2000]) leaseOf(claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(t) }));
+  expect(cancel(db, { taskId: T1, now: at(3000) })).toEqual({ ok: false, reason: "bad_state", detail: "failed" });
+  // the refusal recorded the expiry: the task is stored failed, nothing is left for the expiry check
+  expect(sweep(db, { now: at(3000) })).toEqual({ requeued: [], failed: [] });
+  expect(cancel(db, { taskId: T1, now: at(3001) })).toEqual({ ok: false, reason: "bad_state", detail: "failed" });
+});
+
+test("a lease_expired answer stays true after the clock steps back: the next renew is stale, never accepted", () => {
+  const { db, wa, T1 } = setup();
+  const l1 = leaseOf(claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(0) }));
+  expect(renew(db, { taskId: T1, workerId: wa, leaseId: l1, ttlMs: 1000, now: at(1000) })).toMatchObject({ ok: false, reason: "lease_expired" });
+  expect(renew(db, { taskId: T1, workerId: wa, leaseId: l1, ttlMs: 1000, now: at(500) })).toMatchObject({
+    ok: false,
+    reason: "stale_lease",
+    detail: "expired",
+  });
 });
 
 test("cancel fences the holder", () => {

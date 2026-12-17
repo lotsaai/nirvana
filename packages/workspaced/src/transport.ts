@@ -327,6 +327,7 @@ export function createTransport(opts: TransportOptions) {
   function maybeOpen(c: Conn, s: SessionRow): void {
     if (s.opened || !OPENABLE.includes(s.state) || c.opening.has(s.id) || c.blocked.has(s.id)) return;
     c.opening.add(s.id);
+    let later = false;
     request(c, {
       t: "session_open",
       session_id: s.id,
@@ -337,15 +338,21 @@ export function createTransport(opts: TransportOptions) {
     })
       .then((r) => {
         if (r.ok) return void store.update(s.id, { opened: true });
-        c.blocked.add(s.id);
         const reason = typeof r.reason === "string" ? r.reason : "";
+        // `internal`: nirvanad's handler threw (control.db busy past busy_timeout) and decided nothing. Ask again
+        // from the next housekeeping tick instead of holding the session until a reconnect that may never come.
+        if (reason === "internal") {
+          later = true;
+          return void log(`session_open for ${s.id} failed: internal; asking again on the next tick`);
+        }
+        c.blocked.add(s.id);
         if (LOST.has(reason)) leaseLost(s.id, reason);
         else log(`session_open for ${s.id} refused: ${String(r.reason)}`);
       })
       .catch(() => {})
       .finally(() => {
         c.opening.delete(s.id);
-        if (conn === c) pumpSession(s.id);
+        if (conn === c && !later) pumpSession(s.id);
       });
   }
 

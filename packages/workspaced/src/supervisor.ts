@@ -171,6 +171,9 @@ export function createSupervisor(o: SupervisorOptions) {
       const row = open(id);
       if (!row) return;
       if (unconfirmed.has(id) && (row.state !== "spawning" || !readChildIdentity(row.dir)) && row.state !== "running") {
+        // A `spawning` row's earlier child may publish while we wait: that is no new work, so look at child.pid again
+        // every poll instead of only once (the drive loop re-checks the row and child.pid on `continue`).
+        if (row.state === "spawning" && !(await Promise.race([confirmed.then(() => true), sleep(t.pollMs).then(() => false)]))) continue;
         await confirmed; // then look at the row again: an unconfirmed lease has interrupted it by now
         unconfirmed.delete(id);
         continue;

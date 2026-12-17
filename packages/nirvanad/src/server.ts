@@ -106,6 +106,9 @@ export function createControlServer(opts: ServerOptions) {
   }
   const { db } = opts;
   const now: Clock = opts.now ?? Date.now;
+  const maxAttempts = opts.maxAttempts ?? 3;
+  /** Record every lease dead by the clock before a read or an offer, so neither reports a dead lease as live. */
+  const expire = () => sweep(db, { now, maxAttempts });
   const leaseTtlMs = opts.leaseTtlMs ?? 30_000;
   const offerRepeatMs = opts.offerRepeatMs ?? 10_000;
   const log = opts.log ?? ((m: string) => console.error(m));
@@ -179,6 +182,7 @@ export function createControlServer(opts: ServerOptions) {
    * at most the worker's free slots. An offer is repeated only after `offerRepeatMs`. The worker decides (pull claim).
    */
   function dispatch(): void {
+    expire();
     const t = now();
     const queued = db.select().from(tasks).where(eq(tasks.status, "queued")).orderBy(asc(tasks.createdAt), asc(tasks.id)).all();
     const queuedIds = new Set(queued.map((q) => q.id));
@@ -217,7 +221,7 @@ export function createControlServer(opts: ServerOptions) {
   /** One sweeper step: expire dead leases (settling their sessions), end followers, offer work. */
   function tick(): void {
     try {
-      sweep(db, { now, ...(opts.maxAttempts === undefined ? {} : { maxAttempts: opts.maxAttempts }) });
+      expire();
       pumpAll();
       dispatch();
     } catch (e) {
@@ -312,14 +316,14 @@ export function createControlServer(opts: ServerOptions) {
         reply(c, { t: "hb_ack" });
         return;
       case "claim": {
-        const r = claim(db, { taskId: f.task_id, workerId, ttlMs: leaseTtlMs, now });
+        const r = claim(db, { taskId: f.task_id, workerId, ttlMs: leaseTtlMs, now, maxAttempts });
         if (!r.ok) return void failOf(c, f.rid, r);
         const task = must(db.select().from(tasks).where(eq(tasks.id, f.task_id)).get(), "claimed task");
         res(c, f.rid, { lease_id: r.leaseId, expires_at: r.expiresAt, task: taskSpec(task), replay: r.replay === true });
         return;
       }
       case "lease_renew": {
-        const r = renew(db, { taskId: f.task_id, workerId, leaseId: f.lease_id, ttlMs: leaseTtlMs, now });
+        const r = renew(db, { taskId: f.task_id, workerId, leaseId: f.lease_id, ttlMs: leaseTtlMs, now, maxAttempts });
         return void (r.ok ? res(c, f.rid, { expires_at: r.expiresAt }) : failOf(c, f.rid, r));
       }
       case "session_open": {
@@ -331,11 +335,12 @@ export function createControlServer(opts: ServerOptions) {
           runner: f.runner,
           workspace: f.workspace,
           now,
+          maxAttempts,
         });
         return void (r.ok ? res(c, f.rid, { replay: r.replay === true }) : failOf(c, f.rid, r));
       }
       case "session_events": {
-        const r = ingestEvents(db, { sessionId: f.session_id, workerId, leaseId: f.lease_id, events: f.events, now });
+        const r = ingestEvents(db, { sessionId: f.session_id, workerId, leaseId: f.lease_id, events: f.events, now, maxAttempts });
         if (!r.ok) return void reply(c, { t: "nack", session_id: f.session_id, reason: r.reason });
         reply(c, { t: "ack", session_id: f.session_id, seq: r.ack });
         if (r.inserted > 0) pump(f.session_id);
@@ -384,6 +389,7 @@ export function createControlServer(opts: ServerOptions) {
         return;
       }
       case "task.get": {
+        expire();
         const g = getTask(db, f.task_id);
         if (!g) return void fail(c, f.rid, "no_such_task");
         const s = sessionForTask(db, f.task_id);
@@ -405,6 +411,7 @@ export function createControlServer(opts: ServerOptions) {
         return;
       }
       case "task.list": {
+        expire();
         const limit = f.limit ?? 50;
         const rows = listTasks(db, {
           limit,
@@ -420,7 +427,7 @@ export function createControlServer(opts: ServerOptions) {
       }
       case "task.cancel": {
         const before = getTask(db, f.task_id)?.activeLease ?? null;
-        const r = cancel(db, { taskId: f.task_id, now });
+        const r = cancel(db, { taskId: f.task_id, now, maxAttempts });
         if (!r.ok) return void failOf(c, f.rid, r);
         res(c, f.rid, { replay: r.replay === true });
         if (before && !r.replay) {
@@ -441,6 +448,7 @@ export function createControlServer(opts: ServerOptions) {
         return;
       }
       case "transcript.read": {
+        expire();
         const s = resolveSession(f);
         if (!s) return void fail(c, f.rid, "no_such_session");
         const rows = readTranscript(db, { sessionId: s.id, afterSeq: f.after_seq ?? 0, limit: f.limit ?? 500 });
@@ -454,6 +462,7 @@ export function createControlServer(opts: ServerOptions) {
         return;
       }
       case "transcript.follow": {
+        expire();
         const s = resolveSession(f);
         if (!s) return void fail(c, f.rid, "no_such_session");
         const fol: Follower = { conn: c, sessionId: s.id, sent: f.after_seq ?? 0 };
@@ -518,7 +527,12 @@ export function createControlServer(opts: ServerOptions) {
         // Only the current socket of a worker changes its presence; a superseded socket's close is ignored.
         if (c.role === "worker" && c.workerId !== undefined && current.get(c.workerId) === c) {
           current.delete(c.workerId);
-          db.update(workers).set({ status: "offline", lastSeenAt: now() }).where(eq(workers.id, c.workerId)).run();
+          // control.db can be busy past busy_timeout (another writer): an uncaught throw here ends the whole process
+          try {
+            db.update(workers).set({ status: "offline", lastSeenAt: now() }).where(eq(workers.id, c.workerId)).run();
+          } catch (e) {
+            log(`close: ${(e as Error).message}`);
+          }
         }
       },
     },

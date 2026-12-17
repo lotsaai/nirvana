@@ -21,7 +21,7 @@ const terminalStatus = (payload: Json): Terminal | null => {
  */
 export function openSession(
   db: Db,
-  a: { sessionId: string; taskId: string; workerId: string; leaseId: string; runner: "claude" | "pi"; workspace?: Json; now?: Clock },
+  a: { sessionId: string; taskId: string; workerId: string; leaseId: string; runner: "claude" | "pi"; workspace?: Json; now?: Clock; maxAttempts?: number },
 ): Ok | Fail {
   assertUuidV7(a.sessionId, "session id");
   return db.transaction((tx) => {
@@ -30,7 +30,7 @@ export function openSession(
     if (ex && (ex.leaseId !== a.leaseId || ex.workerId !== a.workerId || ex.taskId !== a.taskId)) {
       return { ok: false, reason: "conflict", detail: "session belongs to another task, worker or lease" } as Fail;
     }
-    const h = holder(tx, { taskId: a.taskId, workerId: a.workerId, leaseId: a.leaseId, now });
+    const h = holder(tx, { taskId: a.taskId, workerId: a.workerId, leaseId: a.leaseId, now, maxAttempts: a.maxAttempts ?? 3 });
     if (h.fail) return h.fail;
     if (ex) return { ok: true, replay: true };
     // The session's runner must be the one the task asks for, and for `any` one the worker advertised.
@@ -70,7 +70,7 @@ export function openSession(
  */
 export function ingestEvents(
   db: Db,
-  a: { sessionId: string; workerId: string; leaseId: string; events: InEvent[]; now?: Clock },
+  a: { sessionId: string; workerId: string; leaseId: string; events: InEvent[]; now?: Clock; maxAttempts?: number },
 ): Ok<{ ack: number; inserted: number; settled?: Terminal }> | Fail {
   return db.transaction((tx) => {
     const now = readClock(a.now);
@@ -81,7 +81,7 @@ export function ingestEvents(
     const fresh = a.events.filter((e) => e.seq > cur).sort((x, y) => x.seq - y.seq);
     // Pure replay: ack the cursor even after the lease was released (a lost ack, resent after the result landed).
     if (!fresh.length) return { ok: true, ack: cur, inserted: 0 };
-    const h = holder(tx, { taskId: s.taskId, workerId: a.workerId, leaseId: a.leaseId, now });
+    const h = holder(tx, { taskId: s.taskId, workerId: a.workerId, leaseId: a.leaseId, now, maxAttempts: a.maxAttempts ?? 3 });
     if (h.fail) return h.fail;
     if (s.status !== "running") return { ok: false, reason: "stale_lease", detail: s.status } as Fail;
     const todo: InEvent[] = [];

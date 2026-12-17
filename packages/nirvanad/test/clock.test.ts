@@ -21,12 +21,16 @@ test("renew whose clock reads past expiry inside the transaction is lease_expire
   expect(r).toMatchObject({ ok: false, reason: "lease_expired" });
 });
 
-test("claim replay whose clock reads past expiry inside the transaction is lease_expired", () => {
+test("claim replay whose clock reads past expiry inside the transaction is a new attempt, never the expired lease", () => {
   const { db } = memDb();
   const w = addWorker(db);
   const t = addTask(db);
-  claim(db, { taskId: t, workerId: w, ttlMs: 1000, now: () => 0 });
-  expect(claim(db, { taskId: t, workerId: w, ttlMs: 1000, now: ticking(1500) })).toMatchObject({ ok: false, reason: "lease_expired" });
+  const c = claim(db, { taskId: t, workerId: w, ttlMs: 1000, now: () => 0 });
+  if (!c.ok) throw new Error("claim failed");
+  const r = claim(db, { taskId: t, workerId: w, ttlMs: 1000, now: ticking(1500) });
+  expect(r).toMatchObject({ ok: true, expiresAt: 2500 });
+  expect(r.ok && r.replay).toBeFalsy();
+  expect(r.ok && r.leaseId).not.toBe(c.leaseId);
 });
 
 test("the clock is read once per op", () => {

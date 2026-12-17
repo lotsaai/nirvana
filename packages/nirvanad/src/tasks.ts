@@ -1,7 +1,7 @@
 import { and, asc, count, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { leases, sessions, tasks, workers } from "@nirvana/db";
 import { assertUuidV7, newId, validateBaseRef } from "@nirvana/protocol";
-import { holder } from "./holder.ts";
+import { expireLease, holder } from "./holder.ts";
 import { must } from "./must.ts";
 import { IMMEDIATE, readClock, type Clock, type Db, type Fail, type Ok } from "./types.ts";
 
@@ -79,21 +79,26 @@ function assertTtl(ttlMs: number): void {
 
 export function claim(
   db: Db,
-  a: { taskId: string; workerId: string; ttlMs: number; now?: Clock },
+  a: { taskId: string; workerId: string; ttlMs: number; now?: Clock; maxAttempts?: number },
 ): Ok<{ leaseId: string; expiresAt: number }> | Fail {
   assertTtl(a.ttlMs);
   return db.transaction((tx) => {
     const now = readClock(a.now);
-    const t = tx.select().from(tasks).where(eq(tasks.id, a.taskId)).get();
-    if (!t) return { ok: false, reason: "no_such_task" } as Fail;
-    const active = tx
+    const stored = tx.select().from(tasks).where(eq(tasks.id, a.taskId)).get();
+    if (!stored) return { ok: false, reason: "no_such_task" } as Fail;
+    let t = stored;
+    let active = tx
       .select()
       .from(leases)
       .where(and(eq(leases.taskId, a.taskId), isNull(leases.releasedAt)))
       .get();
+    // Expiry is decided by the clock, not by the expiry check: a dead lease is recorded before the claim is judged,
+    // so any worker, its expired holder included, takes the task as a new attempt (or finds it failed).
+    if (active && active.expiresAt <= now) {
+      t = { ...t, status: expireLease(tx, t, active.id, now, a.maxAttempts ?? 3) };
+      active = undefined;
+    }
     if (active && active.workerId === a.workerId && (t.status === "leased" || t.status === "running")) {
-      // A retried claim replays only while the lease is live: an expired lease is never handed back.
-      if (active.expiresAt <= now) return { ok: false, reason: "lease_expired" } as Fail;
       return { ok: true, replay: true, leaseId: active.id, expiresAt: active.expiresAt };
     }
     if (t.status !== "queued") return { ok: false, reason: "not_queued", detail: t.status } as Fail;
@@ -136,12 +141,12 @@ export function claim(
 /** Extend a lease. Idempotent and monotonic: a duplicate or reordered renew never shortens it. */
 export function renew(
   db: Db,
-  a: { taskId: string; workerId: string; leaseId: string; ttlMs: number; now?: Clock },
+  a: { taskId: string; workerId: string; leaseId: string; ttlMs: number; now?: Clock; maxAttempts?: number },
 ): Ok<{ expiresAt: number }> | Fail {
   assertTtl(a.ttlMs);
   return db.transaction((tx) => {
     const now = readClock(a.now);
-    const h = holder(tx, { ...a, now });
+    const h = holder(tx, { ...a, now, maxAttempts: a.maxAttempts ?? 3 });
     if (h.fail) return h.fail;
     const expiresAt = Math.max(h.lease.expiresAt, now + a.ttlMs);
     tx.update(leases).set({ expiresAt }).where(eq(leases.id, a.leaseId)).run();
@@ -150,7 +155,7 @@ export function renew(
 }
 
 /** Cancel a task. A live lease is released (`cancelled`) and its open session becomes `aborted`, all in one transaction. */
-export function cancel(db: Db, a: { taskId: string; now?: Clock }): Ok | Fail {
+export function cancel(db: Db, a: { taskId: string; now?: Clock; maxAttempts?: number }): Ok | Fail {
   return db.transaction((tx) => {
     const now = readClock(a.now);
     const t = tx.select().from(tasks).where(eq(tasks.id, a.taskId)).get();
@@ -162,7 +167,13 @@ export function cancel(db: Db, a: { taskId: string; now?: Clock }): Ok | Fail {
       .from(leases)
       .where(and(eq(leases.taskId, a.taskId), isNull(leases.releasedAt)))
       .get();
-    if (active) {
+    if (active && active.expiresAt <= now) {
+      // The lease is dead by the clock: record it; a last attempt has failed, otherwise the task is queued again and
+      // the cancel goes on.
+      if (expireLease(tx, t, active.id, now, a.maxAttempts ?? 3) === "failed") {
+        return { ok: false, reason: "bad_state", detail: "failed" } as Fail;
+      }
+    } else if (active) {
       tx.update(sessions)
         .set({ status: "aborted" })
         .where(and(eq(sessions.leaseId, active.id), inArray(sessions.status, ["running", "waiting"])))
@@ -191,13 +202,7 @@ export function sweep(db: Db, a: { now?: Clock; maxAttempts?: number }): { reque
       .all();
     for (const l of dead) {
       const t = must(tx.select().from(tasks).where(eq(tasks.id, l.taskId)).get(), "task of an expired lease");
-      tx.update(leases).set({ releasedAt: now, releaseReason: "expired" }).where(eq(leases.id, l.id)).run();
-      tx.update(sessions)
-        .set({ status: "interrupted" })
-        .where(and(eq(sessions.leaseId, l.id), inArray(sessions.status, ["running", "waiting"])))
-        .run();
-      const next = t.attempts >= max ? "failed" : "queued";
-      tx.update(tasks).set({ status: next, updatedAt: now }).where(eq(tasks.id, l.taskId)).run();
+      const next = expireLease(tx, t, l.id, now, max);
       (next === "failed" ? out.failed : out.requeued).push(l.taskId);
     }
     return out;

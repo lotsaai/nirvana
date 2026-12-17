@@ -1,0 +1,296 @@
+// HAZARD VARIANT c9_settle_no_drain: spec/model.qnt with one hazard
+// U2a: the worker's path from the session child's `events.jsonl` to the outbox.
+// Source revision cd2e984cc73e3bac37ab73fa33afdd16c0b226a7, packages/workspaced/src (tail.ts, outbox.ts,
+// supervisor.ts, session-child.ts). S2 design model written from clauses C9-C11 and the settled census; S3 anchors
+// every action to source lines.
+//
+// Abstractions:
+// - The file is kept as its complete lines (in file order) plus at most one partial last line. `logOffset` counts
+//   complete lines consumed; the code keeps the byte offset of the first unconsumed line (tail.ts:121,185), which
+//   always sits at a line start, so the two determine each other.
+// - Line content is a kind: `valid` (parses and passes the enqueue boundary), `invalid` (not JSON, not an object,
+//   a bad type, the reserved type `result`, an unusable payload, an over-long line: each becomes one `invalid_line`
+//   item, tail.ts:165-182 and tail.ts:107-127) or `empty` (a bare newline, switch CHILD_EMPTY_LINES). A valid line
+//   carries `pay`, a per-session unique stand-in for its event; an `invalid_line` item carries no line content.
+// - `enqueued` is every outbox row ever inserted for the session (outbox.ts:133), in insert order. Deletions by ack
+//   and interrupt (outbox.ts:171,195) belong to U2b and are not applied here.
+// - One tail pass iteration is two steps: `tailRead` (store.get and the file read, tail.ts:103-161, kept in daemon
+//   memory as `window`) and `tailCommit` (the IMMEDIATE transaction, tail.ts:163-189). Bun runs a pass to completion
+//   (W-S002), so between the two only environment actions happen: the child's appends and a daemon crash. A crash
+//   loses the window. The over-long-line path (skipScan) is one line in its own transaction: a window of one line.
+// - `settle` is supervisor.ts:375-405 after its drainAll: the leader is dead (supervisor.ts:322), every complete
+//   line is consumed, and enqueueResult commits the result item, terminalSeq and state settled in one transaction.
+//   The steps between drainAll and enqueueResult (readResult, quiesce, checkpoint) write nothing U2a owns; a crash
+//   or an interrupt between them is the same as one before settle (restart re-drives settle; enqueueIn refuses a
+//   final row).
+// - The result payload (completed, failed, aborted) does not matter to C9-C11 and is not modelled.
+module model {
+  // ---- constants: fixed by the instance modules
+  const SESSIONS: Set[str]
+  // Lines (complete or started) the child may write per session: an environment budget, not a code limit.
+  const MAX_LINES: int
+  // The most complete lines one tail transaction takes (tail.ts:150 linesPerTx, together with the read window).
+  const PER_TX: int
+  // Daemon crashes (environment budget; the owner's ruling: a crash between any two committed steps).
+  const MAX_CRASHES: int
+  // Lease losses the transport turns into outbox.interrupt (environment budget).
+  const MAX_INTERRUPTS: int
+  // Switch: may the child append an empty line ("\n")? The real child writes JSON.stringify(...) + "\n"
+  // (session-child.ts:79), never an empty line. C9 now speaks of complete non-empty lines (owner ruling
+  // 2026-12-17), so the frozen instances set it true: a superset of the real child.
+  const CHILD_EMPTY_LINES: bool
+
+  type Line = { kind: str, pay: int }
+  type Item = { seq: int, itype: str, pay: int }
+  // A read not yet committed: logOffset as store.get returned it, the complete lines taken, and the complete lines
+  // the file held at the read (fstat size, tail.ts:77).
+  type Window = { from: int, n: int, seen: int }
+
+  pure val NO_LINE: Line = { kind: "none", pay: 0 }
+  pure val NO_WINDOW: Window = { from: 0, n: 0, seen: 0 }
+
+  // ---- state
+  // events.jsonl: complete lines in file order (session-child.ts:79 appends, W-S006: a reader sees a prefix).
+  var events: str -> List[Line]
+  // A partial last line: written without its newline yet (NO_LINE when none). Never consumed (tail.ts:157).
+  var partial: str -> Line
+  // The session child (process group leader) is alive and may append (supervisor.ts:322 leaderStatus).
+  var childAlive: str -> bool
+  // Lines the child has started: the environment budget counter.
+  var written: str -> int
+  // sessions.log_offset, in complete lines.
+  var logOffset: str -> int
+  // sessions.last_seq (outbox.ts:132-135).
+  var lastSeq: str -> int
+  // sessions.terminal_seq, 0 for null (outbox.ts:135).
+  var terminalSeq: str -> int
+  // sessions.state: "running" | "settled" | "closed" | "interrupted" (schema.ts:14 final: closed, interrupted).
+  var state: str -> str
+  // Every outbox row inserted for the session, in insert order (outbox.ts:133).
+  var enqueued: str -> List[Item]
+  // A tail pass between its read and its commit (daemon memory, lost on a crash).
+  var window: str -> Window
+  // The daemon process runs.
+  var daemonUp: bool
+  // Environment budget counters.
+  var crashes: int
+  var interrupts: int
+  // Ghost: complete lines not yet consumed when the daemon last crashed (witness bookkeeping only).
+  var pendingAtCrash: str -> int
+  // The control plane has answered with a hello_ok since the daemon last started (owner ruling C11,
+  // 2026-12-18; supervisor.ts:111-113, 411-413, transport.ts:293). False at init and after every restart.
+  var confirmed: bool
+
+  // ---- functional layer
+  pure def isFinal(st: str): bool = st == "closed" or st == "interrupted"
+  // The open check shared by tail.ts:104, outbox.ts:106-107 (inside the transaction) and supervisor.ts:118.
+  pure def isOpen(st: str, tseq: int): bool = not(isFinal(st)) and tseq == 0
+  pure def lineKinds(emptyLines: bool): Set[str] =
+    if (emptyLines) Set("valid", "invalid", "empty") else Set("valid", "invalid")
+  // The outbox item a non-empty line becomes (tail.ts:171-182).
+  pure def itemOf(l: Line, seq: int): Item =
+    if (l.kind == "valid") { seq: seq, itype: "event", pay: l.pay } else { seq: seq, itype: "invalid_line", pay: 0 }
+  // One tail transaction's enqueues: empty lines are skipped (tail.ts:170), each other line gets the next seq.
+  pure def enqueueLines(q: List[Item], last: int, ls: List[Line]): (List[Item], int) =
+    ls.foldl((q, last), (acc, l) =>
+      if (l.kind == "empty") acc
+      else (acc._1.append(itemOf(l, acc._2 + 1)), acc._2 + 1))
+
+  val noWindow: bool = SESSIONS.forall(s => window.get(s).n == 0)
+  val available: str -> int = SESSIONS.mapBy(s => events.get(s).length() - logOffset.get(s))
+
+  // ---- init: the session row exists (running), its child has started, the file is empty
+  action init = all {
+    events' = SESSIONS.mapBy(_ => List()),
+    partial' = SESSIONS.mapBy(_ => NO_LINE),
+    childAlive' = SESSIONS.mapBy(_ => true),
+    written' = SESSIONS.mapBy(_ => 0),
+    logOffset' = SESSIONS.mapBy(_ => 0),
+    lastSeq' = SESSIONS.mapBy(_ => 0),
+    terminalSeq' = SESSIONS.mapBy(_ => 0),
+    state' = SESSIONS.mapBy(_ => "running"),
+    enqueued' = SESSIONS.mapBy(_ => List()),
+    window' = SESSIONS.mapBy(_ => NO_WINDOW),
+    daemonUp' = true,
+    crashes' = 0,
+    interrupts' = 0,
+    pendingAtCrash' = SESSIONS.mapBy(_ => 0),
+    confirmed' = false,
+  }
+
+  // ---- environment: the session child (no fairness, finite budget)
+  // One writeSync of a whole line (session-child.ts:79).
+  action appendLine(s: str, kind: str): bool = all {
+    childAlive.get(s),
+    partial.get(s).kind == "none",
+    written.get(s) < MAX_LINES,
+    events' = events.setBy(s, ls => ls.append({ kind: kind, pay: written.get(s) + 1 })),
+    written' = written.setBy(s, w => w + 1),
+    partial' = partial, childAlive' = childAlive, logOffset' = logOffset, lastSeq' = lastSeq,
+    terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
+    crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash, confirmed' = confirmed,
+  }
+
+  // The first part of a line, without its newline (a write split by the kernel, or a child killed mid-write).
+  action startPartial(s: str, kind: str): bool = all {
+    childAlive.get(s),
+    partial.get(s).kind == "none",
+    written.get(s) < MAX_LINES,
+    partial' = partial.set(s, { kind: kind, pay: written.get(s) + 1 }),
+    written' = written.setBy(s, w => w + 1),
+    events' = events, childAlive' = childAlive, logOffset' = logOffset, lastSeq' = lastSeq,
+    terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
+    crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash, confirmed' = confirmed,
+  }
+
+  // The rest of the partial line with its newline: it becomes a complete line.
+  action finishPartial(s: str): bool = all {
+    childAlive.get(s),
+    partial.get(s).kind != "none",
+    events' = events.setBy(s, ls => ls.append(partial.get(s))),
+    partial' = partial.set(s, NO_LINE),
+    written' = written, childAlive' = childAlive, logOffset' = logOffset, lastSeq' = lastSeq,
+    terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
+    crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash, confirmed' = confirmed,
+  }
+
+  // The leader exits (normally after result.json, or killed); a partial last line stays partial for ever.
+  action childExit(s: str): bool = all {
+    childAlive.get(s),
+    childAlive' = childAlive.set(s, false),
+    events' = events, partial' = partial, written' = written, logOffset' = logOffset, lastSeq' = lastSeq,
+    terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
+    crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash, confirmed' = confirmed,
+  }
+
+  // ---- environment: daemon crash (no fairness, finite budget). Committed transactions and file bytes survive;
+  // daemon memory (the window, skipScan, timers) is lost.
+  action crash: bool = all {
+    daemonUp,
+    crashes < MAX_CRASHES,
+    daemonUp' = false,
+    window' = SESSIONS.mapBy(_ => NO_WINDOW),
+    crashes' = crashes + 1,
+    pendingAtCrash' = available, confirmed' = confirmed,
+    events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
+    lastSeq' = lastSeq, terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, interrupts' = interrupts,
+  }
+
+  // ---- environment-triggered daemon transaction: the transport lost the lease (transport.ts:181) and calls
+  // outbox.interrupt (outbox.ts:187-198): a non-final row becomes interrupted. Runs on the event loop, so never
+  // inside a tail pass.
+  action interrupt(s: str): bool = all {
+    daemonUp,
+    noWindow,
+    interrupts < MAX_INTERRUPTS,
+    not(isFinal(state.get(s))),
+    state' = state.set(s, "interrupted"),
+    interrupts' = interrupts + 1,
+    events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
+    lastSeq' = lastSeq, terminalSeq' = terminalSeq, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
+    crashes' = crashes, pendingAtCrash' = pendingAtCrash, confirmed' = confirmed,
+  }
+
+  // ---- environment: the control plane answers hello with hello_ok (no fairness; owner ruling C11). The
+  // first one of a daemon life resolves `confirmed`; later ones change nothing U2a owns.
+  action env_helloOk: bool = all {
+    daemonUp,
+    not(confirmed),
+    confirmed' = true,
+    events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
+    lastSeq' = lastSeq, terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window,
+    daemonUp' = daemonUp, crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash,
+  }
+
+  // ---- engine: the daemon's own steps
+  // A pass reads the row (tail.ts:103-104) and n complete lines from logOffset (tail.ts:139-155).
+  action tailRead(s: str, n: int): bool = all {
+    daemonUp,
+    noWindow,
+    isOpen(state.get(s), terminalSeq.get(s)),
+    n >= 1,
+    n <= PER_TX,
+    n <= available.get(s),
+    window' = window.set(s, { from: logOffset.get(s), n: n, seen: events.get(s).length() }),
+    events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
+    lastSeq' = lastSeq, terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, daemonUp' = daemonUp,
+    crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash, confirmed' = confirmed,
+  }
+
+  // The pass's IMMEDIATE transaction (tail.ts:163-189): every line of the window through enqueueIn (which re-checks
+  // the row, outbox.ts:104-107) and log_offset = the offset read + the bytes consumed, together.
+  action tailCommit(s: str): bool = all {
+    daemonUp,
+    window.get(s).n > 0,
+    isOpen(state.get(s), terminalSeq.get(s)),
+    val w = window.get(s)
+    val r = enqueueLines(enqueued.get(s), lastSeq.get(s), events.get(s).slice(w.from, w.from + w.n))
+    all {
+      enqueued' = enqueued.set(s, r._1),
+      lastSeq' = lastSeq.set(s, r._2),
+      logOffset' = logOffset.set(s, w.from + w.n),
+      window' = window.set(s, NO_WINDOW),
+    },
+    events' = events, partial' = partial, childAlive' = childAlive, written' = written, terminalSeq' = terminalSeq,
+    state' = state, daemonUp' = daemonUp, crashes' = crashes, interrupts' = interrupts,
+    pendingAtCrash' = pendingAtCrash, confirmed' = confirmed,
+  }
+
+  // settleOnce after drainAll (supervisor.ts:375-405): the leader is dead, every complete line is consumed, and
+  // enqueueResult (outbox.ts:153-161) inserts the result item, terminal_seq and state settled in one transaction.
+  action settle(s: str): bool = all {
+    daemonUp,
+    noWindow,
+    isOpen(state.get(s), terminalSeq.get(s)),
+    not(childAlive.get(s)),
+    val seq = lastSeq.get(s) + 1
+    all {
+      enqueued' = enqueued.setBy(s, q => q.append({ seq: seq, itype: "result", pay: 0 })),
+      lastSeq' = lastSeq.set(s, seq),
+      terminalSeq' = terminalSeq.set(s, seq),
+      state' = state.set(s, "settled"),
+    },
+    events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
+    window' = window, daemonUp' = daemonUp, crashes' = crashes, interrupts' = interrupts,
+    pendingAtCrash' = pendingAtCrash, confirmed' = confirmed,
+  }
+
+  // Daemon start after a crash (daemon.ts, supervisor.ts:425 recover): persisted rows and the file are what
+  // survived; recovered running rows are watched again from their logOffset.
+  action restart: bool = all {
+    not(daemonUp),
+    daemonUp' = true,
+    confirmed' = false,
+    events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
+    lastSeq' = lastSeq, terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window,
+    crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash,
+  }
+
+  // The idle action: a watch timer pass or event-loop turn that changes nothing (tail.ts:215-229 with no complete
+  // line past logOffset), or time passing with every party waiting.
+  action idle: bool = all {
+    events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
+    lastSeq' = lastSeq, terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window,
+    daemonUp' = daemonUp, crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash, confirmed' = confirmed,
+  }
+
+  action step = {
+    nondet s = SESSIONS.oneOf()
+    nondet kind = lineKinds(CHILD_EMPTY_LINES).oneOf()
+    nondet n = 1.to(PER_TX).oneOf()
+    any {
+      appendLine(s, kind),
+      startPartial(s, kind),
+      finishPartial(s),
+      childExit(s),
+      crash,
+      env_helloOk,
+      interrupt(s),
+      tailRead(s, n),
+      tailCommit(s),
+      settle(s),
+      restart,
+      idle,
+    }
+  }
+}
