@@ -3,8 +3,8 @@
  * Opt in with NIRVANA_INTEGRATION=1; see packages/agents/README.md.
  */
 import { existsSync } from "node:fs";
-import { mkdtemp, readdir, readFile, readlink, rm } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { mkdir, mkdtemp, readdir, readFile, readlink, rm } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { createWorktreeDriver, run, safeEnv, type Workspace, type WorkspaceDriver } from "@nirvana/workspace";
 import type { AgentEventEnvelope, ResultEnvelope } from "../../src/types.ts";
@@ -44,9 +44,13 @@ export interface Sandbox {
   track(proc: { pid: number; kill(sig?: number | NodeJS.Signals): void }): void;
 }
 
+/** Repo-local scratch space (gitignored): agent sandboxes allow writes under the checkout, not under /tmp. */
+const SCRATCH = join(import.meta.dir, "..", "..", "..", "..", ".tmp");
+
 /** A temp git repo with one commit and a worktree driver rooted next to it. */
 export async function makeSandbox(prefix: string): Promise<Sandbox> {
-  const root = await mkdtemp(join(tmpdir(), `${prefix}-`));
+  await mkdir(SCRATCH, { recursive: true });
+  const root = await mkdtemp(join(SCRATCH, `${prefix}-`));
   const repo = join(root, "repo");
   const env = safeEnv({
     GIT_AUTHOR_NAME: "it",

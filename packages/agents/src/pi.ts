@@ -7,6 +7,7 @@ import {
   createBashToolDefinition,
   DefaultResourceLoader,
   getAgentDir,
+  initTheme,
   ModelRuntime,
   SessionManager,
   SettingsManager,
@@ -475,6 +476,8 @@ class PiRun {
 
       // The machine's own Pi settings (retry policy included), as the Pi CLI reads them.
       const settingsManager = SettingsManager.create(this.ws.path, agentDir);
+      // The Pi CLI initialises the theme in every mode (watcher off outside interactive); extensions rely on it.
+      initTheme(settingsManager.getTheme(), false);
       const append = [ASK_OWNER_PROMPT];
       if (this.spec.appendSystemPrompt) append.push(this.spec.appendSystemPrompt);
       const resourceLoader = new DefaultResourceLoader({

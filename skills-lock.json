@@ -1,5 +1,103 @@
 {
   "skills": {
+    "qstack-mode": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "0992aa95dee6b957e9dd843cab578ff46e0ab55dc9a107ae5a8a0244b8d438b4",
+      "skillPath": "skills/qstack-mode/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-quint-lang": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "182645441125c9329ac55477c2d121b112656912f7a20c69a90b513588a8d8f6",
+      "skillPath": "skills/qstack-quint-lang/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-quint-modeling": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "358d3518507687bb0ebddb9a0d920d7d6b8470ceffc2e2ceea665976edd04f6b",
+      "skillPath": "skills/qstack-quint-modeling/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-quint-verification": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "3ae3fa13e6d7ae9935af96f20cbb23dd30b608a4035fe632d8253821505f0cfb",
+      "skillPath": "skills/qstack-quint-verification/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-s0-census": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "713b760aa56bfdcfe0bffd2c9a19d73491e5a059c5e11bc206fa4570fbe2154c",
+      "skillPath": "skills/qstack-s0-census/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-s0-intake": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "e272aa988b0dcdac5f9dd4e4b762e3974ed9cdd98c1d7e6db782e667f505062b",
+      "skillPath": "skills/qstack-s0-intake/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-s1-select": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "efd831d621af6428f59c835478dd77afd2047a11384ad7396290414a419ab3e0",
+      "skillPath": "skills/qstack-s1-select/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-s2-spec": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "7c6e2e8f9c746489f647f10375693b5f73d9862fd232b9bef58002d67995138e",
+      "skillPath": "skills/qstack-s2-spec/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-s3-model": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "b3b214ed2d2ac0bad66aed2c050a22c991a7398387552a9a09bed82a2dbc659e",
+      "skillPath": "skills/qstack-s3-model/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-s4-calibrate-tv": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "0d4d439ea2b7c388a441f5a8c18bbb3d7ab97717ed245ac93ecbb1860d51923f",
+      "skillPath": "skills/qstack-s4-calibrate-tv/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-s5-redteam": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "e8a56ceb201f9a4bc884bd2d59ed503f09465e26741c4cb854cf604938cb6012",
+      "skillPath": "skills/qstack-s5-redteam/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-s6-hunt-fix": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "6e5cf33bf9c9175aace801618cdbede88a6a86d3a2be9be5096cc5734c58ec30",
+      "skillPath": "skills/qstack-s6-hunt-fix/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-s7-prove": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "daf8bf0bdda7b7c2fa61a72f9a12a8444392f94a87a9381ae9c1853edf144f31",
+      "skillPath": "skills/qstack-s7-prove/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
+    "qstack-s8-package-maintain": {
+      "commit": "72141d18ed4958e03c635ace7ac2d8f51659af08",
+      "computedHash": "cdc4d2b0212cd9b9791425252f28f019fc41b142b3926de984731bdac25f5ed4",
+      "skillPath": "skills/qstack-s8-package-maintain/SKILL.md",
+      "source": "lotsaai/qstack",
+      "sourceType": "github"
+    },
     "quint-execute-spec": {
       "commit": "cc75369f741af7d490936f82002c2d28e3b3d78d",
       "computedHash": "e83848d7759cc266f461e42bafc1b029980166fd660826530f0ff41b9d69039f",
