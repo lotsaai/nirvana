@@ -21,8 +21,8 @@
  *
  * Environment freedoms (nondet, no narrower than the code): frames carry any worker of the instance (the worker id is
  * the authenticated connection's, server.ts:308), any task id of the instance or an unknown one (UNKNOWN_TASK), any
- * lease id and session id of the instance (an id with no row is an unknown id), any non-empty batch of seqs in
- * 1..MAX_SEQ with any subset of result items and any result payload status; a new lease takes any id with no row
+ * lease id and session id of the instance (an id with no row is an unknown id), any non-empty list of event ids of
+ * EVENT_IDS (repeats allowed) with any subset of result items and any result payload status; a new lease takes any id with no row
  * (newId(), tasks.ts:116); the claim's worker admission checks (worker online, tags, runners, capacity,
  * tasks.ts:100-115) and the session runner checks (sessions.ts:36-43) pass or fail by the environment's hello and
  * frame contents (nondet `admit`, `runnerOk`); the clock steps to any value.
@@ -33,7 +33,7 @@
  * and payload content other than the result status, workers, followers, offers and declines are left out (no write to
  * the in-scope state).
  *
- * Ghost state as in OBSERVABLE.tsv (prev*, lastReq, lastSeqs) plus `outcome`, the code branch the last request took
+ * Ghost state as in OBSERVABLE.tsv (prev*, lastReq, lastBatch) plus `outcome`, the code branch the last request took
  * (the Fail reason or the success branch), so every branch has an observation (ob_*).
  *
  * S6-U04 scratch (spec/NOTES.md): an admin read (env_read: task.get, which returns the task and its session) as an
@@ -46,6 +46,15 @@
  * S4-U09 (fixed-baseline conformance): copy of S2-U17's code/model.qnt with one fidelity correction, engine_read
  * records the dead leases before it looks the task up (server.ts task.get runs expire() first), so a read of an
  * unknown task id writes what the expiry check writes. Found by the S4-U09 driver (NOTES.md, TICKETS.md T1).
+ *
+ * R4-U01 (seq-free code, ROLLBACK-S8-S2-seq.md; frozen spec manifest 4f372ce8): only the seq sites changed. Events
+ * carry worker-made ids drawn from EVENT_IDS (compared with == only); `events` is a list in storage (rowid) order;
+ * sessions have no cursor; `lastBatch` replaces `lastSeqs`. session_events (sessions.ts:80-136) first refuses, with
+ * nothing stored or acked, a batch carrying an id stored under another session (bad_frame, owner decision
+ * 2026-12-20, design v0.md section 5; R4-U01 finding F1 fixed; G_ingestForeignId), then takes, in batch order, every
+ * item whose id is not stored and not taken earlier in the batch, cut after the first result (`takeItems`); nothing
+ * to take is a pure replay (ack_replay, no holder guard). The `gap` branch is gone. Every other action, guard and
+ * switch is unchanged.
  */
 module model {
   // ---------------------------------------------------------------- constants (instance modules fix them)
@@ -53,7 +62,7 @@ module model {
   const WORKERS: Set[int]      // worker ids of authenticated connections (server.ts:308)
   const SESSION_IDS: Set[int]  // session ids a worker may choose (sessions.ts:26)
   const LEASE_IDS: Set[int]    // lease ids newId() may return (tasks.ts:116)
-  const MAX_SEQ: int           // largest event seq of the instance (frames.ts:59: any integer >= 1)
+  const EVENT_IDS: Set[int]    // event ids (UUID v7 made by the worker, frames.ts:59); compared with == only, never ordered
   const TTL: int               // leaseTtlMs (server.ts:109, passed at server.ts:315 and 322), positive (tasks.ts:76-78)
   const MAX_TIME: int          // the clock takes values 0..MAX_TIME
   const MAX_ATTEMPTS: int      // the sweep's maxAttempts (tasks.ts:183, opts.maxAttempts from server.ts:220)
@@ -78,25 +87,25 @@ module model {
     attempt: int,
   }
   type Session = {
-    opened: bool, taskId: int, leaseId: int, workerId: int, status: SessionStatus, lastEventSeq: int,
+    opened: bool, taskId: int, leaseId: int, workerId: int, status: SessionStatus,
     result: Payload,
   }
-  type Event = { sessionId: int, seq: int, isResult: bool, payload: Payload }
+  type Event = { id: int, sessionId: int, isResult: bool, payload: Payload }
   type Req = { kind: ReqKind, worker: int, task: int, lease: int, session: int }
 
   // ---------------------------------------------------------------- state
   var tasks: int -> Task          // control.db tasks (status, attempts)
   var leases: int -> Lease        // control.db leases (attempt: ghost, tasks.attempts written by the inserting claim)
   var sessions: int -> Session    // control.db sessions
-  var events: Set[Event]          // control.db events
+  var events: List[Event]          // control.db events
   var now: int                    // the control plane's clock (readClock, types.ts:31)
   var prevTasks: int -> Task      // ghost: tasks before the last step
   var prevLeases: int -> Lease    // ghost: leases before the last step
   var prevSessions: int -> Session // ghost: sessions before the last step
-  var prevEvents: Set[Event]      // ghost: events before the last step
+  var prevEvents: List[Event]      // ghost: events before the last step
   var prevNow: int                // ghost: the clock read by the last step
   var lastReq: Req                // ghost: the request the last step handled
-  var lastSeqs: Set[int]          // ghost: seqs of the session_events batch the last step handled
+  var lastBatch: List[int]        // ghost: the event ids of the session_events batch the last step handled, in batch order
   var outcome: str                // ghost: the code branch the last request took (Fail reason or success branch)
   // S6-U04 ghosts (observations; see the module comment)
   var replyTask: Set[TaskStatus]    // the task status the last reply carried (empty: none)
@@ -114,7 +123,7 @@ module model {
     created: false, taskId: NO_ID, workerId: NO_ID, expiresAt: 0, released: false, releaseReason: RNull, attempt: 0,
   }
   pure val NO_SESSION: Session = {
-    opened: false, taskId: NO_ID, leaseId: NO_ID, workerId: NO_ID, status: SRunning, lastEventSeq: 0, result: PNone,
+    opened: false, taskId: NO_ID, leaseId: NO_ID, workerId: NO_ID, status: SRunning, result: PNone,
   }
   pure val PAYLOADS = Set(PCompleted, PFailed, PAborted, PBad)
 
@@ -191,41 +200,41 @@ module model {
   // sessions.ts:45: the lease already has a session (conflict)
   pure def G_openLeaseTaken(ss: int -> Session, l: int): bool =
     SESSION_IDS.exists(y => ss.get(y).opened and ss.get(y).leaseId == l)
-  // sessions.ts:48-59: insert, status running (column default), lastEventSeq 0 (column default)
+  // sessions.ts:57-68: insert, status running (column default)
   pure def U_openInsert(ss: int -> Session, x: int, t: int, w: int, l: int): int -> Session =
-    ss.set(x, { opened: true, taskId: t, leaseId: l, workerId: w, status: SRunning, lastEventSeq: 0, result: PNone })
+    ss.set(x, { opened: true, taskId: t, leaseId: l, workerId: w, status: SRunning, result: PNone })
   // sessions.ts:60: leased -> running, any other status left as it is
   pure def U_openTaskRunning(ts: int -> Task, t: int): int -> Task =
     ts.setBy(t, k => if (k.status == TLeased) { ...k, status: TRunning } else k)
 
-  // ---- ingestEvents (sessions.ts:71-119)
-  // sessions.ts:78: the session row exists
+  // ---- ingestEvents (sessions.ts:80-139)
+  // sessions.ts:87: the session row exists
   pure def G_ingestSessionExists(s: Session): bool = s.opened
-  // sessions.ts:79: same worker and lease as the session row (stale_lease otherwise)
+  // sessions.ts:88: same worker and lease as the session row (stale_lease otherwise)
   pure def G_ingestOwner(s: Session, w: int, l: int): bool = s.workerId == w and s.leaseId == l
-  // sessions.ts:81-83: some seq above the cursor (a pure replay acks the cursor otherwise)
-  pure def G_ingestFresh(s: Session, seqs: Set[int]): bool = seqs.exists(k => k > s.lastEventSeq)
-  // sessions.ts:86: the session is running (stale_lease otherwise)
+  // an item with id `i` is in `l` (ids compared with == only)
+  pure def hasId(l: List[Event], i: int): bool = l.select(e => e.id == i) != []
+  // `l` holds an item of type result
+  pure def hasResult(l: List[Event]): bool = l.select(e => e.isResult) != []
+  // sessions.ts:89-101: some id of the batch is stored under a session other than `x` (the lookup has no session
+  // filter; refusal bad_frame at sessions.ts:100, before anything is taken or the holder guard runs)
+  pure def G_ingestForeignId(evs: List[Event], x: int, batch: List[int]): bool =
+    batch.select(i => evs.select(e => e.id == i and e.sessionId != x) != []) != []
+  // sessions.ts:101-109: the items to store, in batch order: each whose id is not stored (any session; after the
+  // refusal above only the frame's own session can hold one) and not taken earlier in the batch, cut after the first
+  // result item
+  pure def takeItems(evs: List[Event], x: int, batch: List[int], results: Set[int], pay: Payload): List[Event] =
+    batch.foldl([], (acc, i) =>
+      if (hasResult(acc) or hasId(evs, i) or hasId(acc, i)) acc
+      else acc.append({ id: i, sessionId: x, isResult: results.contains(i), payload: if (results.contains(i)) pay else PNone }))
+  // sessions.ts:112: something to store (a pure replay acks the stored ids otherwise, no write, no holder guard)
+  pure def G_ingestFresh(todo: List[Event]): bool = todo != []
+  // sessions.ts:115: the session is running (stale_lease otherwise)
   pure def G_ingestRunning(s: Session): bool = s.status == SRunning
-  // sessions.ts:87-95: the contiguous prefix after the cursor, cut after the first result item: seqs cur+1..k are all
-  // in the batch and none before k is a result
-  pure def takenUpTo(cur: int, seqs: Set[int], results: Set[int], k: int): bool = and {
-    k > cur,
-    1.to(MAX_SEQ).forall(j => (j > cur and j <= k) implies seqs.contains(j)),
-    1.to(MAX_SEQ).forall(j => (j > cur and j < k) implies not(results.contains(j))),
-  }
-  // the last seq taken (cur when the prefix is empty)
-  pure def lastTaken(cur: int, seqs: Set[int], results: Set[int]): int =
-    1.to(MAX_SEQ).filter(k => takenUpTo(cur, seqs, results, k)).fold(cur, (a, b) => maxInt(a, b))
-  // sessions.ts:96-98: the prefix ends with a result item whose payload status is not terminal (bad_terminal)
+  // sessions.ts:116-118: the taken result item's payload status is not terminal (bad_terminal)
   pure def G_ingestBadTerminal(term: bool, pay: Payload): bool = term and pay == PBad
-  // sessions.ts:99-102: one events row per taken item
-  pure def U_ingestEvents(evs: Set[Event], x: int, cur: int, last: int, seqs: Set[int], results: Set[int], pay: Payload): Set[Event] =
-    evs.union(seqs.filter(k => k > cur and k <= last).map(k => {
-      sessionId: x, seq: k, isResult: results.contains(k), payload: if (results.contains(k)) pay else PNone,
-    }))
-  // sessions.ts:103: lastEventSeq = last taken seq (rewritten to the same value when the prefix is empty)
-  pure def U_ingestCursor(s: Session, last: int): Session = { ...s, lastEventSeq: last }
+  // sessions.ts:119: one events row per taken item, appended in batch order (storage order = rowid)
+  pure def U_ingestEvents(evs: List[Event], todo: List[Event]): List[Event] = evs.concat(todo)
   // the session status of a terminal payload (sessions.ts:97, 106)
   pure def sessionStatusOf(p: Payload): SessionStatus =
     if (p == PCompleted) SCompleted else if (p == PFailed) SFailed else SAborted
@@ -314,7 +323,7 @@ module model {
   // ---------------------------------------------------------------- actions
   // one committed (or refused) transaction with its reply: the next table contents; the clock unchanged
   action commitR(
-    t2: int -> Task, l2: int -> Lease, s2: int -> Session, e2: Set[Event], req: Req, seqs: Set[int], out: str,
+    t2: int -> Task, l2: int -> Lease, s2: int -> Session, e2: List[Event], req: Req, batch: List[int], out: str,
     rt: Set[TaskStatus], rs: Set[SessionStatus],
   ): bool = all {
     tasks' = t2,
@@ -328,7 +337,7 @@ module model {
     prevEvents' = events,
     prevNow' = now,
     lastReq' = req,
-    lastSeqs' = seqs,
+    lastBatch' = batch,
     outcome' = out,
     replyTask' = rt,
     replySess' = rs,
@@ -337,30 +346,30 @@ module model {
     shownFail' = shownFail.union(obsFailed(req, rt)),
     prevShownFail' = shownFail,
   }
-  action commitO(t2: int -> Task, l2: int -> Lease, s2: int -> Session, e2: Set[Event], req: Req, seqs: Set[int], out: str): bool =
-    commitR(t2, l2, s2, e2, req, seqs, out, Set(), Set())
+  action commitO(t2: int -> Task, l2: int -> Lease, s2: int -> Session, e2: List[Event], req: Req, batch: List[int], out: str): bool =
+    commitR(t2, l2, s2, e2, req, batch, out, Set(), Set())
   // a request whose transaction writes nothing (a Fail, a replay or an ack)
-  action refuse(req: Req, seqs: Set[int], out: str): bool = commitO(tasks, leases, sessions, events, req, seqs, out)
+  action refuse(req: Req, batch: List[int], out: str): bool = commitO(tasks, leases, sessions, events, req, batch, out)
   // the holder guard's Fail `h`; with RECORD_ON_REFUSAL a lease_expired refusal records lease `l`'s expiry as the
   // expiry check does (S6-U04 RA' part R)
-  action refuseHolder(req: Req, seqs: Set[int], h: str, l: int): bool =
+  action refuseHolder(req: Req, batch: List[int], h: str, l: int): bool =
     if (RECORD_ON_REFUSAL and h == "lease_expired")
-      commitO(U_sweepTasks(tasks, leases, Set(l)), U_sweepLeases(leases, Set(l)), U_sweepSessions(sessions, Set(l)), events, req, seqs, h)
-    else refuse(req, seqs, h)
+      commitO(U_sweepTasks(tasks, leases, Set(l)), U_sweepLeases(leases, Set(l)), U_sweepSessions(sessions, Set(l)), events, req, batch, h)
+    else refuse(req, batch, h)
 
   action init = all {
     tasks' = TASKS.mapBy(_ => { status: TQueued, attempts: 0 }),
     leases' = LEASE_IDS.mapBy(_ => NO_LEASE),
     sessions' = SESSION_IDS.mapBy(_ => NO_SESSION),
-    events' = Set(),
+    events' = [],
     now' = NOW0,
     prevTasks' = TASKS.mapBy(_ => { status: TQueued, attempts: 0 }),
     prevLeases' = LEASE_IDS.mapBy(_ => NO_LEASE),
     prevSessions' = SESSION_IDS.mapBy(_ => NO_SESSION),
-    prevEvents' = Set(),
+    prevEvents' = [],
     prevNow' = NOW0,
     lastReq' = { kind: KInit, worker: NO_ID, task: NO_ID, lease: NO_ID, session: NO_ID },
-    lastSeqs' = Set(),
+    lastBatch' = [],
     outcome' = "init",
     replyTask' = Set(),
     replySess' = Set(),
@@ -374,7 +383,7 @@ module model {
   // required tags, runner, used < slots) pass; the environment decides them by hello (server.ts:256-259).
   action engine_claim(t: int, w: int, admit: bool, id: int): bool = {
     val req = { kind: KClaim, worker: w, task: t, lease: NO_ID, session: NO_ID }
-    if (not(G_taskExists(t))) refuse(req, Set(), "no_such_task")
+    if (not(G_taskExists(t))) refuse(req, [], "no_such_task")
     else {
       // EXPIRE_ON_REQUEST (RA, RA'): the task's own dead lease is expired first, in the same transaction; without
       // it `dead` is empty and the claim is the code's at cd2e984
@@ -385,10 +394,10 @@ module model {
       val k = ts.get(t)
       val act = activeLease(ls, t)
       if (G_claimHolderBusy(k, ls, act, w))
-        if (G_claimReplayExpired(ls, now, act)) commitO(ts, ls, ss, events, req, Set(), "lease_expired")
-        else commitO(ts, ls, ss, events, req, Set(), "replay")
-      else if (not(G_claimQueued(k))) commitR(ts, ls, ss, events, req, Set(), "not_queued", Set(k.status), Set())
-      else if (not(admit)) commitO(ts, ls, ss, events, req, Set(), "worker_mismatch")
+        if (G_claimReplayExpired(ls, now, act)) commitO(ts, ls, ss, events, req, [], "lease_expired")
+        else commitO(ts, ls, ss, events, req, [], "replay")
+      else if (not(G_claimQueued(k))) commitR(ts, ls, ss, events, req, [], "not_queued", Set(k.status), Set())
+      else if (not(admit)) commitO(ts, ls, ss, events, req, [], "worker_mismatch")
       else all {
         G_freshLeaseId(ls, id), // instance bound LEASE_IDS: no id left disables the insert
         commitO(
@@ -397,7 +406,7 @@ module model {
           ss,
           events,
           req,
-          Set(),
+          [],
           "leased",
         ),
       }
@@ -408,8 +417,8 @@ module model {
   action engine_renew(t: int, w: int, l: int): bool = {
     val req = { kind: KRenew, worker: w, task: t, lease: l, session: NO_ID }
     val h = holderCheck(leases, now, t, w, l)
-    if (h != "ok") refuseHolder(req, Set(), h, l)
-    else commitO(tasks, U_renewExpiry(leases, l, now), sessions, events, req, Set(), "renewed")
+    if (h != "ok") refuseHolder(req, [], h, l)
+    else commitO(tasks, U_renewExpiry(leases, l, now), sessions, events, req, [], "renewed")
   }
 
   // openSession transaction (sessions.ts:22-63). `runnerOk`: the runner checks of sessions.ts:36-43 pass (the frame's
@@ -418,64 +427,54 @@ module model {
     val ex = sessions.get(x)
     val req = { kind: KOpen, worker: w, task: t, lease: l, session: x }
     val h = holderCheck(leases, now, t, w, l)
-    if (G_openConflict(ex, t, w, l)) refuse(req, Set(), "conflict:session")
+    if (G_openConflict(ex, t, w, l)) refuse(req, [], "conflict:session")
     // RA' on session_open (S6-U04 ticket T3): OPEN_RECORD 2 records on every lease_expired refusal, 1 only when the
     // session id is new (a replay of an existing session is refused without a write), 0 never
     else if (h != "ok") {
-      if (OPEN_RECORD == 2 or (OPEN_RECORD == 1 and not(G_openReplay(ex)))) refuseHolder(req, Set(), h, l)
-      else refuse(req, Set(), h)
+      if (OPEN_RECORD == 2 or (OPEN_RECORD == 1 and not(G_openReplay(ex)))) refuseHolder(req, [], h, l)
+      else refuse(req, [], h)
     }
-    else if (G_openReplay(ex)) refuse(req, Set(), "replay")
-    else if (not(runnerOk)) refuse(req, Set(), "bad_request")
-    else if (G_openLeaseTaken(sessions, l)) refuse(req, Set(), "conflict:lease")
-    else commitO(U_openTaskRunning(tasks, t), leases, U_openInsert(sessions, x, t, w, l), events, req, Set(), "opened")
+    else if (G_openReplay(ex)) refuse(req, [], "replay")
+    else if (not(runnerOk)) refuse(req, [], "bad_request")
+    else if (G_openLeaseTaken(sessions, l)) refuse(req, [], "conflict:lease")
+    else commitO(U_openTaskRunning(tasks, t), leases, U_openInsert(sessions, x, t, w, l), events, req, [], "opened")
   }
 
-  // ingestEvents transaction (sessions.ts:71-119). The batch has one item per seq in `seqs` (the first item of a
-  // duplicated seq is the one taken, sessions.ts:90, so a set with a type per seq covers every batch); the items in
-  // `results` are of type result; the one result item that can be taken has payload status `pay`.
-  action engine_ingest(x: int, w: int, l: int, seqs: Set[int], results: Set[int], pay: Payload): bool = {
+  // ingestEvents transaction (sessions.ts:80-136). `batch` lists the items' event ids in batch order; the items whose
+  // ids are in `results` are of type result, all with payload status `pay` (one result item can be taken).
+  action engine_ingest(x: int, w: int, l: int, batch: List[int], results: Set[int], pay: Payload): bool = {
     val s = sessions.get(x)
-    val cur = s.lastEventSeq
+    val todo = takeItems(events, x, batch, results, pay)
     val req = { kind: KIngest, worker: w, task: NO_ID, lease: l, session: x }
-    if (not(G_ingestSessionExists(s))) refuse(req, seqs, "no_such_session")
-    else if (not(G_ingestOwner(s, w, l))) refuse(req, seqs, "stale_lease:owner")
-    else if (not(G_ingestFresh(s, seqs))) refuse(req, seqs, "ack_replay")
+    if (not(G_ingestSessionExists(s))) refuse(req, batch, "no_such_session")
+    else if (not(G_ingestOwner(s, w, l))) refuse(req, batch, "stale_lease:owner")
+    else if (G_ingestForeignId(events, x, batch)) refuse(req, batch, "bad_frame")
+    else if (not(G_ingestFresh(todo))) refuse(req, batch, "ack_replay")
     else {
       val h = holderCheck(leases, now, s.taskId, w, l)
-      val last = lastTaken(cur, seqs, results)
-      val term = last > cur and results.contains(last)
+      val term = hasResult(todo)
       val done = pay == PCompleted
-      if (h != "ok") refuseHolder(req, seqs, h, l)
-      else if (not(G_ingestRunning(s))) refuse(req, seqs, "stale_lease:status")
-      else if (G_ingestBadTerminal(term, pay)) refuse(req, seqs, "bad_terminal")
+      if (h != "ok") refuseHolder(req, batch, h, l)
+      else if (not(G_ingestRunning(s))) refuse(req, batch, "stale_lease:status")
+      else if (G_ingestBadTerminal(term, pay)) refuse(req, batch, "bad_terminal")
       else if (term)
         commitO(
           U_settleTask(tasks, s.taskId, done),
           U_settleLease(leases, l, done),
-          sessions.set(x, U_settleSession(U_ingestCursor(s, last), pay)),
-          U_ingestEvents(events, x, cur, last, seqs, results, pay),
+          sessions.set(x, U_settleSession(s, pay)),
+          U_ingestEvents(events, todo),
           req,
-          seqs,
+          batch,
           "settled",
         )
-      else
-        commitO(
-          tasks,
-          leases,
-          sessions.set(x, U_ingestCursor(s, last)),
-          U_ingestEvents(events, x, cur, last, seqs, results, pay),
-          req,
-          seqs,
-          if (last == cur) "gap" else "stored",
-        )
+      else commitO(tasks, leases, sessions, U_ingestEvents(events, todo), req, batch, "stored")
     }
   }
 
   // cancel transaction (tasks.ts:153-175)
   action engine_cancel(t: int): bool = {
     val req = { kind: KCancel, worker: NO_ID, task: t, lease: NO_ID, session: NO_ID }
-    if (not(G_taskExists(t))) refuse(req, Set(), "no_such_task")
+    if (not(G_taskExists(t))) refuse(req, [], "no_such_task")
     else {
       // EXPIRE_ON_REQUEST: the task's own dead lease is expired first (RA); in RA' a refusal keeps that write (every
       // path that sees expiresAt <= now records the expiry)
@@ -485,15 +484,15 @@ module model {
       val ss = U_sweepSessions(sessions, dead)
       val k = ts.get(t)
       val act = activeLease(ls, t)
-      if (G_cancelReplay(k)) commitO(ts, ls, ss, events, req, Set(), "replay")
-      else if (G_cancelBadState(k)) commitR(ts, ls, ss, events, req, Set(), "bad_state", Set(k.status), Set())
+      if (G_cancelReplay(k)) commitO(ts, ls, ss, events, req, [], "replay")
+      else if (G_cancelBadState(k)) commitR(ts, ls, ss, events, req, [], "bad_state", Set(k.status), Set())
       else commitO(
         U_cancelTask(ts, t),
         U_cancelLease(ls, act),
         U_cancelSessions(ss, act),
         events,
         req,
-        Set(),
+        [],
         if (act != NO_ID) "cancelled:lease" else "cancelled:nolease",
       )
     }
@@ -509,11 +508,11 @@ module model {
     val ts = U_sweepTasks(tasks, leases, dead)
     val ls = U_sweepLeases(leases, dead)
     val ss = U_sweepSessions(sessions, dead)
-    if (not(G_taskExists(t))) commitO(ts, ls, ss, events, req, Set(), "no_such_task")
+    if (not(G_taskExists(t))) commitO(ts, ls, ss, events, req, [], "no_such_task")
     else {
       val act = activeLease(leases, t)
       val rs = SESSION_IDS.filter(y => act != NO_ID and ss.get(y).opened and ss.get(y).leaseId == act).map(y => ss.get(y).status)
-      commitR(ts, ls, ss, events, req, Set(), "read", Set(ts.get(t).status), rs)
+      commitR(ts, ls, ss, events, req, [], "read", Set(ts.get(t).status), rs)
     }
   }
 
@@ -527,7 +526,7 @@ module model {
       U_sweepSessions(sessions, dead),
       events,
       req,
-      Set(),
+      [],
       if (dead == Set()) "none" else "expired",
     )
   }
@@ -540,8 +539,8 @@ module model {
   // worker `session_open` frame (server.ts:325-334)
   action env_sessionOpen(x: int, t: int, w: int, l: int, runnerOk: bool): bool = engine_openSession(x, t, w, l, runnerOk)
   // worker `session_events` frame (server.ts:337-338)
-  action env_sessionEvents(x: int, w: int, l: int, seqs: Set[int], results: Set[int], pay: Payload): bool =
-    engine_ingest(x, w, l, seqs, results, pay)
+  action env_sessionEvents(x: int, w: int, l: int, batch: List[int], results: Set[int], pay: Payload): bool =
+    engine_ingest(x, w, l, batch, results, pay)
   // admin `task.cancel` (server.ts:421-423)
   action env_adminCancel(t: int): bool = engine_cancel(t)
   // admin `task.get` (server.ts:392)
@@ -562,7 +561,7 @@ module model {
     prevEvents' = events,
     prevNow' = now,
     lastReq' = { kind: KClock, worker: NO_ID, task: NO_ID, lease: NO_ID, session: NO_ID },
-    lastSeqs' = Set(),
+    lastBatch' = [],
     outcome' = if (c < now) "back" else if (c > now) "forward" else "same",
     replyTask' = Set(),
     replySess' = Set(),
@@ -573,7 +572,7 @@ module model {
   }
   // the legitimate idle step: nothing arrives, nothing changes
   action idle: bool =
-    refuse({ kind: KIdle, worker: NO_ID, task: NO_ID, lease: NO_ID, session: NO_ID }, Set(), "idle")
+    refuse({ kind: KIdle, worker: NO_ID, task: NO_ID, lease: NO_ID, session: NO_ID }, [], "idle")
 
   action step = {
     nondet t = TASKS.union(Set(UNKNOWN_TASK)).oneOf()
@@ -581,8 +580,9 @@ module model {
     nondet l = LEASE_IDS.oneOf()
     nondet x = SESSION_IDS.oneOf()
     nondet id = LEASE_IDS.oneOf()
-    nondet seqs = 1.to(MAX_SEQ).powerset().exclude(Set(Set())).oneOf()
-    nondet results = seqs.powerset().oneOf()
+    // a frame's batch: any nonempty list of event ids (repeats allowed), at most as long as EVENT_IDS is large
+    nondet batch = EVENT_IDS.allListsUpTo(EVENT_IDS.size()).filter(b => b != []).oneOf()
+    nondet results = EVENT_IDS.powerset().oneOf()
     nondet pay = PAYLOADS.oneOf()
     nondet c = 0.to(MAX_TIME).oneOf()
     nondet admit = Bool.oneOf()
@@ -591,7 +591,7 @@ module model {
       env_claim(t, w, admit, id),
       env_renew(t, w, l),
       env_sessionOpen(x, t, w, l, runnerOk),
-      env_sessionEvents(x, w, l, seqs, results, pay),
+      env_sessionEvents(x, w, l, batch, results, pay),
       env_adminCancel(t),
       env_read(t),
       env_sweepTick,
@@ -631,7 +631,7 @@ module model {
   val ob_events_leaseExpired: bool = lastReq.kind == KIngest and outcome == "lease_expired"
   val ob_events_notRunning: bool = lastReq.kind == KIngest and outcome == "stale_lease:status"
   val ob_events_badTerminal: bool = lastReq.kind == KIngest and outcome == "bad_terminal"
-  val ob_events_gap: bool = lastReq.kind == KIngest and outcome == "gap"
+  val ob_events_badFrame: bool = lastReq.kind == KIngest and outcome == "bad_frame"
   val ob_events_stored: bool = lastReq.kind == KIngest and outcome == "stored"
   val ob_events_settled: bool = lastReq.kind == KIngest and outcome == "settled"
   val ob_cancel_noSuchTask: bool = lastReq.kind == KCancel and outcome == "no_such_task"

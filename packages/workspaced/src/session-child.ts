@@ -76,7 +76,7 @@ export async function runChild(dir: string): Promise<number> {
     const run = adapter.start(c.spec, c.workspace);
     for await (const env of run.events) {
       const { type, ...payload } = env.event;
-      writeSync(log, `${JSON.stringify({ ts: env.ts, type, payload })}\n`);
+      writeSync(log, `${JSON.stringify({ id: env.id, ts: env.ts, type, payload })}\n`);
     }
     writeFileAtomic(join(dir, RESULT_FILE), JSON.stringify(toResult(await run.result())));
     return 0;

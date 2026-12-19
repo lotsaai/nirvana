@@ -1,3 +1,9 @@
+// R4-U02 (seq-free code, design v0 [D] Ivan 2026-12-20; ROLLBACK-S8-S2-seq.md): the code no longer has seq,
+// last_seq or terminal_seq. Event identity is the id a line carries (a fresh one the worker makes for an
+// invalid_line or the result), compared with == only, as in the frozen design model of verification/core/spec/u2a;
+// a queued result is the row flag result_queued; acks name ids. Only those parts changed; every other action, guard
+// and switch is S4-U08's (changes in ../../CHANGES.md of unit R4-U02). Source: packages at 0cfc31f + working copy.
+//
 // U2a, S4-U08 fixed baseline: S4-U06's revision of the S3 code-anchored model (unit S3-U02) with S6-U02's repair R1
 // (spec/r1conf of S6-U02), i.e. what the code at cd2e984 with patch R1-gate-poll-child-pid.diff does (S4-U06's
 // header, unchanged, follows). Bound to the patched source in ../anchors.tsv; changes in ../NOTES.md.
@@ -30,14 +36,21 @@ module model {
   const MAX_INTERRUPTS: int
   // May the child append an empty line? The real child never does (session-child.ts:79); true is the superset.
   const CHILD_EMPTY_LINES: bool
+  // Event ids (UUID v7), compared with == only. As in the frozen design model: the listing fixes which fresh id a
+  // new item or line takes (one representative per renaming class); its position carries no meaning. ENVIRONMENT
+  // ASSUMPTION (stated, not an `assume`): the child writes a fresh id on every valid line (session-child.ts:79 writes
+  // the id the adapter made with the event). A line without a usable id becomes invalid_line with an id the worker
+  // makes (outbox.ts:134 newId); the result item's id is made the same way.
+  const EVENT_ID_SUPPLY: List[str]
 
-  type Line = { kind: str, pay: int }
-  type Item = { seq: int, itype: str, pay: int }
+  // id: the event id written into the line ("" for a line with no usable id: invalid or empty).
+  type Line = { kind: str, pay: int, id: str }
+  type Item = { id: str, itype: str, pay: int }
   // A pass between its read and its commit: logOffset as store.get returned it (tail.ts:103), the complete lines cut
   // from the window (tail.ts:150-155) and the complete lines the file held at the read (fstat, tail.ts:77).
   type Window = { from: int, n: int, seen: int }
 
-  pure val NO_LINE: Line = { kind: "none", pay: 0 }
+  pure val NO_LINE: Line = { kind: "none", pay: 0, id: "" }
   pure val NO_WINDOW: Window = { from: 0, n: 0, seen: 0 }
 
   // ---- observable state (OBSERVABLE.tsv)
@@ -51,13 +64,11 @@ module model {
   var written: str -> int
   // sessions.log_offset in complete lines (the code keeps the byte offset of the first unconsumed line).
   var logOffset: str -> int
-  // sessions.last_seq.
-  var lastSeq: str -> int
-  // sessions.terminal_seq, 0 for null.
-  var terminalSeq: str -> int
+  // sessions.result_queued (outbox.ts:140; replaces terminal_seq != null).
+  var resultQueued: str -> bool
   // sessions.state: "running" (also the code's claimed/preparing/spawning), "settled", "closed", "interrupted".
   var state: str -> str
-  // Every outbox row inserted for the session, in insert order (outbox.ts:133); deletions (U2b) not applied.
+  // Every outbox row inserted for the session, in insert (emit) order (outbox.ts:138); deletions (U2b) not applied.
   var enqueued: str -> List[Item]
   // Daemon memory of a tail pass between its read and its commit.
   var window: str -> Window
@@ -87,37 +98,52 @@ module model {
   // ---- functional layer
   // FINAL_STATES (schema.ts:14).
   pure def isFinal(st: str): bool = st == "closed" or st == "interrupted"
-  // The open test: not final and no result queued (supervisor.ts:118, tail.ts:104, outbox.ts:106-107).
-  pure def isOpen(st: str, tseq: int): bool = not(isFinal(st)) and tseq == 0
+  // The open test: not final and no result queued (supervisor.ts:118, tail.ts:106, outbox.ts:107-108).
+  pure def isOpen(st: str, rq: bool): bool = not(isFinal(st)) and not(rq)
   pure def lineKinds(emptyLines: bool): Set[str] =
     if (emptyLines) Set("valid", "invalid", "empty") else Set("valid", "invalid")
   // The byte shapes of a line of each kind (S4-U06): an environment choice the state abstracts (A1). valid: an event
-  // without `ts`, with a parseable `ts` (tail.ts:45), or ending in CRLF (tail.ts:34); invalid: not JSON (tail.ts:40),
-  // a JSON value that is not an object (tail.ts:42), type of length 0 or 65 (tail.ts:43-44), the reserved type
-  // `result` (outbox.ts:110 bad_event, tail.ts:179-181), a bare CR (tail.ts:34 then 40), or an over-long line, longer
-  // than maxLineBytes (tail.ts:156-160, 106-137); empty: a bare newline (tail.ts:170).
+  // without `ts`, with a parseable `ts` (tail.ts:47), or ending in CRLF (tail.ts:35); invalid: not JSON (tail.ts:41),
+  // a JSON value that is not an object (tail.ts:43), no id or an id that is not a UUID v7 (tail.ts:44), type of
+  // length 0 or 65 (tail.ts:45-46), the reserved type `result` (outbox.ts:112 bad_event, tail.ts:181-183), a bare CR
+  // (tail.ts:35 then 41), or an over-long line, longer than maxLineBytes (tail.ts:158-162, 108-139); empty: a bare
+  // newline (tail.ts:172).
   pure def shapesOf(kind: str): Set[str] =
     if (kind == "valid") Set("plain", "ts", "crlf")
-    else if (kind == "invalid") Set("nonJson", "nonObject", "type0", "type65", "typeResult", "bareCr", "overlong")
+    else if (kind == "invalid")
+      Set("nonJson", "nonObject", "noId", "badId", "type0", "type65", "typeResult", "bareCr", "overlong")
     else Set("bare")
-  // The item a non-empty line becomes: the event (tail.ts:177), else invalid_line (tail.ts:172-173, 179-181).
-  pure def itemOf(l: Line, seq: int): Item =
-    if (l.kind == "valid") { seq: seq, itype: "event", pay: l.pay } else { seq: seq, itype: "invalid_line", pay: 0 }
-  // One tail transaction's enqueues: an empty line is skipped (tail.ts:170); each other line goes through enqueueIn,
-  // seq = last_seq + 1 (outbox.ts:132-135).
-  pure def enqueueLines(q: List[Item], last: int, ls: List[Line]): (List[Item], int) =
-    ls.foldl((q, last), (acc, l) =>
+  // The ids every item of a list holds, and the ids lines carry.
+  pure def idsOf(q: List[Item]): Set[str] = q.foldl(Set(), (acc, it) => acc.union(Set(it.id)))
+  pure def lineIds(ls: List[Line]): Set[str] = ls.foldl(Set(), (acc, l) => if (l.id == "") acc else acc.union(Set(l.id)))
+  // A fresh event id: one not in use (the first such in the supply).
+  pure def freshId(supply: List[str], used: Set[str]): str = supply.select(i => not(used.contains(i)))[0]
+  // One tail transaction's enqueues: an empty line is skipped (tail.ts:172); a valid line becomes its event with the
+  // line's own id (tail.ts:179, outbox.ts:134); any other line an invalid_line with a fresh id (tail.ts:168,
+  // outbox.ts:134 newId).
+  pure def enqueueLines(supply: List[str], q: List[Item], used: Set[str], ls: List[Line]): List[Item] =
+    ls.foldl((q, used), (acc, l) =>
       if (l.kind == "empty") acc
-      else (acc._1.append(itemOf(l, acc._2 + 1)), acc._2 + 1))
+      else if (l.kind == "valid") (acc._1.append({ id: l.id, itype: "event", pay: l.pay }), acc._2)
+      else {
+        val id = freshId(supply, acc._2)
+        (acc._1.append({ id: id, itype: "invalid_line", pay: 0 }), acc._2.union(Set(id)))
+      })._1
 
   // Bun runs one callback at a time (W-S002): no pass of any session is between its read and its commit.
   val noWindow: bool = SESSIONS.forall(s => window.get(s).n == 0)
   // Complete lines past logOffset.
   val available: str -> int = SESSIONS.mapBy(s => events.get(s).length() - logOffset.get(s))
+  // Every id in use: on items, on complete lines and on partial lines, of every session.
+  val usedIds: Set[str] = SESSIONS.fold(Set(), (acc, s) =>
+    acc.union(idsOf(enqueued.get(s))).union(lineIds(events.get(s))).union(lineIds(List(partial.get(s)))))
+  // The line the child writes: a valid event carries a fresh id (the environment assumption), others none.
+  def newLine(s: str, kind: str): Line =
+    { kind: kind, pay: written.get(s) + 1, id: if (kind == "valid") freshId(EVENT_ID_SUPPLY, usedIds) else "" }
 
   // ---- named guards (anchor map operators)
-  // G_open: open(id) (supervisor.ts:116-118); the same test as tail.ts:104 and outbox.ts:106-107.
-  def G_open(s: str): bool = isOpen(state.get(s), terminalSeq.get(s))
+  // G_open: open(id) (supervisor.ts:116-118); the same test as tail.ts:106 and outbox.ts:107-108.
+  def G_open(s: str): bool = isOpen(state.get(s), resultQueued.get(s))
   // G_tailRuns: a pass runs for the session only while its row is 'running': the watch (supervisor.ts:190-191,316)
   // and settle's drainAll (supervisor.ts:378). A 'spawning' row is drained only on the spawn path of settle, before
   // any child published (no line exists then).
@@ -146,8 +172,7 @@ module model {
     childAlive' = SESSIONS.mapBy(_ => true),
     written' = SESSIONS.mapBy(_ => 0),
     logOffset' = SESSIONS.mapBy(_ => 0),
-    lastSeq' = SESSIONS.mapBy(_ => 0),
-    terminalSeq' = SESSIONS.mapBy(_ => 0),
+    resultQueued' = SESSIONS.mapBy(_ => false),
     state' = SESSIONS.mapBy(_ => "running"),
     enqueued' = SESSIONS.mapBy(_ => List()),
     window' = SESSIONS.mapBy(_ => NO_WINDOW),
@@ -173,23 +198,23 @@ module model {
     // S6-U02 R1: a drive loop held at the gate re-reads child.pid every poll and records a published child.
     recorded' = recorded.set(s, recorded.get(s) or G_spawnLoop(s) or (daemonUp and gated.get(s) and G_open(s))),
     events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
-    lastSeq' = lastSeq, terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window,
+    resultQueued' = resultQueued, state' = state, enqueued' = enqueued, window' = window,
     daemonUp' = daemonUp, crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash,
     gated' = gated.set(s, gated.get(s) and not(daemonUp and G_open(s))), confirmed' = confirmed, released' = released,
   }
 
   // One writeSync of a whole line (session-child.ts:79), after the log was opened (session-child.ts:74). `shape` picks
-  // the line's bytes (shapesOf); the state keeps only the kind.
+  // the line's bytes (shapesOf); the state keeps the kind and the id a valid line carries (newLine).
   action env_appendLine(s: str, kind: str, shape: str): bool = all {
     shapesOf(kind).contains(shape),
     childAlive.get(s),
     published.get(s),
     partial.get(s).kind == "none",
     written.get(s) < MAX_LINES,
-    events' = events.setBy(s, ls => ls.append({ kind: kind, pay: written.get(s) + 1 })),
+    events' = events.setBy(s, ls => ls.append(newLine(s, kind))),
     written' = written.setBy(s, w => w + 1),
-    partial' = partial, childAlive' = childAlive, logOffset' = logOffset, lastSeq' = lastSeq,
-    terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
+    partial' = partial, childAlive' = childAlive, logOffset' = logOffset,
+    resultQueued' = resultQueued, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
     crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash,
     recorded' = recorded, published' = published, gated' = gated, confirmed' = confirmed, released' = released,
   }
@@ -201,10 +226,10 @@ module model {
     published.get(s),
     partial.get(s).kind == "none",
     written.get(s) < MAX_LINES,
-    partial' = partial.set(s, { kind: kind, pay: written.get(s) + 1 }),
+    partial' = partial.set(s, newLine(s, kind)),
     written' = written.setBy(s, w => w + 1),
-    events' = events, childAlive' = childAlive, logOffset' = logOffset, lastSeq' = lastSeq,
-    terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
+    events' = events, childAlive' = childAlive, logOffset' = logOffset,
+    resultQueued' = resultQueued, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
     crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash,
     recorded' = recorded, published' = published, gated' = gated, confirmed' = confirmed, released' = released,
   }
@@ -215,8 +240,8 @@ module model {
     partial.get(s).kind != "none",
     events' = events.setBy(s, ls => ls.append(partial.get(s))),
     partial' = partial.set(s, NO_LINE),
-    written' = written, childAlive' = childAlive, logOffset' = logOffset, lastSeq' = lastSeq,
-    terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
+    written' = written, childAlive' = childAlive, logOffset' = logOffset,
+    resultQueued' = resultQueued, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
     crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash,
     recorded' = recorded, published' = published, gated' = gated, confirmed' = confirmed, released' = released,
   }
@@ -226,8 +251,8 @@ module model {
   action env_childExit(s: str): bool = all {
     childAlive.get(s),
     childAlive' = childAlive.set(s, false),
-    events' = events, partial' = partial, written' = written, logOffset' = logOffset, lastSeq' = lastSeq,
-    terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
+    events' = events, partial' = partial, written' = written, logOffset' = logOffset,
+    resultQueued' = resultQueued, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
     crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash,
     recorded' = recorded, published' = published, gated' = gated, confirmed' = confirmed, released' = released,
   }
@@ -246,7 +271,7 @@ module model {
     crashes' = crashes + 1,
     pendingAtCrash' = available,
     events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
-    lastSeq' = lastSeq, terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, interrupts' = interrupts,
+    resultQueued' = resultQueued, state' = state, enqueued' = enqueued, interrupts' = interrupts,
     recorded' = recorded, published' = published,
   }
 
@@ -261,7 +286,7 @@ module model {
     state' = state.set(s, "interrupted"),
     interrupts' = interrupts + 1,
     events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
-    lastSeq' = lastSeq, terminalSeq' = terminalSeq, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
+    resultQueued' = resultQueued, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
     crashes' = crashes, pendingAtCrash' = pendingAtCrash,
     recorded' = recorded, published' = published, gated' = gated, confirmed' = confirmed, released' = released,
   }
@@ -280,21 +305,22 @@ module model {
     gated' = SESSIONS.mapBy(_ => false),
     recorded' = SESSIONS.mapBy(s => recorded.get(s) or (gated.get(s) and G_open(s) and published.get(s))),
     childAlive' = SESSIONS.mapBy(s => childAlive.get(s) or (gated.get(s) and G_open(s) and not(published.get(s)))),
-    events' = events, partial' = partial, written' = written, logOffset' = logOffset, lastSeq' = lastSeq,
-    terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
+    events' = events, partial' = partial, written' = written, logOffset' = logOffset,
+    resultQueued' = resultQueued, state' = state, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
     crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash, published' = published,
   }
 
-  // ---- environment: the control plane acks the result (an ack frame, transport.ts:412, or a hello_ok cursor,
-  // transport.ts:286): outbox.ack closes a non-final row whose result the ack covers (outbox.ts:174,178).
+  // ---- environment: the control plane acks the result by its id (an ack frame, transport.ts:425, or
+  // hello_ok.stored, transport.ts:286): outbox.ack closes a non-final row when the acked ids include its result row
+  // (outbox.ts:176-186).
   action env_ackResult(s: str): bool = all {
     daemonUp,
     noWindow,
-    terminalSeq.get(s) != 0,
+    resultQueued.get(s),
     not(isFinal(state.get(s))),
     state' = state.set(s, "closed"),
     events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
-    lastSeq' = lastSeq, terminalSeq' = terminalSeq, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
+    resultQueued' = resultQueued, enqueued' = enqueued, window' = window, daemonUp' = daemonUp,
     crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash,
     recorded' = recorded, published' = published, gated' = gated, confirmed' = confirmed, released' = released,
   }
@@ -313,36 +339,35 @@ module model {
     n <= available.get(s),
     window' = window.set(s, { from: logOffset.get(s), n: n, seen: events.get(s).length() }),
     events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
-    lastSeq' = lastSeq, terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, daemonUp' = daemonUp,
+    resultQueued' = resultQueued, state' = state, enqueued' = enqueued, daemonUp' = daemonUp,
     crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash,
     recorded' = recorded, published' = published, gated' = gated, confirmed' = confirmed, released' = released,
   }
 
-  // The pass's IMMEDIATE transaction (tail.ts:163-189): each non-empty line through enqueueIn, which re-reads the row
-  // and refuses a closed one (outbox.ts:104-107), and log_offset = the offset read + the bytes cut, together.
+  // The pass's IMMEDIATE transaction (tail.ts:165-191): each non-empty line through enqueueIn, which re-reads the row
+  // and refuses a closed one (outbox.ts:105-108), and log_offset = the offset read + the bytes cut, together.
   action engine_tailCommit(s: str): bool = all {
     daemonUp,
     window.get(s).n > 0,
     G_open(s),
     val w = window.get(s)
-    val r = enqueueLines(enqueued.get(s), lastSeq.get(s), events.get(s).slice(w.from, w.from + w.n))
     all {
-      enqueued' = enqueued.set(s, r._1),
-      lastSeq' = lastSeq.set(s, r._2),
+      enqueued' = enqueued.set(s, enqueueLines(EVENT_ID_SUPPLY, enqueued.get(s), usedIds,
+                                               events.get(s).slice(w.from, w.from + w.n))),
       logOffset' = logOffset.set(s, w.from + w.n),
       window' = window.set(s, NO_WINDOW),
     },
-    events' = events, partial' = partial, childAlive' = childAlive, written' = written, terminalSeq' = terminalSeq,
+    events' = events, partial' = partial, childAlive' = childAlive, written' = written, resultQueued' = resultQueued,
     state' = state, daemonUp' = daemonUp, crashes' = crashes, interrupts' = interrupts,
     pendingAtCrash' = pendingAtCrash, recorded' = recorded, published' = published, gated' = gated,
     confirmed' = confirmed, released' = released,
   }
 
-  // settleOnce (supervisor.ts:375-407): drainAll (supervisor.ts:378) enqueues every complete line past logOffset
-  // (tail.ts:200-207, each through enqueueIn as in engine_tailCommit) and moves logOffset past them; a partial last
-  // line stays (tail.ts:157); then enqueueResult (outbox.ts:153-161) inserts the result item with terminal_seq and
-  // state settled in one transaction. enqueueIn refuses a row that went final or has its result meanwhile
-  // (outbox.ts:106-107, settle returns at supervisor.ts:366). The steps between drainAll and the transaction
+  // settleOnce (supervisor.ts:375-407): drainAll (supervisor.ts:381) enqueues every complete line past logOffset
+  // (tail.ts:202-210, each through enqueueIn as in engine_tailCommit) and moves logOffset past them; a partial last
+  // line stays (tail.ts:159); then enqueueResult (outbox.ts:158-166) inserts the result item with a fresh id,
+  // result_queued and state settled in one transaction. enqueueIn refuses a row that went final or has its result
+  // meanwhile (outbox.ts:107-108, settle returns at supervisor.ts:369). The steps between drainAll and the transaction
   // (readResult, endGroup, checkpoint) write nothing U2a owns; the drain's transactions and the result are merged
   // into one step (the leader is dead, so no line is appended meanwhile; a crash inside replays from recover).
   action engine_settle(s: str): bool = all {
@@ -352,12 +377,10 @@ module model {
     G_leaderGone(s),
     G_settlePath(s),
     val total = events.get(s).length()
-    val r = enqueueLines(enqueued.get(s), lastSeq.get(s), events.get(s).slice(logOffset.get(s), total))
-    val seq = r._2 + 1
+    val q = enqueueLines(EVENT_ID_SUPPLY, enqueued.get(s), usedIds, events.get(s).slice(logOffset.get(s), total))
     all {
-      enqueued' = enqueued.set(s, r._1.append({ seq: seq, itype: "result", pay: 0 })),
-      lastSeq' = lastSeq.set(s, seq),
-      terminalSeq' = terminalSeq.set(s, seq),
+      enqueued' = enqueued.set(s, q.append({ id: freshId(EVENT_ID_SUPPLY, usedIds.union(idsOf(q))), itype: "result", pay: 0 })),
+      resultQueued' = resultQueued.set(s, true),
       state' = state.set(s, "settled"),
       logOffset' = logOffset.set(s, total),
     },
@@ -376,7 +399,7 @@ module model {
     G_open(s),
     G_tailIdle(s),
     events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
-    lastSeq' = lastSeq, terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window,
+    resultQueued' = resultQueued, state' = state, enqueued' = enqueued, window' = window,
     daemonUp' = daemonUp, crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash,
     recorded' = recorded, published' = published, gated' = gated, confirmed' = confirmed, released' = released,
   }
@@ -392,7 +415,7 @@ module model {
     confirmed' = false,
     released' = released,
     events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
-    lastSeq' = lastSeq, terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window,
+    resultQueued' = resultQueued, state' = state, enqueued' = enqueued, window' = window,
     crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash, published' = published,
   }
 
@@ -400,7 +423,7 @@ module model {
   // (supervisor.ts:322-323), or time passing with every party waiting. A stuck state shows as idle steps only.
   action idle: bool = all {
     events' = events, partial' = partial, childAlive' = childAlive, written' = written, logOffset' = logOffset,
-    lastSeq' = lastSeq, terminalSeq' = terminalSeq, state' = state, enqueued' = enqueued, window' = window,
+    resultQueued' = resultQueued, state' = state, enqueued' = enqueued, window' = window,
     daemonUp' = daemonUp, crashes' = crashes, interrupts' = interrupts, pendingAtCrash' = pendingAtCrash,
     recorded' = recorded, published' = published, gated' = gated, confirmed' = confirmed, released' = released,
   }
@@ -466,9 +489,9 @@ module model {
     not(isFinal(state.get(s))),
   }).size() >= 2
   // settle on the spawn path: the child exited without publishing (supervisor.ts:293-301).
-  val wSettleSpawnPath: bool = SESSIONS.exists(s => terminalSeq.get(s) != 0 and not(published.get(s)))
+  val wSettleSpawnPath: bool = SESSIONS.exists(s => resultQueued.get(s) and not(published.get(s)))
   // outbox.interrupt of a settled row (hello_ok without the lease, transport.ts:290).
-  val wInterruptSettled: bool = SESSIONS.exists(s => state.get(s) == "interrupted" and terminalSeq.get(s) != 0)
+  val wInterruptSettled: bool = SESSIONS.exists(s => state.get(s) == "interrupted" and resultQueued.get(s))
   // outbox.interrupt of a row still 'spawning'.
   val wInterruptSpawning: bool = SESSIONS.exists(s => state.get(s) == "interrupted" and not(recorded.get(s)))
   // the control plane's ack closed a settled row.

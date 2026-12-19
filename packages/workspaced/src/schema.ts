@@ -29,7 +29,7 @@ export const sessions = sqliteTable(
     state: text({ enum: SESSION_STATE }).notNull().default("claimed"),
     /** {driver, path, branch, repoPath, baseSha, baseRef}; null until prepared, and when preparation failed permanently. */
     workspace: text({ mode: "json" }).$type<{ [key: string]: Json }>(),
-    /** True once the control plane accepted `session_open` (or reported a cursor for the session). */
+    /** True once the control plane accepted `session_open` (or listed the session in `hello_ok.stored`). */
     opened: integer({ mode: "boolean" }).notNull().default(false),
     // The child's identity, null until it publishes it. `pid_start` is /proc/<pid>/stat field 22.
     pid: integer(),
@@ -39,11 +39,8 @@ export const sessions = sqliteTable(
     dir: text().notNull(),
     /** Bytes of events.jsonl already enqueued. Advanced in the transaction that enqueues. */
     logOffset: integer().notNull().default(0),
-    /** The last seq assigned by `enqueue`. */
-    lastSeq: integer().notNull().default(0),
     /** Set, with the state `settled`, in the transaction that queues the result. Nothing is enqueued after it. */
-    terminalSeq: integer(),
-    ackedSeq: integer().notNull().default(0),
+    resultQueued: integer({ mode: "boolean" }).notNull().default(false),
     createdAt: integer().notNull(),
     updatedAt: integer().notNull(),
   },
@@ -54,6 +51,10 @@ export const sessions = sqliteTable(
   ],
 );
 
+/**
+ * Events not yet acknowledged by the control plane. Unique by the event id (UUID v7, made where the event is made);
+ * emit order is insertion order (SQLite rowid), never the id.
+ */
 export const outbox = sqliteTable(
   "outbox",
   {
@@ -61,11 +62,9 @@ export const outbox = sqliteTable(
     sessionId: text()
       .notNull()
       .references(() => sessions.id),
-    /** Per-session sequence assigned by `enqueue`. Order by `seq`, never by `id`. */
-    seq: integer().notNull(),
     type: text().notNull(),
     ts: text().notNull(),
     payload: text({ mode: "json" }).notNull().$type<Json>(),
   },
-  (t) => [uniqueIndex("outbox_session_seq").on(t.sessionId, t.seq)],
+  (t) => [index("outbox_session").on(t.sessionId)],
 );

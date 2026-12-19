@@ -7,19 +7,21 @@
 // variable is unchanged. Anything else is refused, so a step is never named by guess. The chosen queue is added as the
 // pick `dir` ("toCp" or "toW"), which the driver needs and the model leaves unrecorded. States are not edited.
 
-type Raw = Record<string, unknown>;
-export type Itf = { vars: string[]; states: Raw[]; [k: string]: unknown };
+import type { Json } from "../../../../packages/protocol/src/json.ts";
 
-const canon = (v: unknown): string => JSON.stringify(v);
-const big = (v: unknown): number => Number((v as { "#bigint": string })["#bigint"]);
+type Raw = { [k: string]: Json };
+export type Itf = { vars: string[]; states: Raw[]; [k: string]: Json };
+
+const canon = (v: Json | undefined): string => JSON.stringify(v);
+const big = (v: Json | undefined): number => Number((v as { "#bigint": string })["#bigint"]);
 
 export function relabel(trace: Itf, prefix: string): { trace: Itf; named: number } {
   let named = 0;
   const states = trace.states.map((st, i) => {
     if (i === 0 || st["mbt::actionTaken"] !== "") return st;
     const prev = trace.states[i - 1] as Raw;
-    const net0 = prev[`${prefix}net`] as { toCp: unknown[]; toW: unknown[] };
-    const net1 = st[`${prefix}net`] as { toCp: unknown[]; toW: unknown[] };
+    const net0 = prev[`${prefix}net`] as { toCp: Json[]; toW: Json[] };
+    const net1 = st[`${prefix}net`] as { toCp: Json[]; toW: Json[] };
     const loss0 = big((prev[`${prefix}env`] as Raw).loss);
     const loss1 = big((st[`${prefix}env`] as Raw).loss);
     for (const v of trace.vars) {
@@ -36,7 +38,7 @@ export function relabel(trace: Itf, prefix: string): { trace: Itf; named: number
       const a = net0[dir];
       const b = net1[dir];
       if (a.length > 0 && canon(a.slice(1)) === canon(b)) cands.push({ action: "env_lose", dir });
-      if (a.length > 0 && canon([a[0], ...a]) === canon(b)) cands.push({ action: "env_repeat", dir });
+      if (a.length > 0 && canon([...a.slice(0, 1), ...a]) === canon(b)) cands.push({ action: "env_repeat", dir });
     }
     if (cands.length !== 1) throw new Error(`anonymous step ${i}: ${cands.length} readings`);
     const c = cands[0] as { action: string; dir: string };

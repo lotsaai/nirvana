@@ -106,10 +106,11 @@ const ofType = <T extends AgentEvent["type"]>(evs: AgentEventEnvelope[], t: T) =
 /** Contract checks that apply to every run. */
 function expectWellFormed(evs: AgentEventEnvelope[], result: ResultEnvelope) {
   expect(evs.length).toBeGreaterThan(0);
-  evs.forEach((e, i) => {
-    expect(e.seq).toBe(i + 1);
+  evs.forEach((e) => {
+    expect(e.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
     expect(new Date(e.ts).toISOString()).toBe(e.ts);
   });
+  expect(new Set(evs.map((e) => e.id)).size).toBe(evs.length);
   expect(evs.filter((e) => e.event.type === "settled")).toHaveLength(1);
   expect(lastEvent(evs).type).toBe("settled");
   expect(eventOf(evs, "settled").status).toBe(result.status);

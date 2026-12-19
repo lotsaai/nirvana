@@ -5,7 +5,9 @@
 // the child has started lines: every step is a step of the model's `step`, so every trace is a trace of the model.
 module campaign {
   import props(SESSIONS = Set("s1"), MAX_LINES = 3, PER_TX = 2, MAX_CRASHES = 2, MAX_INTERRUPTS = 1,
-               CHILD_EMPTY_LINES = true).* from "./props"
+               CHILD_EMPTY_LINES = true,
+               // event ids, enough for every item: 1 session x (MAX_LINES 3 + 1 result), as the frozen instance
+               EVENT_ID_SUPPLY = List("e1", "e2", "e3", "e4")).* from "./props"
 
   action campaignStep = {
     nondet s = SESSIONS.oneOf()

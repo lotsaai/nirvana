@@ -17,7 +17,8 @@ export type FailReason =
   | "conflict"
   | "no_such_session"
   | "bad_terminal"
-  | "bad_request";
+  | "bad_request"
+  | "bad_frame";
 
 /** Expected outcomes are values, never exceptions. */
 export type Fail = { ok: false; reason: FailReason; detail?: string };

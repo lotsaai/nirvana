@@ -1,6 +1,7 @@
 // Properties of U2a (clauses C9-C11 of verification/core/s2/CLAUSES.tsv, C9 as reworded to "complete non-empty
 // line"), over the observable state listed in OBSERVABLE.tsv. The model is imported unchanged; S3's code-anchored
-// model declares the same names.
+// model declares the same names. Repaired by R2-U02 (ROLLBACK-S8-S2-seq.md): C9 and C10 are stated over list
+// positions of the outbox and event ids compared with == only; no integer seq.
 module props {
   import model.* from "./model"
   export model.*
@@ -21,57 +22,61 @@ module props {
   def lineCount(s: str): int = nonEmpty(events.get(s)).length()
 
   // ---- C9 (Conservation, safety): every complete non-empty line becomes exactly one outbox item, in file order,
-  // with consecutive seq values, across daemon crashes at any step. Safety reading: the line items are, position by
-  // position, the items of the first complete non-empty lines of the file (no line twice, none skipped, none
-  // reordered, nothing that is not such a line), their seq values are 1, 2, 3, ..., and once the result is queued
-  // (no item can follow it) every complete non-empty line in the file has its item. The "eventually" half is C11.
+  // across daemon crashes at any step. Safety reading: the line items are, position by position (emit order), the
+  // items of the first complete non-empty lines of the file (no line twice, none skipped, none reordered, nothing
+  // that is not such a line); every item of the session carries its own event id (no two items share one, so each
+  // line's item is stored at most once by id); and once the result is queued (no item can follow it) every complete
+  // non-empty line in the file has its item. The "eventually" half is C11.
   val C9EveryLineOnce: bool = SESSIONS.forall(s => {
     val ls = nonEmpty(events.get(s))
-    val items = lineItems(enqueued.get(s))
+    val q = enqueued.get(s)
+    val items = lineItems(q)
     and {
       items.length() <= ls.length(),
       items.indices().forall(i => and {
         items[i].itype == expectedType(ls[i]),
         items[i].pay == expectedPay(ls[i]),
-        items[i].seq == i + 1,
       }),
-      hasResult(enqueued.get(s)) implies items.length() == ls.length(),
+      q.indices().forall(i => q.indices().forall(j => q[i].id == q[j].id implies i == j)),
+      hasResult(q) implies items.length() == ls.length(),
     }
   })
 
-  // ---- C10 (Integrity, safety): no item is enqueued after the result item, and the result item has the
-  // session's highest seq: every result item is the last row inserted for the session, and its seq is the
-  // session's last_seq and no smaller than any item's seq.
+  // ---- C10 (Integrity, safety): no item is enqueued after the result item, and the result is the last item:
+  // every result item sits at the last position of the session's outbox (so there is at most one), and the
+  // session row says a result is queued exactly when the outbox holds one.
   val C10NothingAfterResult: bool = SESSIONS.forall(s => {
     val q = enqueued.get(s)
-    q.indices().forall(i => q[i].itype == "result" implies and {
-      i == q.length() - 1,
-      q[i].seq == lastSeq.get(s),
-      q.indices().forall(j => q[j].seq <= q[i].seq),
-    })
+    and {
+      q.indices().forall(i => q[i].itype == "result" implies i == q.length() - 1),
+      resultQueued.get(s) == hasResult(q),
+    }
   })
 
-  // ---- C11 (Progress, liveness): while the daemon runs and the session is not final, every complete line
-  // appended to events.jsonl is eventually enqueued. Read over complete non-empty lines, as C9 now is: an empty
-  // line becomes no item (NOTES.md Q1). Fairness only for the daemon's own steps (engine actions); the child's
-  // appends, crashes and interrupts are environment actions without fairness and with a finite budget.
+  // ---- C11 (Progress, liveness), as reworded by the owner (RULINGS-2026-12-18-C11.md): once the daemon has heard
+  // from the control plane after a restart (hello_ok, observable `confirmed`), every complete non-empty line
+  // appended while the session is not final is eventually enqueued. Read over complete non-empty lines, as C9 now
+  // is: an empty line becomes no item (NOTES.md Q1). The conclusion excuses a final session, a daemon that is down
+  // and a daemon that has not been confirmed since it last started. Fairness only for the daemon's own steps
+  // (engine actions); the child's appends, crashes, interrupts and hello_ok are environment actions without
+  // fairness and with a finite budget (hello_ok: at most one per daemon life).
   temporal engineFair: bool = and {
     SESSIONS.forall(s => 1.to(PER_TX).exists(n => tailRead(s, n)).weakFair(
-      (events, partial, childAlive, written, logOffset, lastSeq, terminalSeq, state, enqueued, window, daemonUp,
-       crashes, interrupts, pendingAtCrash))),
+      (events, partial, childAlive, written, logOffset, resultQueued, state, enqueued, window, daemonUp,
+       crashes, interrupts, pendingAtCrash, confirmed))),
     SESSIONS.forall(s => tailCommit(s).weakFair(
-      (events, partial, childAlive, written, logOffset, lastSeq, terminalSeq, state, enqueued, window, daemonUp,
-       crashes, interrupts, pendingAtCrash))),
+      (events, partial, childAlive, written, logOffset, resultQueued, state, enqueued, window, daemonUp,
+       crashes, interrupts, pendingAtCrash, confirmed))),
     SESSIONS.forall(s => settle(s).weakFair(
-      (events, partial, childAlive, written, logOffset, lastSeq, terminalSeq, state, enqueued, window, daemonUp,
-       crashes, interrupts, pendingAtCrash))),
+      (events, partial, childAlive, written, logOffset, resultQueued, state, enqueued, window, daemonUp,
+       crashes, interrupts, pendingAtCrash, confirmed))),
     restart.weakFair(
-      (events, partial, childAlive, written, logOffset, lastSeq, terminalSeq, state, enqueued, window, daemonUp,
-       crashes, interrupts, pendingAtCrash)),
+      (events, partial, childAlive, written, logOffset, resultQueued, state, enqueued, window, daemonUp,
+       crashes, interrupts, pendingAtCrash, confirmed)),
   }
   temporal C11EventuallyEnqueued: bool = engineFair implies SESSIONS.forall(s => 0.to(MAX_LINES - 1).forall(i =>
     always(lineCount(s) > i implies
-      eventually(lineItemCount(s) > i or isFinal(state.get(s)) or not(daemonUp)))))
+      eventually(lineItemCount(s) > i or isFinal(state.get(s)) or not(daemonUp) or not(confirmed)))))
 
   // ---- witnesses (observations; each must be reached by the unaltered model)
   // C9: the daemon crashed after a tail transaction enqueued items while complete lines past the recorded offset
@@ -113,4 +118,7 @@ module props {
     logOffset.get(s) == events.get(s).length(),
     not(isFinal(state.get(s))),
   })
+  // C11 (amended): the same, after the daemon restarted and heard hello_ok again: the excuse `not(confirmed)` does
+  // not cover every run where lines were pending at a crash.
+  val wConfirmedPendingEnqueued: bool = wPendingAtCrashEnqueued and confirmed and crashes > 0
 }

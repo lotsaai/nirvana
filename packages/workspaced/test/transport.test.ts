@@ -19,6 +19,12 @@ function start(o: Partial<Parameters<typeof makeDaemon>[0]> = {}, cp = new FakeC
 const ready = (d: Daemon) => waitFor(() => d.transport.isReady(), "the transport to be ready");
 const outboxCount = (d: Daemon, id: string) => d.outbox.count(id);
 const sessionOf = (d: Daemon, id: string) => must(d.store.get(id), "the session");
+/** The `i` payload field of each event the fake control plane stored for a session, in storage order. */
+const stored = (cp: FakeCp, id: string) =>
+  must(cp.events.get(id), "the session's events").map((e) =>
+    e.payload !== null && typeof e.payload === "object" && !Array.isArray(e.payload) ? e.payload.i : null,
+  );
+const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
 /** A local session whose lease the server also reports as live. */
 function live(cp: FakeCp, d: Daemon, over: Parameters<Daemon["seed"]>[0] = {}) {
   const s = d.seed(over);
@@ -50,7 +56,7 @@ test("hello carries the config and the live local sessions; no frame of the daem
     tags: ["gpu"],
     capacity: { slots: 2 },
     runners: ["claude"],
-    sessions: [a.id],
+    sessions: [{ session_id: a.id, unacked: [] }],
   });
   expect(cp.invalid).toEqual([]);
 });
@@ -213,7 +219,7 @@ test("a session whose result is queued still holds its slot, so every unresolved
   expect(d.store.forTask(next)).toEqual([]);
 });
 
-// ---- session_open, pumping, cursors
+// ---- session_open, pumping, stored ids
 
 test("#6 pumping starts only after session_open succeeded; a refused open is never pumped", async () => {
   const { cp, d } = start();
@@ -230,7 +236,7 @@ test("#6 pumping starts only after session_open succeeded; a refused open is nev
   await waitFor(() => cp.of("heartbeat").length > hbs + 1, "later heartbeats");
   expect(cp.batches()).toEqual([]);
   cp.releaseOpens();
-  await waitFor(() => sessionOf(d, s.id).ackedSeq === 3, "the events to be acked");
+  await waitFor(() => outboxCount(d, s.id) === 0, "the events to be acked");
   expect(sessionOf(d, s.id).opened).toBe(true);
   const order = cp.frames.map((f) => f.t).filter((t) => t === "session_open" || t === "session_events");
   expect(order[0]).toBe("session_open");
@@ -257,18 +263,39 @@ test("a session still preparing is not opened", async () => {
   expect(cp.of("session_open")).toEqual([]);
 });
 
-test("hello cursors are the truth: rows <= cursor are deleted with acked_seq, and sending resumes after it", async () => {
+test("hello_ok.stored is the truth: exactly the stored ids are deleted, and sending resumes with the rest in order", async () => {
   const { cp, d } = start();
   const s = live(cp, d, { state: "running", opened: true });
-  for (let i = 1; i <= 10; i++) d.outbox.enqueue(s.id, "e", { i });
-  cp.cursors.set(s.id, 6);
+  const ids = Array.from({ length: 10 }, (_, k) => d.outbox.enqueue(s.id, "e", { i: k + 1 }));
+  cp.known.add(s.id);
+  cp.events.set(
+    s.id,
+    ids.slice(0, 6).map((id, k) => ({ id, type: "e", payload: { i: k + 1 } })),
+  );
   cp.leases = [{ lease_id: s.leaseId, task_id: s.taskId, session_id: s.id, expires_at: Date.now() + 30_000, task: cp.taskSpec(s.taskId) }];
   d.transport.start();
-  await waitFor(() => sessionOf(d, s.id).ackedSeq === 10, "all events acked");
+  await waitFor(() => outboxCount(d, s.id) === 0, "all events acked");
+  expect(
+    must(
+      cp.frames.find((f) => f.t === "hello"),
+      "the hello",
+    ).sessions,
+  ).toEqual([{ session_id: s.id, unacked: ids }]);
   const first = must(cp.batches(s.id)[0], "the first batch");
-  expect(must((first.events as { seq: number }[])[0], "the first event").seq).toBe(7);
-  expect(outboxCount(d, s.id)).toBe(0);
-  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.seq)).toEqual([7, 8, 9, 10]);
+  expect(must((first.events as { id: string }[])[0], "the first event").id).toBe(must(ids[6], "the seventh id"));
+  expect(stored(cp, s.id)).toEqual(range(10));
+});
+
+test("a lost ack: the resent events are skipped by the server and acked; each is stored once", async () => {
+  const { cp, d } = start({ timing: { stallMs: 80 } });
+  const s = live(cp, d, { state: "running", opened: true });
+  for (let i = 1; i <= 3; i++) d.outbox.enqueue(s.id, "e", { i });
+  cp.dropAcks = 1;
+  d.transport.start();
+  await waitFor(() => outboxCount(d, s.id) === 0, "the resent events acked");
+  expect(cp.batches(s.id).length).toBeGreaterThanOrEqual(2);
+  expect(cp.batches(s.id)[1]?.events).toEqual(cp.batches(s.id)[0]?.events); // the same ids, sent again
+  expect(stored(cp, s.id)).toEqual(range(3));
 });
 
 test("batching: at most 100 events and 512 KiB per frame, at most 500 in flight; every event arrives once, in order", async () => {
@@ -279,11 +306,11 @@ test("batching: at most 100 events and 512 KiB per frame, at most 500 in flight;
   // 1,200 small ones for the count limit and the in-flight cap
   for (let i = 301; i <= 1500; i++) d.outbox.enqueue(s.id, "e", { i });
   d.transport.start();
-  await waitFor(() => sessionOf(d, s.id).ackedSeq === 1500, "1500 events acked");
+  await waitFor(() => outboxCount(d, s.id) === 0, "1500 events acked");
   const sizes = cp.batches(s.id).map((f) => JSON.stringify(f).length);
   expect(Math.max(...sizes)).toBeLessThanOrEqual(512 * 1024 + 300);
   expect(Math.max(...cp.batches(s.id).map((f) => eventCount(f)))).toBeLessThanOrEqual(100);
-  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.seq)).toEqual(Array.from({ length: 1500 }, (_, i) => i + 1));
+  expect(stored(cp, s.id)).toEqual(range(1500));
   expect(cp.invalid).toEqual([]);
 });
 
@@ -306,10 +333,10 @@ test("#6 the stalled window: a batch the server swallowed (connection up, heartb
   const { cp, d } = start({ timing: { stallMs: 80 } });
   const s = live(cp, d, { state: "running", opened: true });
   for (let i = 1; i <= 450; i++) d.outbox.enqueue(s.id, "e", { i });
-  cp.dropBatches = 1; // the first 100-event batch vanishes: later batches arrive as a gap and are not taken
+  cp.dropBatches = 1; // the first 100-event batch vanishes: later batches are stored after the ones that follow it
   d.transport.start();
-  await waitFor(() => sessionOf(d, s.id).ackedSeq === 450, "all 450 events acked despite the lost batch");
-  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.seq)).toEqual(Array.from({ length: 450 }, (_, i) => i + 1));
+  await waitFor(() => outboxCount(d, s.id) === 0, "all 450 events acked despite the lost batch");
+  expect([...stored(cp, s.id)].sort((a, b) => Number(a) - Number(b))).toEqual(range(450));
   expect(d.logs.some((l) => l.startsWith("stall:"))).toBe(true);
   expect(cp.of("hello")).toHaveLength(1); // no reconnect was needed
 });
@@ -332,9 +359,9 @@ test("#6 a send that throws rewinds `sent` to `acked`; the events still arrive",
   const s = live(cp, d, { state: "running", opened: true });
   for (let i = 1; i <= 250; i++) d.outbox.enqueue(s.id, "e", { i });
   d.transport.start();
-  await waitFor(() => sessionOf(d, s.id).ackedSeq === 250, "all events acked after a throwing send");
+  await waitFor(() => outboxCount(d, s.id) === 0, "all events acked after a throwing send");
   expect(throws).toBe(0);
-  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.seq)).toEqual(Array.from({ length: 250 }, (_, i) => i + 1));
+  expect(stored(cp, s.id)).toEqual(range(250));
 });
 
 test("#6 several batches in flight for a session the server lost: the later no_such_session nacks do not block the reopened session", async () => {
@@ -343,9 +370,9 @@ test("#6 several batches in flight for a session the server lost: the later no_s
   for (let i = 1; i <= 450; i++) d.outbox.enqueue(s.id, "e", { i }); // five batches go out back to back
   cp.forget.add(s.id);
   d.transport.start();
-  await waitFor(() => sessionOf(d, s.id).ackedSeq === 450, "all events acked after the reopen");
+  await waitFor(() => outboxCount(d, s.id) === 0, "all events acked after the reopen");
   expect(cp.of("session_open")).toHaveLength(1);
-  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.seq)).toEqual(Array.from({ length: 450 }, (_, i) => i + 1));
+  expect(stored(cp, s.id)).toEqual(range(450));
   expect(d.logs.some((l) => l.includes("holding it"))).toBe(false);
 });
 
@@ -355,10 +382,10 @@ test("events enqueued while connected are pumped at once, without waiting for a 
   d.transport.start();
   await ready(d);
   d.outbox.enqueue(s.id, "e", {});
-  await waitFor(() => sessionOf(d, s.id).ackedSeq === 1, "the event to be acked");
+  await waitFor(() => outboxCount(d, s.id) === 0, "the event to be acked");
   logLine(s.dir, "from-the-log", { x: 1 });
   d.tail.drain(s.id);
-  await waitFor(() => sessionOf(d, s.id).ackedSeq === 2, "the tailed event to be acked");
+  await waitFor(() => outboxCount(d, s.id) === 0 && cp.events.get(s.id)?.length === 2, "the tailed event to be acked");
   expect(must(cp.events.get(s.id), "the session's events").map((e) => e.type)).toEqual(["e", "from-the-log"]);
 });
 
@@ -424,37 +451,43 @@ test("#7 a stale nack interrupts a session without a result", async () => {
   expect(hooked).toEqual([s.id]);
 });
 
-test("#7 a session with a result queued ignores a stale nack: it is not interrupted, and one reconnect lets the cursor decide", async () => {
+test("#7 a session with a result queued ignores a stale nack: it is not interrupted, and one reconnect lets hello_ok.stored decide", async () => {
   const hooked: string[] = [];
   const { cp, d } = start({ hooks: { onInterrupt: (r) => void hooked.push(r.id) } });
   const s = d.seed({ state: "running", opened: true });
-  d.outbox.enqueueResult(s.id, { status: "completed" });
+  const result = d.outbox.enqueueResult(s.id, { status: "completed" });
   cp.leases = [{ lease_id: s.leaseId, task_id: s.taskId, session_id: s.id, expires_at: Date.now() + 30_000, task: cp.taskSpec(s.taskId) }];
   cp.nackWith = "stale_lease";
   d.transport.start();
   await waitFor(() => cp.of("hello").length >= 2 && d.transport.isReady(), "the reconciling reconnect");
   expect(sessionOf(d, s.id).state).toBe("settled");
-  // the result was in after all (the CP's cursor says so): closed, never interrupted
-  cp.cursors.set(s.id, 1);
+  // the result was in after all (hello_ok.stored names it): closed, never interrupted
+  cp.known.add(s.id);
+  cp.events.set(s.id, [{ id: result, type: "result", payload: { status: "completed" } }]);
   cp.nackWith = null;
   cp.leases = [];
   cp.dropConnections();
-  await waitFor(() => sessionOf(d, s.id).state === "closed", "closed by the cursor");
+  await waitFor(() => sessionOf(d, s.id).state === "closed", "closed by hello_ok.stored");
   expect(hooked).toEqual([]);
   expect(outboxCount(d, s.id)).toBe(0);
 });
 
-test("#7 hello reconciliation: result in (cursor >= terminal_seq) => closed even though the lease is gone; result not in and lease gone => interrupted", async () => {
+test("#7 hello reconciliation: result stored => closed even though the lease is gone; result not stored and lease gone => interrupted", async () => {
   const hooked: string[] = [];
   const { cp, d } = start({ hooks: { onInterrupt: (r) => void hooked.push(r.id) } });
   const closedS = d.seed({ state: "running", opened: true });
-  d.outbox.enqueue(closedS.id, "e", {});
-  d.outbox.enqueueResult(closedS.id, { status: "completed" }); // terminal_seq 2; the CP committed it, the ack was lost
-  cp.cursors.set(closedS.id, 2);
+  const e1 = d.outbox.enqueue(closedS.id, "e", {});
+  const r1 = d.outbox.enqueueResult(closedS.id, { status: "completed" }); // the CP committed both, the ack was lost
+  cp.known.add(closedS.id);
+  cp.events.set(closedS.id, [
+    { id: e1, type: "e", payload: {} },
+    { id: r1, type: "result", payload: { status: "completed" } },
+  ]);
   const lostResult = d.seed({ state: "running", opened: true });
-  d.outbox.enqueue(lostResult.id, "e", {});
+  const e2 = d.outbox.enqueue(lostResult.id, "e", {});
   d.outbox.enqueueResult(lostResult.id, { status: "completed" });
-  cp.cursors.set(lostResult.id, 1); // the lease was released without our result (swept)
+  cp.known.add(lostResult.id);
+  cp.events.set(lostResult.id, [{ id: e2, type: "e", payload: {} }]); // the lease was released without our result (swept)
   const noResult = d.seed({ state: "running", opened: true });
   d.outbox.enqueue(noResult.id, "e", {});
   const stillLive = d.seed({ state: "running", opened: true });
@@ -469,7 +502,7 @@ test("#7 hello reconciliation: result in (cursor >= terminal_seq) => closed even
   ];
   d.transport.start();
   await ready(d);
-  expect(sessionOf(d, closedS.id)).toMatchObject({ state: "closed", ackedSeq: 2 });
+  expect(sessionOf(d, closedS.id)).toMatchObject({ state: "closed" });
   expect(outboxCount(d, closedS.id)).toBe(0);
   expect(sessionOf(d, lostResult.id).state).toBe("interrupted");
   expect(sessionOf(d, noResult.id).state).toBe("interrupted");
@@ -493,7 +526,7 @@ test("#7 result committed with the ack lost, then a reconnect => closed, not int
   cp.mute = false;
   cp.dropConnections();
   await waitFor(() => sessionOf(d, s.id).state === "closed", "closed after the reconnect");
-  expect(sessionOf(d, s.id).ackedSeq).toBe(2);
+  expect(sessionOf(d, s.id).state).toBe("closed");
   expect(outboxCount(d, s.id)).toBe(0);
   expect(hooked).toEqual([]);
 });
@@ -505,9 +538,9 @@ test("a batch frame never exceeds maxBatchBytes in UTF-8 bytes, non-ASCII payloa
   // 3-byte characters: 3x as many bytes as UTF-16 units
   for (let i = 1; i <= 120; i++) d.outbox.enqueue(s.id, "e", { i, text: "€".repeat(4000) });
   d.transport.start();
-  await waitFor(() => sessionOf(d, s.id).ackedSeq === 120, "120 events acked");
+  await waitFor(() => outboxCount(d, s.id) === 0, "120 events acked");
   const sizes = cp.batches(s.id).map((f) => Buffer.byteLength(JSON.stringify(f)));
   expect(Math.max(...sizes)).toBeLessThanOrEqual(limit);
   expect(cp.batches(s.id).length).toBeGreaterThan(5);
-  expect(must(cp.events.get(s.id), "the session's events").map((e) => e.seq)).toEqual(Array.from({ length: 120 }, (_, i) => i + 1));
+  expect(stored(cp, s.id)).toEqual(range(120));
 });

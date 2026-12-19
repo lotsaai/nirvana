@@ -1,10 +1,10 @@
-import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { events, leases, sessions, tasks, workers } from "@nirvana/db";
-import { assertUuidV7, newId, type Json } from "@nirvana/protocol";
+import { assertUuidV7, type Json } from "@nirvana/protocol";
 import { holder } from "./holder.ts";
 import { IMMEDIATE, readClock, type Clock, type Db, type Fail, type Ok } from "./types.ts";
 
-export type InEvent = { seq: number; ts: string; type: string; payload: Json };
+export type InEvent = { id: string; ts: string; type: string; payload: Json };
 
 const TERMINAL = ["completed", "failed", "aborted"] as const;
 type Terminal = (typeof TERMINAL)[number];
@@ -21,7 +21,16 @@ const terminalStatus = (payload: Json): Terminal | null => {
  */
 export function openSession(
   db: Db,
-  a: { sessionId: string; taskId: string; workerId: string; leaseId: string; runner: "claude" | "pi"; workspace?: Json; now?: Clock; maxAttempts?: number },
+  a: {
+    sessionId: string;
+    taskId: string;
+    workerId: string;
+    leaseId: string;
+    runner: "claude" | "pi";
+    workspace?: Json;
+    now?: Clock;
+    maxAttempts?: number;
+  },
 ): Ok | Fail {
   assertUuidV7(a.sessionId, "session id");
   return db.transaction((tx) => {
@@ -63,44 +72,52 @@ export function openSession(
 }
 
 /**
- * Append a worker's events. Idempotent by (session, seq); only the contiguous prefix is taken, and it is cut after
- * the first `result` item: that single terminal item settles session, lease and task in the same transaction, and
- * nothing after it is ever stored. An invalid terminal payload is `bad_terminal` with nothing from the batch committed.
- * Returns the cumulative cursor to ack.
+ * Append a worker's events. Idempotent by event id: ids already stored are skipped, the rest are appended in batch
+ * order and the batch is cut after the first `result` item: that single terminal item settles session, lease and task
+ * in the same transaction, and nothing after it is ever stored. An invalid terminal payload is `bad_terminal` with
+ * nothing from the batch committed. Returns the batch's ids that are stored, to ack.
  */
 export function ingestEvents(
   db: Db,
   a: { sessionId: string; workerId: string; leaseId: string; events: InEvent[]; now?: Clock; maxAttempts?: number },
-): Ok<{ ack: number; inserted: number; settled?: Terminal }> | Fail {
+): Ok<{ ack: string[]; inserted: number; settled?: Terminal }> | Fail {
   return db.transaction((tx) => {
     const now = readClock(a.now);
     const s = tx.select().from(sessions).where(eq(sessions.id, a.sessionId)).get();
     if (!s) return { ok: false, reason: "no_such_session" } as Fail;
     if (s.workerId !== a.workerId || s.leaseId !== a.leaseId) return { ok: false, reason: "stale_lease" } as Fail;
-    let cur = s.lastEventSeq;
-    const fresh = a.events.filter((e) => e.seq > cur).sort((x, y) => x.seq - y.seq);
-    // Pure replay: ack the cursor even after the lease was released (a lost ack, resent after the result landed).
-    if (!fresh.length) return { ok: true, ack: cur, inserted: 0 };
+    const found = tx
+      .select({ id: events.id, sessionId: events.sessionId })
+      .from(events)
+      .where(
+        inArray(
+          events.id,
+          a.events.map((e) => e.id),
+        ),
+      )
+      .all();
+    // An id stored under another session is a bad frame: refuse it whole, store and ack nothing.
+    if (found.some((r) => r.sessionId !== s.id)) return { ok: false, reason: "bad_frame" } as Fail;
+    const stored = new Set(found.map((r) => r.id));
+    const todo: InEvent[] = [];
+    const taken = new Set<string>();
+    for (const e of a.events) {
+      if (stored.has(e.id) || taken.has(e.id)) continue; // already stored, or a duplicate inside the batch
+      todo.push(e);
+      taken.add(e.id);
+      if (e.type === "result") break; // nothing after the first terminal item
+    }
+    const ackOf = () => [...new Set(a.events.map((e) => e.id).filter((id) => stored.has(id) || taken.has(id)))];
+    // Pure replay: ack the stored ids even after the lease was released (a lost ack, resent after the result landed).
+    if (!todo.length) return { ok: true, ack: ackOf(), inserted: 0 };
     const h = holder(tx, { taskId: s.taskId, workerId: a.workerId, leaseId: a.leaseId, now, maxAttempts: a.maxAttempts ?? 3 });
     if (h.fail) return h.fail;
     if (s.status !== "running") return { ok: false, reason: "stale_lease", detail: s.status } as Fail;
-    const todo: InEvent[] = [];
-    let want = cur + 1;
-    for (const e of fresh) {
-      if (e.seq < want) continue; // a duplicate inside the batch: dropped
-      if (e.seq > want) break; // a gap: nothing past it is taken; the cursor tells the worker where to resume
-      todo.push(e);
-      want++;
-      if (e.type === "result") break; // nothing after the first terminal item
-    }
     const term = todo.find((e) => e.type === "result");
     const status = term ? terminalStatus(term.payload) : null;
     if (term && !status) return { ok: false, reason: "bad_terminal" } as Fail;
-    for (const e of todo) {
-      tx.insert(events).values({ id: newId(), sessionId: s.id, seq: e.seq, type: e.type, ts: e.ts, payload: e.payload }).run();
-      cur = e.seq;
-    }
-    tx.update(sessions).set({ lastEventSeq: cur, lastActivityAt: now }).where(eq(sessions.id, s.id)).run();
+    for (const e of todo) tx.insert(events).values({ id: e.id, sessionId: s.id, type: e.type, ts: e.ts, payload: e.payload }).run();
+    tx.update(sessions).set({ lastActivityAt: now }).where(eq(sessions.id, s.id)).run();
     if (term && status) {
       const done = status === "completed";
       tx.update(sessions).set({ status, result: term.payload }).where(eq(sessions.id, s.id)).run();
@@ -112,21 +129,47 @@ export function ingestEvents(
         .set({ status: done ? "done" : "failed", updatedAt: now })
         .where(eq(tasks.id, s.taskId))
         .run();
-      return { ok: true, ack: cur, inserted: todo.length, settled: status };
+      return { ok: true, ack: ackOf(), inserted: todo.length, settled: status };
     }
-    return { ok: true, ack: cur, inserted: todo.length };
+    return { ok: true, ack: ackOf(), inserted: todo.length };
   }, IMMEDIATE);
 }
 
-/** The cursor of each named session that this worker owns. Another worker's sessions are not revealed, not even as absent. */
-export function cursorsFor(db: Db, a: { workerId: string; sessionIds: string[] }): Record<string, number> {
-  if (!a.sessionIds.length) return {};
-  const rows = db
-    .select({ id: sessions.id, seq: sessions.lastEventSeq })
+/**
+ * For each named session this worker owns, the ids among its `unacked` that are stored. Another worker's sessions are
+ * not revealed, not even as absent.
+ */
+export function storedFor(
+  db: Db,
+  a: { workerId: string; sessions: { session_id: string; unacked: string[] }[] },
+): Record<string, string[]> {
+  if (!a.sessions.length) return {};
+  const owned = db
+    .select({ id: sessions.id })
     .from(sessions)
-    .where(and(eq(sessions.workerId, a.workerId), inArray(sessions.id, a.sessionIds)))
+    .where(
+      and(
+        eq(sessions.workerId, a.workerId),
+        inArray(
+          sessions.id,
+          a.sessions.map((s) => s.session_id),
+        ),
+      ),
+    )
     .all();
-  return Object.fromEntries(rows.map((r) => [r.id, r.seq]));
+  const out: Record<string, string[]> = {};
+  for (const { id } of owned) {
+    const unacked = a.sessions.find((s) => s.session_id === id)?.unacked ?? [];
+    out[id] = unacked.length
+      ? db
+          .select({ id: events.id })
+          .from(events)
+          .where(and(eq(events.sessionId, id), inArray(events.id, unacked)))
+          .all()
+          .map((r) => r.id)
+      : [];
+  }
+  return out;
 }
 
 /** Unexpired, unreleased leases of a worker, with the task and the session if one was opened. Read at `now`. */
@@ -162,13 +205,26 @@ export function getSession(db: Db, sessionId: string): typeof sessions.$inferSel
   return db.select().from(sessions).where(eq(sessions.id, sessionId)).get() ?? null;
 }
 
-/** Events of one session after `afterSeq`, in seq order (never by id). */
-export function readTranscript(db: Db, a: { sessionId: string; afterSeq: number; limit: number }) {
+/**
+ * Events of one session in storage order (rowid; ids are never ordered), after the event `afterId` (from the start
+ * when null). Null when `afterId` is not an event of this session.
+ */
+export function readTranscript(db: Db, a: { sessionId: string; afterId: string | null; limit: number }) {
+  let after = sql`0`;
+  if (a.afterId !== null) {
+    const row = db
+      .select({ r: sql<number>`rowid` })
+      .from(events)
+      .where(and(eq(events.id, a.afterId), eq(events.sessionId, a.sessionId)))
+      .get();
+    if (!row) return null;
+    after = sql`${row.r}`;
+  }
   return db
     .select()
     .from(events)
-    .where(and(eq(events.sessionId, a.sessionId), gt(events.seq, a.afterSeq)))
-    .orderBy(asc(events.seq))
+    .where(and(eq(events.sessionId, a.sessionId), sql`rowid > ${after}`))
+    .orderBy(sql`rowid`)
     .limit(a.limit)
     .all();
 }

@@ -5,8 +5,8 @@ import { canary, makeDaemon } from "./utils.ts";
 import { must } from "../src/must.ts";
 
 const rows = (d: ReturnType<typeof makeDaemon>, id: string) =>
-  d.sqlite.query("select seq, type, ts, payload from outbox where session_id = ? order by seq").all(id) as {
-    seq: number;
+  d.sqlite.query("select id, type, ts, payload from outbox where session_id = ? order by rowid").all(id) as {
+    id: string;
     type: string;
     ts: string;
     payload: string;
@@ -20,16 +20,27 @@ function setup(env: Record<string, string> = {}, credentialEnv: string[] = []) {
   return { d, s: d.seed() };
 }
 
-test("enqueue assigns consecutive seqs and stores the event", () => {
+test("enqueue keeps the given id (or makes one) and stores the event in emit order", () => {
   const { d, s } = setup();
-  expect(d.outbox.enqueue(s.id, "a", { n: 1 })).toBe(1);
-  expect(d.outbox.enqueue(s.id, "b", { n: 2 }, { ts: "2026-01-01T00:00:00.000Z" })).toBe(2);
-  expect(rows(d, s.id).map((r) => [r.seq, r.type])).toEqual([
-    [1, "a"],
-    [2, "b"],
+  const given = newId();
+  expect(d.outbox.enqueue(s.id, "a", { n: 1 }, { id: given })).toBe(given);
+  const made = d.outbox.enqueue(s.id, "b", { n: 2 }, { ts: "2026-01-01T00:00:00.000Z" });
+  expect(made).not.toBe(given);
+  expect(rows(d, s.id).map((r) => [r.id, r.type])).toEqual([
+    [given, "a"],
+    [made, "b"],
   ]);
   expect(must(rows(d, s.id)[1], "rows(d, s.id)[1]").ts).toBe("2026-01-01T00:00:00.000Z");
-  expect(must(d.store.get(s.id), "the session").lastSeq).toBe(2);
+  expect(d.outbox.unacked(s.id)).toEqual([given, made]);
+});
+
+test("an id that is not a UUID v7, or one already in the outbox, is bad_event and nothing is written", () => {
+  const { d, s } = setup();
+  const id = d.outbox.enqueue(s.id, "a", {});
+  for (const bad of ["1", crypto.randomUUID(), id]) {
+    expect(() => d.outbox.enqueue(s.id, "a", {}, { id: bad })).toThrow(EnqueueError);
+  }
+  expect(rows(d, s.id)).toHaveLength(1);
 });
 
 test("redaction: the worker token, configured credentials and token patterns never reach the outbox (events and result)", () => {
@@ -62,7 +73,7 @@ test("bound: an event of 3 x 128 KiB strings becomes {truncated, bytes} and pass
   expect(payload.truncated).toBe(true);
   expect(payload.bytes).toBeGreaterThan(3 * MAX_STRING_BYTES);
   expect(Object.keys(payload).sort()).toEqual(["bytes", "truncated"]);
-  const item = { seq: r.seq, ts: r.ts, type: r.type, payload };
+  const item = { id: r.id, ts: r.ts, type: r.type, payload };
   const frame = { t: "session_events", session_id: newId(), lease_id: newId(), events: [item] };
   expect(WorkerFrame.safeParse(frame).success).toBe(true);
   expect(Buffer.byteLength(JSON.stringify(item))).toBeLessThanOrEqual(MAX_EVENT_BYTES);
@@ -97,20 +108,20 @@ test("a payload that cannot be queued is rejected before anything is written", (
   expect(() => d.outbox.enqueueResult(s.id, { status: "weird" })).toThrow(/status/u);
   expect(() => d.outbox.enqueueResult(s.id, "just text")).toThrow(EnqueueError);
   expect(rows(d, s.id)).toEqual([]);
-  expect(d.store.get(s.id)).toMatchObject({ lastSeq: 0, terminalSeq: null, state: "running" });
+  expect(d.store.get(s.id)).toMatchObject({ resultQueued: false, state: "running" });
   // null / missing payloads are stored as {} (the control plane rejects a null payload)
   d.outbox.enqueue(s.id, "x", null);
   expect(JSON.parse(must(rows(d, s.id)[0], "rows(d, s.id)[0]").payload)).toEqual({});
 });
 
-test("the result sets terminal_seq and the state in the enqueue transaction; nothing can be enqueued after it", () => {
+test("the result sets result_queued and the state in the enqueue transaction; nothing can be enqueued after it", () => {
   const { d, s } = setup();
   d.outbox.enqueue(s.id, "a", {});
   let inTx = false;
-  const seq = d.outbox.enqueueResult(s.id, { status: "completed" }, () => (inTx = true));
+  const id = d.outbox.enqueueResult(s.id, { status: "completed" }, () => (inTx = true));
   expect(inTx).toBe(true);
-  expect(seq).toBe(2);
-  expect(d.store.get(s.id)).toMatchObject({ terminalSeq: 2, state: "settled", lastSeq: 2 });
+  expect(rows(d, s.id).at(-1)).toMatchObject({ id, type: "result" });
+  expect(d.store.get(s.id)).toMatchObject({ resultQueued: true, state: "settled" });
   for (const f of [() => d.outbox.enqueue(s.id, "late", {}), () => d.outbox.enqueueResult(s.id, { status: "failed" })]) {
     expect(f).toThrow(/already queued/u);
   }
@@ -121,33 +132,37 @@ test("the result sets terminal_seq and the state in the enqueue transaction; not
       throw new Error("boom");
     }),
   ).toThrow("boom");
-  expect(rows(d, s2.id)).toEqual([]);
-  expect(d.store.get(s2.id)).toMatchObject({ terminalSeq: null, state: "running", lastSeq: 0 });
+  expect(d.store.get(s2.id)).toMatchObject({ resultQueued: false, state: "running" });
 });
 
-test("ack deletes the rows and sets acked_seq in one transaction (fault injection: the second write fails)", () => {
+test("ack deletes exactly the named ids; closing on the result is in the same transaction (fault injection)", () => {
   const { d, s } = setup();
-  for (let i = 0; i < 5; i++) d.outbox.enqueue(s.id, "e", { i });
-  d.sqlite.run("create trigger boom before update of acked_seq on sessions begin select raise(abort, 'injected'); end");
-  expect(() => d.outbox.ack(s.id, 3)).toThrow(/injected/u);
-  expect(rows(d, s.id)).toHaveLength(5); // the delete was rolled back with the failed update
-  expect(must(d.store.get(s.id), "the session").ackedSeq).toBe(0);
+  const ids = Array.from({ length: 4 }, (_, i) => d.outbox.enqueue(s.id, "e", { i }));
+  d.outbox.ack(s.id, [must(ids[1], "id"), must(ids[3], "id"), newId()]); // an id not in the outbox changes nothing
+  expect(rows(d, s.id).map((r) => r.id)).toEqual(ids.filter((_, k) => k === 0 || k === 2));
+  const result = d.outbox.enqueueResult(s.id, { status: "completed" });
+  d.sqlite.run("create trigger boom before update of state on sessions begin select raise(abort, 'injected'); end");
+  expect(() => d.outbox.ack(s.id, [result])).toThrow(/injected/u);
+  expect(rows(d, s.id).map((r) => r.id)).toEqual([...ids.filter((_, k) => k === 0 || k === 2), result]); // the delete was rolled back with the failed update
   d.sqlite.run("drop trigger boom");
-  d.outbox.ack(s.id, 3);
-  expect(rows(d, s.id).map((r) => r.seq)).toEqual([4, 5]);
-  expect(must(d.store.get(s.id), "the session").ackedSeq).toBe(3);
-  d.outbox.ack(s.id, 2); // a lower cursor never moves acked backwards
-  expect(must(d.store.get(s.id), "the session").ackedSeq).toBe(3);
+  d.outbox.ack(s.id, [result]);
+  expect(must(d.store.get(s.id), "the session").state).toBe("closed");
+  // a closed session keeps the rows its lost acks left; they can still be acked
+  expect(rows(d, s.id).map((r) => r.id)).toEqual(ids.filter((_, k) => k === 0 || k === 2));
+  expect(d.outbox.pending()).toEqual([s.id]);
+  d.outbox.ack(s.id, [must(ids[0], "id"), must(ids[2], "id")]);
+  expect(rows(d, s.id)).toEqual([]);
+  expect(must(d.store.get(s.id), "the session").state).toBe("closed");
 });
 
 test("acking the queued result closes the session; an interrupted session drops its outbox", () => {
   const { d, s } = setup();
-  d.outbox.enqueue(s.id, "a", {});
-  d.outbox.enqueueResult(s.id, { status: "completed" });
-  d.outbox.ack(s.id, 1);
+  const a = d.outbox.enqueue(s.id, "a", {});
+  const r = d.outbox.enqueueResult(s.id, { status: "completed" });
+  d.outbox.ack(s.id, [a]);
   expect(must(d.store.get(s.id), "the session").state).toBe("settled");
-  d.outbox.ack(s.id, 2);
-  expect(d.store.get(s.id)).toMatchObject({ state: "closed", ackedSeq: 2 });
+  d.outbox.ack(s.id, [r]);
+  expect(d.store.get(s.id)).toMatchObject({ state: "closed" });
   expect(rows(d, s.id)).toEqual([]);
 
   const s2 = d.seed();
@@ -186,7 +201,7 @@ test("type `result` is only accepted through enqueueResult", () => {
   const { d, s } = setup();
   expect(() => d.outbox.enqueue(s.id, "result", { status: "completed" })).toThrow(/reserved/u);
   expect(rows(d, s.id)).toEqual([]);
-  expect(must(d.store.get(s.id), "the session").lastSeq).toBe(0);
+  expect(must(d.store.get(s.id), "the session").resultQueued).toBe(false);
 });
 
 test("a top-level non-finite or non-JSON payload is rejected as bad_event and nothing is written", () => {
@@ -201,7 +216,8 @@ test("a top-level non-finite or non-JSON payload is rejected as bad_event and no
   }
   expect(() => d.outbox.enqueueResult(s.id, Infinity)).toThrow(EnqueueError);
   expect(rows(d, s.id)).toEqual([]);
-  expect(d.store.get(s.id)).toMatchObject({ lastSeq: 0, terminalSeq: null });
+  expect(d.store.get(s.id)).toMatchObject({ resultQueued: false });
   // a nested non-finite number becomes a null leaf, which the control plane's Event schema accepts
-  expect(d.outbox.enqueue(s.id, "metric", { v: Infinity })).toBe(1);
+  d.outbox.enqueue(s.id, "metric", { v: Infinity });
+  expect(JSON.parse(must(rows(d, s.id)[0], "the row").payload)).toEqual({ v: null });
 });

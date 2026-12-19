@@ -15,7 +15,7 @@ test("migrating an empty file creates the tables, indexes, partial indexes and C
   const { sqlite } = openControlDb(join(dir, "control.db"), { migrate: true });
   expect(names(sqlite, "table")).toEqual(["__drizzle_migrations", "events", "leases", "sessions", "tasks", "workers"]);
   expect(names(sqlite, "index")).toEqual([
-    "events_session_seq",
+    "events_session",
     "leases_expiry",
     "leases_one_active",
     "leases_task",
@@ -26,7 +26,7 @@ test("migrating an empty file creates the tables, indexes, partial indexes and C
   const sqlOf = (n: string) => (sqlite.query("select sql from sqlite_master where name = ?").get(n) as { sql: string }).sql;
   expect(sqlOf("leases_one_active")).toMatch(/CREATE UNIQUE INDEX .*\(`task_id`\) WHERE .*released_at.* IS NULL/u);
   expect(sqlOf("leases_expiry")).toMatch(/WHERE .*released_at.* IS NULL/u);
-  expect(sqlOf("events_session_seq")).toMatch(/CREATE UNIQUE INDEX .*\(`session_id`,`seq`\)/u);
+  expect(sqlOf("events_session")).toMatch(/CREATE INDEX .*\(`session_id`\)/u);
   expect(sqlOf("sessions_lease")).toMatch(/CREATE UNIQUE INDEX .*\(`lease_id`\)/u);
   for (const [table, ck] of [
     ["tasks", "tasks_status_ck"],
@@ -55,7 +55,7 @@ test("migrating twice is a no-op", () => {
   const db = createDb(sqlite);
   migrateDb(db);
   migrateDb(db);
-  expect((sqlite.query("select count(*) n from __drizzle_migrations").get() as { n: number }).n).toBe(1);
+  expect((sqlite.query("select count(*) n from __drizzle_migrations").get() as { n: number }).n).toBe(2);
 });
 
 test("CHECK constraints and foreign keys reject bad rows", () => {
@@ -71,7 +71,7 @@ test("CHECK constraints and foreign keys reject bad rows", () => {
   );
 });
 
-test("events are unique per (session_id, seq)", () => {
+test("events are unique by id; there is no sequence column", () => {
   const sqlite = openSqlite(":memory:");
   migrateDb(createDb(sqlite));
   sqlite.run("insert into tasks (id,title,prompt,repo,base_ref,created_at,updated_at) values ('t','t','p','r','m',0,0)");
@@ -80,9 +80,15 @@ test("events are unique per (session_id, seq)", () => {
   sqlite.run(
     "insert into sessions (id,task_id,lease_id,worker_id,runner,last_activity_at,created_at) values ('s','t','l','w','claude',0,0)",
   );
-  sqlite.run("insert into events (id,session_id,seq,type,ts,payload) values ('e1','s',1,'x','t','{}')");
-  expect(() => sqlite.run("insert into events (id,session_id,seq,type,ts,payload) values ('e2','s',1,'x','t','{}')")).toThrow(/UNIQUE/u);
-  sqlite.run("insert into events (id,session_id,seq,type,ts,payload) values ('e3','s',2,'x','t','{}')");
+  sqlite.run("insert into events (id,session_id,type,ts,payload) values ('e1','s','x','t','{}')");
+  expect(() => sqlite.run("insert into events (id,session_id,type,ts,payload) values ('e1','s','y','t','{}')")).toThrow(/UNIQUE/u);
+  expect((sqlite.query("pragma table_info(events)").all() as { name: string }[]).map((c) => c.name)).toEqual([
+    "id",
+    "session_id",
+    "type",
+    "ts",
+    "payload",
+  ]);
   expect(() =>
     sqlite.run(
       "insert into sessions (id,task_id,lease_id,worker_id,runner,last_activity_at,created_at) values ('s2','t','l','w','claude',0,0)",

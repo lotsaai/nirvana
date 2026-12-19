@@ -6,7 +6,7 @@ import {
   cancel,
   claim,
   createTask,
-  cursorsFor,
+  storedFor,
   ingestEvents,
   liveLeasesFor,
   openSession,
@@ -17,10 +17,13 @@ import {
 import { addTask, addWorker, at, memDb, must } from "./helpers.ts";
 
 import type { InEvent } from "../src/index.ts";
+/** Event ids by position: `ID[n]` is the id of the n-th event a test makes. */
+const ID = Array.from({ length: 20 }, () => newId());
 const ev = (from: number, to: number): InEvent[] =>
-  Array.from({ length: to - from + 1 }, (_, i) => ({ seq: from + i, ts: "t", type: "msg", payload: { i: from + i } }));
-const term = (seq: number, status: string, extra: object = {}): InEvent => ({
-  seq,
+  Array.from({ length: to - from + 1 }, (_, i) => ({ id: must(ID[from + i], "an id"), ts: "t", type: "msg", payload: { i: from + i } }));
+const ids = (from: number, to: number) => ev(from, to).map((e) => e.id);
+const term = (n: number, status: string, extra: object = {}): InEvent => ({
+  id: must(ID[n], "an id"),
   ts: "t",
   type: "result",
   payload: { status, summary: "s", ...extra },
@@ -38,13 +41,9 @@ function setup() {
     ingestEvents(db, { sessionId: o.session ?? S, workerId: o.worker ?? w, leaseId: o.lease ?? L, events, now: at(now) });
   return { db, w, w2, T, S, L, ingest };
 }
-const seqs = (db: ReturnType<typeof memDb>["db"]) =>
-  db
-    .select()
-    .from(events)
-    .all()
-    .map((e) => e.seq)
-    .sort((a, b) => a - b);
+/** Positions (in `ID`) of a session's stored events, in storage order. */
+const stored = (db: ReturnType<typeof memDb>["db"], sessionId: string) =>
+  must(readTranscript(db, { sessionId, afterId: null, limit: 1000 }), "the transcript").map((e) => ID.indexOf(e.id));
 
 describe("createTask base ref", () => {
   test("rejects shapes the validator rejects; stores nothing", () => {
@@ -102,32 +101,30 @@ describe("openSession", () => {
 });
 
 describe("ingestEvents", () => {
-  test("contiguous, idempotent, gap-safe; the ack is cumulative", () => {
+  test("idempotent by id: stored ids are skipped, the rest appended in batch order; the ack names the batch's stored ids", () => {
     const { db, S, ingest } = setup();
-    expect(ingest(ev(1, 5), 2)).toMatchObject({ ok: true, ack: 5, inserted: 5 });
-    expect(ingest(ev(3, 8), 3)).toMatchObject({ ok: true, ack: 8, inserted: 3 }); // overlap: duplicates dropped
-    expect(ingest(ev(11, 12), 4)).toMatchObject({ ok: true, ack: 8, inserted: 0 }); // gap: nothing stored
-    expect(ingest([...ev(9, 9), ...ev(11, 11)], 5)).toMatchObject({ ok: true, ack: 9, inserted: 1 }); // prefix up to the gap
-    expect(seqs(db)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
-    expect(must(db.select().from(sessions).where(eq(sessions.id, S)).get(), "the database row").lastEventSeq).toBe(9);
+    expect(ingest(ev(1, 5), 2)).toMatchObject({ ok: true, ack: ids(1, 5), inserted: 5 });
+    expect(ingest(ev(3, 8), 3)).toMatchObject({ ok: true, ack: ids(3, 8), inserted: 3 }); // overlap: stored ids skipped
+    expect(ingest(ev(1, 2), 4)).toMatchObject({ ok: true, ack: ids(1, 2), inserted: 0 }); // pure replay
+    expect(stored(db, S)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   });
-  test("out-of-order items inside a batch are sorted", () => {
-    const { db, ingest } = setup();
-    expect(ingest([...ev(2, 3), ...ev(1, 1)], 2)).toMatchObject({ ack: 3, inserted: 3 });
-    expect(seqs(db)).toEqual([1, 2, 3]);
+  test("arrival order is kept, never sorted; a duplicate inside a batch is stored once", () => {
+    const { db, S, ingest } = setup();
+    expect(ingest([...ev(3, 3), ...ev(1, 1), ...ev(3, 3), ...ev(2, 2)], 2)).toMatchObject({ ack: [ID[3], ID[1], ID[2]], inserted: 3 });
+    expect(stored(db, S)).toEqual([3, 1, 2]);
   });
   test("a result settles session, task and lease together; a replay afterwards is still acked, new events are not", () => {
     const { db, T, S, L, ingest } = setup();
     const batch = [...ev(1, 3), term(4, "completed", { n: 1 })];
-    expect(ingest(batch, 5)).toMatchObject({ ok: true, ack: 4, settled: "completed" });
+    expect(ingest(batch, 5)).toMatchObject({ ok: true, ack: ids(1, 4), settled: "completed" });
     expect(must(db.select().from(tasks).where(eq(tasks.id, T)).get(), "the database row").status).toBe("done");
     expect(must(db.select().from(leases).where(eq(leases.id, L)).get(), "the database row").releaseReason).toBe("completed");
     const s = must(db.select().from(sessions).where(eq(sessions.id, S)).get(), "the database row");
     expect(s.status).toBe("completed");
     expect(s.result).toMatchObject({ status: "completed", n: 1 });
-    expect(ingest(batch, 99999)).toMatchObject({ ok: true, ack: 4, inserted: 0 }); // lost ack, resent after release
+    expect(ingest(batch, 99999)).toMatchObject({ ok: true, ack: ids(1, 4), inserted: 0 }); // lost ack, resent after release
     expect(ingest(ev(5, 5), 6)).toMatchObject({ ok: false, reason: "stale_lease" });
-    expect(seqs(db)).toEqual([1, 2, 3, 4]);
+    expect(stored(db, S)).toEqual([1, 2, 3, 4]);
   });
   test("failed and aborted results fail the task", () => {
     for (const status of ["failed", "aborted"] as const) {
@@ -140,28 +137,29 @@ describe("ingestEvents", () => {
   test("#5 completed, then failed, then more events: settles on completed and stores 3 of the items", () => {
     const { db, T, S, ingest } = setup();
     const r = ingest([...ev(1, 2), term(3, "completed"), term(4, "failed"), ...ev(5, 6)], 2);
-    expect(r).toMatchObject({ ok: true, ack: 3, inserted: 3 });
+    expect(r).toMatchObject({ ok: true, ack: ids(1, 3), inserted: 3 });
     expect(must(db.select().from(tasks).where(eq(tasks.id, T)).get(), "the database row").status).toBe("done");
     expect(must(db.select().from(sessions).where(eq(sessions.id, S)).get(), "the database row").status).toBe("completed");
-    expect(seqs(db)).toEqual([1, 2, 3]);
+    expect(stored(db, S)).toEqual([1, 2, 3]);
   });
   test("#5 an invalid terminal payload is bad_terminal and nothing from the batch is committed", () => {
     const payloads: Json[] = [{ status: "banana" }, {}, null, "completed", { status: "waiting" }];
     for (const payload of payloads) {
       const { db, T, S, ingest } = setup();
-      const r = ingest([...ev(1, 2), { seq: 3, ts: "t", type: "result", payload }], 2);
+      const r = ingest([...ev(1, 2), { id: must(ID[3], "an id"), ts: "t", type: "result", payload }], 2);
       expect(r).toMatchObject({ ok: false, reason: "bad_terminal" });
       expect(db.select().from(events).all()).toEqual([]);
-      expect(db.select().from(sessions).where(eq(sessions.id, S)).get()).toMatchObject({ status: "running", lastEventSeq: 0 });
+      expect(db.select().from(sessions).where(eq(sessions.id, S)).get()).toMatchObject({ status: "running" });
       expect(must(db.select().from(tasks).where(eq(tasks.id, T)).get(), "the database row").status).toBe("running");
       // the worker fixes its result and resends
-      expect(ingest([...ev(1, 2), term(3, "completed")], 3)).toMatchObject({ ok: true, ack: 3 });
+      expect(ingest([...ev(1, 2), term(3, "completed")], 3)).toMatchObject({ ok: true, ack: ids(1, 3) });
     }
   });
-  test("a terminal item behind a gap is not looked at (it is not taken)", () => {
-    const { db, ingest } = setup();
-    expect(ingest([term(5, "banana")], 2)).toMatchObject({ ok: true, ack: 0, inserted: 0 });
-    expect(db.select().from(events).all()).toEqual([]);
+  test("nothing is stored after a stored result, even under new ids", () => {
+    const { db, S, ingest } = setup();
+    ingest([term(1, "completed")], 2);
+    expect(ingest([...ev(1, 1), term(2, "failed")], 3)).toMatchObject({ ok: false, reason: "stale_lease" });
+    expect(stored(db, S)).toEqual([1]);
   });
   test("stale and expired holders cannot write; nothing is stored", () => {
     const { db, T, w, S, L, ingest } = setup();
@@ -185,18 +183,44 @@ describe("ingestEvents", () => {
     ingest(ev(1, 3), 2);
     expect(cancel(db, { taskId: T, now: at(3) })).toEqual({ ok: true });
     expect(ingest(ev(4, 4), 4)).toMatchObject({ ok: false, reason: "stale_lease" });
-    expect(seqs(db)).toEqual([1, 2, 3]);
+    expect(stored(db, S)).toEqual([1, 2, 3]);
     expect(must(db.select().from(sessions).where(eq(sessions.id, S)).get(), "the database row").status).toBe("aborted");
+  });
+  test("an id stored under another session is bad_frame: nothing stored or acked; a same-session resend is still acked", () => {
+    const { db, w, T, S, ingest } = setup();
+    ingest(ev(1, 1), 2); // A = ID[1] stored under S
+    sweep(db, { now: at(5000) });
+    const L2 = (claim(db, { taskId: T, workerId: w, ttlMs: 1000, now: at(5001) }) as { leaseId: string }).leaseId;
+    const S2 = newId();
+    openSession(db, { sessionId: S2, taskId: T, workerId: w, leaseId: L2, runner: "claude", now: at(5002) });
+    expect(ingest(ev(1, 2), 5003, { lease: L2, session: S2 })).toEqual({ ok: false, reason: "bad_frame" });
+    expect(stored(db, S2)).toEqual([]);
+    expect(stored(db, S)).toEqual([1]);
+    expect(ingest(ev(3, 3), 5004, { lease: L2, session: S2 })).toMatchObject({ ok: true, ack: ids(3, 3), inserted: 1 });
+    expect(ingest(ev(3, 4), 5005, { lease: L2, session: S2 })).toMatchObject({ ok: true, ack: ids(3, 4), inserted: 1 });
+    expect(stored(db, S2)).toEqual([3, 4]);
   });
 });
 
 describe("reads", () => {
-  test("#10 cursors are scoped to the worker's own sessions", () => {
+  test("#10 stored ids are scoped to the worker's own sessions and to the ids it listed", () => {
     const { db, w, w2, S, ingest } = setup();
     ingest(ev(1, 4), 2);
-    expect(cursorsFor(db, { workerId: w, sessionIds: [S, newId()] })).toEqual({ [S]: 4 });
-    expect(cursorsFor(db, { workerId: w2, sessionIds: [S] })).toEqual({});
-    expect(cursorsFor(db, { workerId: w, sessionIds: [] })).toEqual({});
+    const other = newId();
+    expect(
+      storedFor(db, {
+        workerId: w,
+        sessions: [
+          { session_id: S, unacked: [ID[2], ID[9], ID[4]].map((x) => must(x, "an id")) },
+          { session_id: other, unacked: [] },
+        ],
+      }),
+    ).toEqual({
+      [S]: ids(2, 2).concat(ids(4, 4)),
+    });
+    expect(storedFor(db, { workerId: w, sessions: [{ session_id: S, unacked: [] }] })).toEqual({ [S]: [] });
+    expect(storedFor(db, { workerId: w2, sessions: [{ session_id: S, unacked: ids(1, 4) }] })).toEqual({});
+    expect(storedFor(db, { workerId: w, sessions: [] })).toEqual({});
   });
   test("#1 live leases list a committed claim whose reply was never delivered, and not an expired one", () => {
     const { db, w, w2, T, L, S } = setup();
@@ -217,18 +241,19 @@ describe("reads", () => {
     ingest([term(1, "completed")], 2);
     expect(liveLeasesFor(db, { workerId: w, now: at(3) })).toEqual([]);
   });
-  test("#14 a task resolves to its latest session; seq restarts per session; a follower resumes by (session, after_seq)", () => {
+  test("#14 a task resolves to its latest session; a reader resumes after an event id of the session", () => {
     const { db, w, T, S, ingest } = setup();
     ingest(ev(1, 5), 2);
     sweep(db, { now: at(5000) });
     const L2 = (claim(db, { taskId: T, workerId: w, ttlMs: 1000, now: at(5001) }) as { leaseId: string }).leaseId;
     const S2 = newId();
     openSession(db, { sessionId: S2, taskId: T, workerId: w, leaseId: L2, runner: "claude", now: at(5002) });
-    ingest(ev(1, 2), 5003, { lease: L2, session: S2 });
+    ingest(ev(6, 7), 5003, { lease: L2, session: S2 });
     expect(must(sessionForTask(db, T), "sessionForTask(db, T)").id).toBe(S2);
-    expect(readTranscript(db, { sessionId: S2, afterSeq: 0, limit: 100 }).map((e) => e.seq)).toEqual([1, 2]);
-    expect(readTranscript(db, { sessionId: S, afterSeq: 3, limit: 100 }).map((e) => e.seq)).toEqual([4, 5]);
-    expect(readTranscript(db, { sessionId: S, afterSeq: 0, limit: 2 }).map((e) => e.seq)).toEqual([1, 2]);
+    expect(stored(db, S2)).toEqual([6, 7]);
+    expect(readTranscript(db, { sessionId: S, afterId: must(ID[3], "an id"), limit: 100 })?.map((e) => e.id)).toEqual(ids(4, 5));
+    expect(readTranscript(db, { sessionId: S, afterId: null, limit: 2 })?.map((e) => e.id)).toEqual(ids(1, 2));
+    expect(readTranscript(db, { sessionId: S2, afterId: must(ID[3], "an id"), limit: 100 })).toBeNull(); // not an event of S2
     expect(sessionForTask(db, newId())).toBeNull();
   });
 });

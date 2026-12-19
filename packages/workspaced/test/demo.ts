@@ -33,10 +33,10 @@ try {
   console.log(`task ${taskId} created with \`nirvana task create\``);
   const status = await stack.finished(taskId, 30_000);
   console.log(`task ${status}; transcript (\`nirvana transcript\`):`);
-  for (const e of await stack.transcript(taskId)) {
+  for (const [n, e] of (await stack.transcript(taskId)).entries()) {
     const text = typeof e.payload === "object" && e.payload && "text" in e.payload ? ` ${String(e.payload.text)}` : "";
     const summary = typeof e.payload === "object" && e.payload && "summary" in e.payload ? ` ${String(e.payload.summary)}` : "";
-    console.log(`  ${String(e.seq).padStart(2)} ${e.type}${text}${summary}`);
+    console.log(`  ${String(n + 1).padStart(2)} ${e.type}${text}${summary}`);
   }
   const mirror = mirrorPath(join(stack.dataDir, `worker-${WORKER_NAME}`), upstream.bare);
   const branch = `agent/${taskId}`;

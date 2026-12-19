@@ -83,16 +83,16 @@ export class AdminClient {
 export async function* transcriptPages(
   c: AdminClient,
   target: { task_id?: Json | undefined; session_id?: Json | undefined },
-  afterSeq = 0,
+  afterId?: string,
   limit = 1000,
 ): AsyncGenerator<Res> {
-  let page = await c.request({ t: "transcript.read", ...target, after_seq: afterSeq, limit });
+  let page = await c.request({ t: "transcript.read", ...target, ...(afterId === undefined ? {} : { after_id: afterId }), limit });
   yield page;
   while (page.ok && Array.isArray(page.events) && page.events.length === limit) {
     const last = page.events.at(-1);
-    const seq = last !== null && typeof last === "object" && !Array.isArray(last) ? last.seq : undefined;
-    if (typeof seq !== "number") throw new Error("transcript page ends with an event without a seq");
-    page = await c.request({ t: "transcript.read", session_id: page.session_id, after_seq: seq, limit });
+    const id = last !== null && typeof last === "object" && !Array.isArray(last) ? last.id : undefined;
+    if (typeof id !== "string") throw new Error("transcript page ends with an event without an id");
+    page = await c.request({ t: "transcript.read", session_id: page.session_id, after_id: id, limit });
     yield page;
   }
 }

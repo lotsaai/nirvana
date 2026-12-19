@@ -4,13 +4,13 @@
  * observations, one per `quint run --observation`) and legal edge observations.
  *
  * Reads only the observable state listed in OBSERVABLE.tsv: the variables tasks, leases, sessions, events, now,
- * prevTasks, prevLeases, prevSessions, prevEvents, prevNow, lastReq, lastSeqs, outcome, replyTask, replySess,
+ * prevTasks, prevLeases, prevSessions, prevEvents, prevNow, lastReq, lastBatch, outcome, replyTask, replySess,
  * shownExp, prevShownExp, shownFail, prevShownFail, the constants and the types of `model`, and the model's report
  * functions reportTask and reportSession (the statuses the control plane reports: system output, not a guard). It
  * defines its own predicates and never calls the model's guard functions, so a model variant cannot weaken a property.
  *
  * Step properties (C2, the step parts of C3 and C4, C7, C7c, C8) compare the pre-state prev* of the last step with
- * the current state, and read `lastReq` and `lastSeqs`, the request the last step handled.
+ * the current state, and read `lastReq` and `lastBatch`, the request the last step handled.
  *
  * Re-frozen at S2-U17 from S6-U04's rewording (owner rulings 2026-12-19T03:43Z C7, 2026-12-19T07:53Z C2/T3; S6-U04
  * ticket T4; SPEC-CHANGES.md): C7 and C8 are judged on what was observed: the clock a request read in its own
@@ -20,6 +20,11 @@
  * admission. New clause C7c: a lease_expired reply records the expiry in the same transaction. C2 keeps its meaning (a
  * pure replay changes nothing) and is judged on observable state (`u1ObsUnchanged`): what every reply and read
  * returns, so recording an expiry already past its deadline is not a change.
+ *
+ * R2-U01 (rollback ticket ROLLBACK-S8-S2-seq.md, design docs/design/v0.md `[D]` Ivan 2026-12-20): no integer
+ * sequence number. Events carry ids compared with == only and are stored as a list in storage (arrival) order. C3 and
+ * C5 are restated over ids and list positions with the same intent (SPEC-CHANGES.md; the part of the old C5 that
+ * cannot be stated at this level is an owner question in QUESTIONS.md); the assume on MAX_SEQ goes with MAX_SEQ.
  */
 module props {
   import model.* from "./model"
@@ -27,7 +32,6 @@ module props {
 
   // approved assumes (owner ruling 2026-12-19T05:04Z): constant sanity only, no claim about nirvanad's behaviour.
   // They are here, in the main module, because Veil's proofs take only the main module's assumptions as premises.
-  assume maxSeqNonNeg = MAX_SEQ >= 0
   assume leaseIdsBelowBig = LEASE_IDS.forall(i => i != NO_ID and i < BIG)
   assume maxAttemptsPos = MAX_ATTEMPTS >= 1
 
@@ -38,14 +42,31 @@ module props {
   // ids of the task's leases whose releasedAt is null
   pure def unreleasedOf(ls: int -> Lease, t: int): Set[int] =
     LEASE_IDS.filter(i => isUnreleased(ls.get(i)) and ls.get(i).taskId == t)
-  pure def rowsOf(evs: Set[Event], x: int): Set[Event] = evs.filter(e => e.sessionId == x)
-  pure def resultRowsOf(evs: Set[Event], x: int): Set[Event] = evs.filter(e => e.sessionId == x and e.isResult)
+  // a session's stored items, in storage order; its items of type result; its other items
+  pure def rowsOf(evs: List[Event], x: int): List[Event] = evs.select(e => e.sessionId == x)
+  pure def resultRowsOf(evs: List[Event], x: int): List[Event] = evs.select(e => e.sessionId == x and e.isResult)
+  pure def otherRowsOf(evs: List[Event], x: int): List[Event] = evs.select(e => e.sessionId == x and not(e.isResult))
+  // an item with event id `i` is stored in `evs` (ids compared with == only)
+  pure def storedIn(evs: List[Event], i: int): bool = evs.select(e => e.id == i) != []
+  // the ids of `l`, in order
+  pure def idsOf(l: List[Event]): List[int] = l.foldl([], (acc, e) => acc.append(e.id))
+  // the ids of `batch` that `evs` does not hold, in batch order, each once (design v0.md section 5: "skips ids it
+  // already has and keeps arrival order")
+  pure def unstoredIds(evs: List[Event], batch: List[int]): List[int] =
+    batch.foldl([], (acc, i) => if (storedIn(evs, i) or acc.select(j => j == i) != []) acc else acc.append(i))
+  // `a` is a prefix of `b` (slice is only taken where it is defined)
+  pure def idsPrefix(a: List[int], b: List[int]): bool = if (a.length() <= b.length()) b.slice(0, a.length()) == a else false
+  pure def eventsPrefix(a: List[Event], b: List[Event]): bool =
+    if (a.length() <= b.length()) b.slice(0, a.length()) == a else false
+  // the items of `b` after its prefix of the length of `a`
+  pure def eventsAfter(a: List[Event], b: List[Event]): List[Event] =
+    if (a.length() <= b.length()) b.slice(a.length(), b.length()) else []
   pure def leaseAt(ls: int -> Lease, i: int): Lease =
     if (LEASE_IDS.contains(i)) ls.get(i)
     else { created: false, taskId: 0, workerId: 0, expiresAt: 0, released: false, releaseReason: RNull, attempt: 0 }
   pure def sessionAt(ss: int -> Session, x: int): Session =
     if (SESSION_IDS.contains(x)) ss.get(x)
-    else { opened: false, taskId: 0, leaseId: 0, workerId: 0, status: SRunning, lastEventSeq: 0, result: PNone }
+    else { opened: false, taskId: 0, leaseId: 0, workerId: 0, status: SRunning, result: PNone }
   pure def taskAt(ts: int -> Task, t: int): Task =
     if (TASKS.contains(t)) ts.get(t) else { status: TCancelled, attempts: 0 }
 
@@ -95,8 +116,9 @@ module props {
 
   // a pure replay: a claim while the worker already holds the task's unreleased lease, not past its expiresAt (an
   // expired lease is ended, C7), and the task is leased or running (tasks.ts:94-98); a session_open naming an existing
-  // session with its own task, worker and lease (sessions.ts:35); a session_events frame whose every seq is at or
-  // below the session's lastEventSeq (sessions.ts:83). A repeated renew is not a pure replay (coordinator default, Q2).
+  // session with its own task, worker and lease (sessions.ts:35); a session_events frame naming an existing session
+  // whose every event id is already stored (design v0.md section 5: an id already stored is skipped; R2-U01, was: every
+  // seq at or below the session's lastEventSeq). A repeated renew is not a pure replay (coordinator default, Q2).
   val pureReplay: bool = or {
     and {
       lastReq.kind == KClaim,
@@ -114,7 +136,7 @@ module props {
     and {
       lastReq.kind == KIngest,
       sessionAt(prevSessions, lastReq.session).opened,
-      lastSeqs.forall(k => k <= sessionAt(prevSessions, lastReq.session).lastEventSeq),
+      lastBatch.select(i => not(storedIn(prevEvents, i))) == [],
     },
   }
 
@@ -146,12 +168,12 @@ module props {
     pureReplay implies u1ObsUnchanged,
   }
 
-  /// C3: a session stores at most one item of type result; it carries the session's highest stored seq, and no item
-  /// is stored for the session after it.
+  /// C3 (restated over list positions, R2-U01): a session stores at most one item of type result; it is the session's
+  /// last stored item, and no item is stored for the session after it.
   val inv_C3: bool = SESSION_IDS.forall(x => and {
-    resultRowsOf(events, x).size() <= 1,
-    resultRowsOf(events, x).forall(r => rowsOf(events, x).forall(e => e.seq <= r.seq)),
-    resultRowsOf(prevEvents, x) != Set() implies rowsOf(events, x) == rowsOf(prevEvents, x),
+    resultRowsOf(events, x).length() <= 1,
+    rowsOf(events, x) == otherRowsOf(events, x).concat(resultRowsOf(events, x)),
+    resultRowsOf(prevEvents, x) != [] implies rowsOf(events, x) == rowsOf(prevEvents, x),
   })
 
   // C4 helpers: the session's status is a terminal status, its lease is released with reason completed (for
@@ -178,25 +200,24 @@ module props {
   /// released with reason completed (for completed) or failed (otherwise), and its task is done (for completed) or
   /// failed (otherwise); the three change in the same step as the item is stored.
   val inv_C4: bool = SESSION_IDS.forall(x => sessions.get(x).opened implies and {
-    (resultRowsOf(events, x) != Set()) == settledIn(tasks, leases, sessions, x),
-    resultRowsOf(events, x).forall(r => statusMatches(sessions.get(x).status, r.payload)),
-    (resultRowsOf(events, x) != Set() and resultRowsOf(prevEvents, x) == Set()) implies and {
+    (resultRowsOf(events, x) != []) == settledIn(tasks, leases, sessions, x),
+    resultRowsOf(events, x).select(r => not(statusMatches(sessions.get(x).status, r.payload))) == [],
+    (resultRowsOf(events, x) != [] and resultRowsOf(prevEvents, x) == []) implies and {
       not(TERMINAL_SESSION.contains(prevSessions.get(x).status)),
       not(leaseAt(prevLeases, sessions.get(x).leaseId).released),
       not(Set(TDone, TFailed).contains(taskAt(prevTasks, sessions.get(x).taskId).status)),
     },
   })
 
-  /// C5: the stored items of each session have the seq values 1 to its lastEventSeq, each exactly once.
-  val inv_C5: bool = SESSION_IDS.forall(x => {
-    val last = sessions.get(x).lastEventSeq
-    val rows = rowsOf(events, x)
-    and {
-      rows.forall(e => 1 <= e.seq and e.seq <= last),
-      1.to(MAX_SEQ).forall(k => k <= last implies rows.filter(e => e.seq == k).size() == 1),
-      last <= MAX_SEQ,
-    }
-  })
+  /// C5 (restated over event ids, R2-U01): each event id is stored at most once, and stored events are kept in arrival
+  /// order: no stored item moves or vanishes, and the items a step stores follow the items stored before it, in the
+  /// order of the batch that carried them, each the batch's next id not stored yet, none skipped (a batch may be cut,
+  /// C3, or refused whole). A session's stored events are those items of its own, in the same order.
+  val inv_C5: bool = and {
+    events.indices().forall(j => events.indices().forall(k => events[j].id == events[k].id implies j == k)),
+    eventsPrefix(prevEvents, events),
+    idsPrefix(idsOf(eventsAfter(prevEvents, events)), unstoredIds(prevEvents, lastBatch)),
+  }
 
   // a lease past its expiresAt by `clock`: unreleased with expiresAt <= clock (C6, C7)
   pure def pastDue(l: Lease, clock: int): bool = isUnreleased(l) and l.expiresAt <= clock
@@ -378,32 +399,44 @@ module props {
     lastReq.kind == KIngest implies and {
       sessionAt(prevSessions, lastReq.session).opened,
       sessionAt(prevSessions, lastReq.session).leaseId == lastReq.lease,
-      lastSeqs.exists(k => k > sessionAt(prevSessions, lastReq.session).lastEventSeq),
+      lastBatch.select(i => not(storedIn(prevEvents, i))) != [],
     },
     u1Unchanged,
   }
 
   /// C3: a session stored a result item after at least one other item.
-  val w_C3_resultAfterEvents: bool = SESSION_IDS.exists(x => resultRowsOf(events, x).exists(r => r.seq >= 2))
+  val w_C3_resultAfterEvents: bool =
+    SESSION_IDS.exists(x => resultRowsOf(events, x) != [] and rowsOf(events, x).length() >= 2)
 
   /// C4: a result item whose payload status is aborted settled the session aborted, the lease failed and the task
   /// failed.
   val w_C4_abortedPayloadSettles: bool = SESSION_IDS.exists(x => and {
-    resultRowsOf(events, x).exists(r => r.payload == PAborted),
+    resultRowsOf(events, x).select(r => r.payload == PAborted) != [],
     sessions.get(x).status == SAborted,
     leaseAt(leases, sessions.get(x).leaseId).releaseReason == RFailed,
     taskAt(tasks, sessions.get(x).taskId).status == TFailed,
   })
 
-  /// C5: a batch with a gap right after the stored prefix stored the prefix only.
-  val w_C5_gapBatchStoredPrefix: bool = and {
+  /// C5 (R2-U01, was w_C5_gapBatchStoredPrefix): a batch that resends an id already stored (a lost ack) and carries a
+  /// new one stored the new one and skipped the stored one.
+  val w_C5_resendSkipsStored: bool = and {
     lastReq.kind == KIngest,
-    SESSION_IDS.contains(lastReq.session),
-    rowsOf(events, lastReq.session) != rowsOf(prevEvents, lastReq.session),
-    {
-      val last = sessions.get(lastReq.session).lastEventSeq
-      and { not(lastSeqs.contains(last + 1)), lastSeqs.exists(k => k > last + 1) }
-    },
+    events.length() > prevEvents.length(),
+    lastBatch.select(i => storedIn(prevEvents, i)) != [],
+  }
+
+  /// C5 (R2-U04, design v0.md section 5, `[D]` Ivan 2026-12-20): a session_events frame of the session's own worker
+  /// and lease, carrying an id stored under another session beside an id not stored yet, is refused bad_frame and
+  /// stores nothing.
+  val w_C5_foreignIdRefused: bool = and {
+    lastReq.kind == KIngest,
+    sessionAt(prevSessions, lastReq.session).opened,
+    sessionAt(prevSessions, lastReq.session).workerId == lastReq.worker,
+    sessionAt(prevSessions, lastReq.session).leaseId == lastReq.lease,
+    lastBatch.select(i => prevEvents.select(e => e.id == i and e.sessionId != lastReq.session) != []) != [],
+    lastBatch.select(i => not(storedIn(prevEvents, i))) != [],
+    outcome == "bad_frame",
+    events == prevEvents,
   }
 
   /// C6: a task stored leased or running whose lease is past its expiresAt, unrecorded, counts as queued.
@@ -535,7 +568,7 @@ module props {
       prevSessions.get(x).status == SRunning,
       prevSessions.get(x).opened,
       sessions.get(x).status == SAborted,
-      resultRowsOf(events, x) == Set(),
+      resultRowsOf(events, x) == [],
     }),
   }
 

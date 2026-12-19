@@ -32,4 +32,4 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
-      - run: mise run verify
+      - run: mise run verify --full

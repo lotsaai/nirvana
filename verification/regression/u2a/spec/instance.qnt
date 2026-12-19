@@ -5,5 +5,7 @@
 // after a restart. One session suffices: U2a's state is per session and no action couples sessions.
 module instance {
   import props(SESSIONS = Set("s1"), MAX_LINES = 3, PER_TX = 2, MAX_CRASHES = 2, MAX_INTERRUPTS = 1,
-               CHILD_EMPTY_LINES = true).* from "./props"
+               CHILD_EMPTY_LINES = true,
+               // event ids, enough for every item: 1 session x (MAX_LINES 3 + 1 result)
+               EVENT_ID_SUPPLY = List("e1", "e2", "e3", "e4")).* from "./props"
 }

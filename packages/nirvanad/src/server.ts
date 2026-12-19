@@ -19,7 +19,7 @@ import {
   cancel,
   claim,
   createTask,
-  cursorsFor,
+  storedFor,
   getSession,
   getTask,
   ingestEvents,
@@ -57,7 +57,8 @@ export type ServerOptions = {
 type Task = typeof tasks.$inferSelect;
 /** A frame the server sends: a type tag plus JSON fields. */
 type OutFrame = { t: string; [k: string]: Json | undefined };
-type Follower = { conn: Conn; sessionId: string; sent: number };
+/** `sent`: the id of the last event sent to this follower, null before the first. */
+type Follower = { conn: Conn; sessionId: string; sent: string | null };
 type Conn = {
   role: "pending" | "admin" | "worker";
   workerId?: string;
@@ -68,7 +69,7 @@ type Conn = {
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest();
 const sha256hex = (s: string) => sha256(s).toString("hex");
-const MAX_BUFFERED = 16 * 1024 * 1024; // a follower further behind than this is closed (4413) and re-follows from its last seq
+const MAX_BUFFERED = 16 * 1024 * 1024; // a follower further behind than this is closed (4413) and re-follows after its last event id
 
 /** The wire view of a task: what a worker needs to run it. */
 export const taskSpec = (t: Task) => ({
@@ -140,26 +141,36 @@ export function createControlServer(opts: ServerOptions) {
 
   // ---- followers
 
-  /** Send every stored event past each follower's cursor, and end followers whose session has settled. */
+  /** Send every stored event after each follower's last one, and end followers whose session has settled. */
   function pump(sessionId: string): void {
     const set = followers.get(sessionId);
     if (!set?.size) return;
     const session = getSession(db, sessionId);
     for (const f of Array.from(set)) {
       const ws = must(f.conn.ws, "follower socket");
+      let drained = false;
       for (;;) {
-        const rows = readTranscript(db, { sessionId, afterSeq: f.sent, limit: 200 });
+        const rows = readTranscript(db, { sessionId, afterId: f.sent, limit: 200 }) ?? [];
+        let all = true;
         for (const e of rows) {
           if (ws.getBufferedAmount() > MAX_BUFFERED) {
             ws.close(CLOSE.SLOW, "slow follower");
+            all = false;
             break;
           }
-          if (send(f.conn, { t: "event", session_id: sessionId, seq: e.seq, ts: e.ts, type: e.type, payload: e.payload }) === 0) break;
-          f.sent = e.seq;
+          if (send(f.conn, { t: "event", session_id: sessionId, id: e.id, ts: e.ts, type: e.type, payload: e.payload }) === 0) {
+            all = false;
+            break;
+          }
+          f.sent = e.id;
         }
-        if (rows.length < 200 || f.sent !== rows.at(-1)?.seq) break;
+        if (!all) break;
+        if (rows.length < 200) {
+          drained = true;
+          break;
+        }
       }
-      if (session && session.status !== "running" && session.status !== "waiting" && f.sent >= session.lastEventSeq) {
+      if (session && session.status !== "running" && session.status !== "waiting" && drained) {
         reply(f.conn, { t: "follow_end", session_id: sessionId, reason: session.status });
         drop(f);
       }
@@ -266,7 +277,7 @@ export function createControlServer(opts: ServerOptions) {
       role: "worker",
       worker_id: w.id,
       lease_ttl_ms: leaseTtlMs,
-      cursors: cursorsFor(db, { workerId: w.id, sessionIds: h.sessions }),
+      stored: storedFor(db, { workerId: w.id, sessions: h.sessions }),
       leases: liveLeasesFor(db, { workerId: w.id, now }).map((l) => ({
         lease_id: l.leaseId,
         task_id: l.task.id,
@@ -342,7 +353,7 @@ export function createControlServer(opts: ServerOptions) {
       case "session_events": {
         const r = ingestEvents(db, { sessionId: f.session_id, workerId, leaseId: f.lease_id, events: f.events, now, maxAttempts });
         if (!r.ok) return void reply(c, { t: "nack", session_id: f.session_id, reason: r.reason });
-        reply(c, { t: "ack", session_id: f.session_id, seq: r.ack });
+        reply(c, { t: "ack", session_id: f.session_id, ids: r.ack });
         if (r.inserted > 0) pump(f.session_id);
         if (r.settled) dispatch();
         return;
@@ -400,7 +411,6 @@ export function createControlServer(opts: ServerOptions) {
           session: s && {
             id: s.id,
             status: s.status,
-            last_event_seq: s.lastEventSeq,
             worker_id: s.workerId,
             runner: s.runner,
             workspace: s.workspace,
@@ -451,13 +461,13 @@ export function createControlServer(opts: ServerOptions) {
         expire();
         const s = resolveSession(f);
         if (!s) return void fail(c, f.rid, "no_such_session");
-        const rows = readTranscript(db, { sessionId: s.id, afterSeq: f.after_seq ?? 0, limit: f.limit ?? 500 });
+        const rows = readTranscript(db, { sessionId: s.id, afterId: f.after_id ?? null, limit: f.limit ?? 500 });
+        if (!rows) return void fail(c, f.rid, "no_such_event");
         res(c, f.rid, {
           session_id: s.id,
           task_id: s.taskId,
           status: s.status,
-          last_seq: s.lastEventSeq,
-          events: rows.map((e) => ({ seq: e.seq, ts: e.ts, type: e.type, payload: e.payload })),
+          events: rows.map((e) => ({ id: e.id, ts: e.ts, type: e.type, payload: e.payload })),
         });
         return;
       }
@@ -465,7 +475,9 @@ export function createControlServer(opts: ServerOptions) {
         expire();
         const s = resolveSession(f);
         if (!s) return void fail(c, f.rid, "no_such_session");
-        const fol: Follower = { conn: c, sessionId: s.id, sent: f.after_seq ?? 0 };
+        if (f.after_id !== undefined && !readTranscript(db, { sessionId: s.id, afterId: f.after_id, limit: 1 }))
+          return void fail(c, f.rid, "no_such_event");
+        const fol: Follower = { conn: c, sessionId: s.id, sent: f.after_id ?? null };
         c.followers.add(fol);
         const set = followers.get(s.id) ?? new Set<Follower>();
         followers.set(s.id, set);

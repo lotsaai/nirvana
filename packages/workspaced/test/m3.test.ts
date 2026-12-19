@@ -35,7 +35,7 @@ const ADAPTER = `${join(import.meta.dir, "fake-adapter.ts")}#default`;
 const MAIN = join(import.meta.dir, "../src/main.ts");
 
 test.skipIf(noGit !== undefined)(
-  "M3: SIGKILLing the daemon at 15/40/70 % of the stream loses nothing: seq 1..N + result, once, from one child",
+  "M3: SIGKILLing the daemon at 15/40/70 % of the stream loses nothing: every line + result, once, in order, from one child",
   async () => {
     const t0 = Date.now();
     const dir = mkdtempSync(join(tmpdir(), "nirvana-m3-"));
@@ -85,7 +85,11 @@ test.skipIf(noGit !== undefined)(
     expect(created.ok).toBe(true);
     const taskId = created.id as string;
     const cursor = () =>
-      (sqlite.query("select last_event_seq s from sessions where task_id = ?").get(taskId) as { s: number } | null)?.s ?? 0;
+      (
+        sqlite.query("select count(*) s from events where session_id = (select id from sessions where task_id = ?)").get(taskId) as {
+          s: number;
+        }
+      ).s;
     const total = EVENTS + 1 + 1; // events, the adapter's `settled` event, the result
     const at = (f: number) => Math.ceil(total * f);
     const status = () => (sqlite.query("select status from tasks where id = ?").get(taskId) as { status: string }).status;
@@ -122,15 +126,15 @@ test.skipIf(noGit !== undefined)(
 
     // ---- the plan's assertions
     const events = sqlite
-      .query("select seq, type, payload from events where session_id = (select id from sessions where task_id = ?) order by seq")
-      .all(taskId) as { seq: number; type: string; payload: string }[];
+      .query("select id, type, payload from events where session_id = (select id from sessions where task_id = ?) order by rowid")
+      .all(taskId) as { id: string; type: string; payload: string }[];
     const [dirOf] = sessionDirs(dir);
     const lines = readFileSync(join(must(dirOf, "dirOf"), "events.jsonl"), "utf8")
       .trim()
       .split("\n")
-      .map((l) => JSON.parse(l) as { type: string; payload: { i?: number; pid?: number } });
+      .map((l) => JSON.parse(l) as { id: string; type: string; payload: { i?: number; pid?: number } });
     expect(lines).toHaveLength(EVENTS + 1);
-    expect(events.map((e) => e.seq)).toEqual(Array.from({ length: lines.length + 1 }, (_, i) => i + 1)); // 1..N then the result, once each
+    expect(events.slice(0, -1).map((e) => e.id)).toEqual(lines.map((l) => l.id)); // every line once, in emit order, then the result
     expect(events.slice(0, -1).map((e) => e.type)).toEqual(lines.map((l) => l.type));
     expect(must(events.at(-1), "value").type).toBe("result");
     expect(JSON.parse(must(events.at(-1), "value").payload)).toMatchObject({ status: "completed" });

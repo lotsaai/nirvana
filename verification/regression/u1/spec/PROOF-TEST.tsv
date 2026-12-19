@@ -1,0 +1,11 @@
+variant	targeted_invariant	lemma
+v_C1_claimAnyStatus	inv_C1	inv1_step
+v_C2a_holderAnyWorker	inv_C2	inv_C2_of
+v_C2b_holderIgnoresExpiry	inv_C2	inv_C2_of
+v_C2c_claimReplayRenews	inv_C2	inv_C2_of
+v_C3_noCutAfterResult	inv_C3	inv3_step
+v_C4_settleKeepsTask	inv_C4	inv_C4_of
+v_C5_storesStoredId	inv_C5	s5_step
+v_C5_reversedBatch	inv_C5	s5_step
+v_C6_reportStored	inv_C6	inv_C6_of
+v_C7c_expiredNotRecorded	inv_C7c	inv_C7c_of

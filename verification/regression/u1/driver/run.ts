@@ -11,6 +11,8 @@
  *      MAX_ATTEMPTS;
  *   5. clockback: spec/clockback.qnt: claim, clock to expiresAt, renew refused lease_expired, clock back, renew again,
  *      reads.
+ *   6. foreign (R4-U01, F1 fixed): code/foreign.qnt: two sessions of task 1 on two leases; a batch holding an id stored
+ *      under the first session is refused bad_frame, nothing stored; then fresh ids are stored.
  *   Every phase generates through quint-connect (TypeScript backend, deterministic for a seed) with `--invariants`
  *   all ten of props.qnt's invariants, so quint also checks them on every generated state.
  * The run is red unless every reply check and directed target was reached (REACH below) and trace coverage
@@ -40,7 +42,7 @@ let replayed = 0;
 
 // ---- 0. pins and assumes of the spec this run generates from
 const SPEC = join(UNIT, "code");
-const PINNED = ["model.qnt", "props.qnt", "rap_min.qnt", "guided.qnt", "twotask.qnt", "clockback.qnt", "ASSUMES.tsv"];
+const PINNED = ["model.qnt", "props.qnt", "rap_min.qnt", "guided.qnt", "twotask.qnt", "clockback.qnt", "foreign.qnt", "ASSUMES.tsv"];
 for (const args of [
   ["bash", join(TOOLS, "check_spec_pins.sh"), SPEC, "PINS.sha256", ...PINNED],
   ["python3", join(TOOLS, "check_assumes.py"), SPEC, "PINS.sha256", "ASSUMES.tsv"],
@@ -60,7 +62,17 @@ const phases = [
   { name: "guided", spec: "guided.qnt", main: "guided", step: "guidedStep", dir: "traces/guided", tasks: [1], n: N, steps: MAX_STEPS },
   { name: "exhaust", spec: "guided.qnt", main: "guided", step: "exhaustStep", dir: "traces/exhaust", tasks: [1], n: N, steps: MAX_STEPS },
   { name: "twotask", spec: "twotask.qnt", main: "twotask", step: "twoTaskStep", dir: "traces/twotask", tasks: [1, 2], n: 50, steps: 12 },
-  { name: "clockback", spec: "clockback.qnt", main: "clockback", step: "clockBackStep", dir: "traces/clockback", tasks: [1], n: 20, steps: 8 },
+  {
+    name: "clockback",
+    spec: "clockback.qnt",
+    main: "clockback",
+    step: "clockBackStep",
+    dir: "traces/clockback",
+    tasks: [1],
+    n: 20,
+    steps: 8,
+  },
+  { name: "foreign", spec: "foreign.qnt", main: "foreign", step: "foreignStep", dir: "traces/foreign", tasks: [1], n: 20, steps: 12 },
 ];
 const traceFiles: string[] = [];
 for (const p of phases) {
@@ -69,7 +81,9 @@ for (const p of phases) {
   mkdirSync(dir, { recursive: true });
   // quint-connect replays every *.itf.json in its trace directory: start from an empty one
   for (const f of readdirSync(dir)) if (f.endsWith(".itf.json")) rmSync(join(dir, f));
-  console.log(`phase ${p.name}: spec/${p.spec} --main ${p.main} --step ${p.step}, backend typescript, n-traces ${p.n}, max-samples ${p.n}, max-steps ${p.steps}, seed ${SEED}, invariants ${HOLDING.join(" ")}`);
+  console.log(
+    `phase ${p.name}: spec/${p.spec} --main ${p.main} --step ${p.step}, backend typescript, n-traces ${p.n}, max-samples ${p.n}, max-steps ${p.steps}, seed ${SEED}, invariants ${HOLDING.join(" ")}`,
+  );
   const before = counters.traces;
   try {
     const result = await run({
@@ -127,6 +141,11 @@ const REACH = [
   "renew after clock back stays refused",
   "read sees a dead lease",
   "claim sees a dead lease",
+  // R4-U01 (seq-free): a resent stored id skipped beside a new one; hello_ok.stored names a stored id
+  "ingest skips a stored id",
+  "hello_ok.stored names a stored id",
+  // R4-U01 F1 fixed: a frame carrying an id stored under another session is refused bad_frame (phase foreign)
+  "ingest refuses a foreign id (bad_frame)",
 ];
 for (const k of REACH) {
   if (!counters.reach.get(k)) {
@@ -137,7 +156,9 @@ for (const k of REACH) {
 
 // ---- trace coverage over every trace the phases wrote
 const cov = Bun.spawnSync(["bash", join(TOOLS, "trace_coverage.sh"), join(UNIT, "ACTIONS.txt"), ...traceFiles], { env: process.env });
-console.log(`trace coverage: trace_coverage.sh ACTIONS.txt <${traceFiles.length} traces>\n${(cov.stdout.toString() + cov.stderr.toString()).trim()}`);
+console.log(
+  `trace coverage: trace_coverage.sh ACTIONS.txt <${traceFiles.length} traces>\n${(cov.stdout.toString() + cov.stderr.toString()).trim()}`,
+);
 if (cov.exitCode !== 0) green = false;
 
 console.log(`code under test: ${PKG}`);

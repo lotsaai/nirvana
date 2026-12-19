@@ -88,8 +88,8 @@ describe.skipIf(!INTEGRATION)("pi adapter (real openai-codex model)", () => {
       expect(existsSync(join(ws.path, "hello.ts"))).toBe(true);
       const ran = await run(["bun", "hello.ts"], ws.path, safeEnv());
       expect(ran.stdout.trim()).toBe("hi");
-      // seq strictly increasing 1..n, settled last
-      expect(a.events.every((e, i) => e.seq === i + 1)).toBe(true);
+      // one distinct id per event, settled last
+      expect(new Set(a.events.map((e) => e.id)).size).toBe(a.events.length);
       expect(a.events.at(-1)?.event.type).toBe("settled");
     },
     TEST_TIMEOUT_MS,

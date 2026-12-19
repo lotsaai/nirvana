@@ -12,11 +12,8 @@ function withSession(committed = 3) {
   const t = addTask(db);
   const { leaseId } = claim(db, { taskId: t, workerId: w, ttlMs: 1000, now: at(0) }) as { leaseId: string };
   const s = newId();
-  db.insert(sessions)
-    .values({ id: s, taskId: t, leaseId, workerId: w, runner: "claude", lastEventSeq: committed, lastActivityAt: 1, createdAt: 1 })
-    .run();
-  for (let seq = 1; seq <= committed; seq++)
-    db.insert(events).values({ id: newId(), sessionId: s, seq, type: "msg", ts: "t", payload: { seq } }).run();
+  db.insert(sessions).values({ id: s, taskId: t, leaseId, workerId: w, runner: "claude", lastActivityAt: 1, createdAt: 1 }).run();
+  for (let n = 1; n <= committed; n++) db.insert(events).values({ id: newId(), sessionId: s, type: "msg", ts: "t", payload: { n } }).run();
   return { db, sqlite, w, t, leaseId, s };
 }
 const state = (db: ReturnType<typeof memDb>["db"], s: string, t: string, l: string) => ({
@@ -28,7 +25,7 @@ const state = (db: ReturnType<typeof memDb>["db"], s: string, t: string, l: stri
     .from(events)
     .where(eq(events.sessionId, s))
     .all()
-    .map((e) => e.seq),
+    .map((e) => (e.payload !== null && typeof e.payload === "object" && !Array.isArray(e.payload) ? e.payload.n : null)),
 });
 
 test("sweep releases the lease, requeues the task and interrupts the session; committed events stay", () => {

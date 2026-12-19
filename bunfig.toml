@@ -1,0 +1,3 @@
+[test]
+# Only the packages hold tests; verification scratch copies of packages/ must never be collected.
+root = "packages"

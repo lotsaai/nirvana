@@ -12,3 +12,7 @@ hk = "latest"
 pkl = "latest"
 betterleaks = "latest"
 "npm:@informalsystems/quint" = "latest"
+# Quint's TLC backend runs on the JVM.
+java = "latest"
+python = "latest"
+lean = "latest"

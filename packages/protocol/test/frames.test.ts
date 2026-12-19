@@ -12,7 +12,7 @@ import {
   newId,
 } from "../src/index.ts";
 
-const ev = (seq: number, payload: Json = { i: seq }) => ({ seq, ts: "t", type: "msg", payload });
+const ev = (i: number, payload: Json = { i }) => ({ id: newId(), ts: "t", type: "msg", payload });
 const ok = (schema: { safeParse(v: Json): { success: boolean } }, v: Json) => expect(schema.safeParse(v).success).toBe(true);
 const bad = (schema: { safeParse(v: Json): { success: boolean } }, v: Json) => expect(schema.safeParse(v).success).toBe(false);
 
@@ -27,6 +27,34 @@ describe("hello", () => {
     bad(HelloFrame, { t: "hello", role: "worker", token: "x", tags: [], runners: ["codex"], capacity: { slots: 1 } });
     bad(HelloFrame, { t: "hello", role: "worker", token: "x", tags: [], runners: [], capacity: { slots: 0 } });
     bad(HelloFrame, { t: "hello", role: "worker", token: "x", tags: [], runners: [], capacity: { slots: 1 }, sessions: ["not-an-id"] });
+    const S = newId();
+    ok(HelloFrame, {
+      t: "hello",
+      role: "worker",
+      token: "x",
+      tags: [],
+      runners: [],
+      capacity: { slots: 1 },
+      sessions: [{ session_id: S, unacked: [newId()] }],
+    });
+    bad(HelloFrame, {
+      t: "hello",
+      role: "worker",
+      token: "x",
+      tags: [],
+      runners: [],
+      capacity: { slots: 1 },
+      sessions: [{ session_id: S, unacked: ["1"] }],
+    });
+    bad(HelloFrame, {
+      t: "hello",
+      role: "worker",
+      token: "x",
+      tags: [],
+      runners: [],
+      capacity: { slots: 1 },
+      sessions: [{ session_id: S }],
+    });
   });
 });
 
@@ -55,9 +83,10 @@ describe("worker frames", () => {
     bad(WorkerFrame, { t: "claim", rid: newId() }); // no task
     bad(WorkerFrame, { t: "claim", rid: newId(), task_id: T, extra: 1 });
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [] });
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(0)] });
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [{ ...ev(1), seq: 1.5 }] });
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [{ seq: 1, ts: "t", type: "", payload: 1 }] });
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [{ ...ev(1), id: crypto.randomUUID() }] }); // v4 id
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [{ ts: "t", type: "msg", payload: 1 }] }); // no id
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [{ ...ev(1), extra: 1 }] }); // strict
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [{ id: newId(), ts: "t", type: "", payload: 1 }] });
     bad(WorkerFrame, { t: "session_open", rid: newId(), session_id: S, task_id: T, lease_id: L, runner: "any", workspace: null });
     bad(WorkerFrame, {
       t: "session_open",
@@ -111,8 +140,8 @@ describe("admin frames", () => {
     ok(AdminFrame, { t: "task.list", rid: newId(), status: "queued", limit: 10 });
     ok(AdminFrame, { t: "task.cancel", rid: newId(), task_id: T });
     ok(AdminFrame, { t: "worker.add", rid: newId(), tags: ["linux"], runners: ["claude"], capacity: { slots: 1 } });
-    ok(AdminFrame, { t: "transcript.read", rid: newId(), task_id: T, after_seq: 3 });
-    ok(AdminFrame, { t: "transcript.follow", rid: newId(), session_id: newId(), after_seq: 0 });
+    ok(AdminFrame, { t: "transcript.read", rid: newId(), task_id: T, after_id: newId() });
+    ok(AdminFrame, { t: "transcript.follow", rid: newId(), session_id: newId() });
   });
   test("malformed: base ref, exactly one transcript target, unknown status", () => {
     bad(AdminFrame, { t: "task.create", rid: newId(), title: "t", prompt: "p", repo: "/r", base_ref: "main~1" });
@@ -122,7 +151,7 @@ describe("admin frames", () => {
     bad(AdminFrame, { t: "task.list", rid: newId(), limit: 1000 });
     bad(AdminFrame, { t: "transcript.read", rid: newId() });
     bad(AdminFrame, { t: "transcript.read", rid: newId(), task_id: T, session_id: newId() });
-    bad(AdminFrame, { t: "transcript.follow", rid: newId(), task_id: T, after_seq: -1 });
+    bad(AdminFrame, { t: "transcript.follow", rid: newId(), task_id: T, after_id: "3" });
     bad(AdminFrame, { t: "task.get", rid: newId(), task_id: crypto.randomUUID() });
   });
   test("each role's frame types are disjoint", () => {
@@ -135,7 +164,8 @@ describe("admin frames", () => {
 describe("server frames", () => {
   test("parse leniently", () => {
     ok(ServerFrame, { t: "res", rid: newId(), ok: true, anything: [1] });
-    ok(ServerFrame, { t: "ack", session_id: newId(), seq: 3 });
+    ok(ServerFrame, { t: "ack", session_id: newId(), ids: [newId()] });
+    bad(ServerFrame, { t: "ack", session_id: newId(), ids: ["3"] });
     ok(ServerFrame, { t: "nack", session_id: newId(), reason: "stale_lease" });
     ok(ServerFrame, { t: "follow_end", session_id: newId(), reason: "completed" });
     bad(ServerFrame, { t: "res", ok: true });

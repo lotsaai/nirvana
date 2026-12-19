@@ -53,12 +53,16 @@ async function setup(o: { cp?: Parameters<typeof startHarness>[0]; slots?: numbe
 const cpTask = (h: Harness, taskId: string) =>
   (h.sqlite.query("select status from tasks where id = ?").get(taskId) as { status: string }).status;
 const sessionOf = (h: Harness, taskId: string) =>
-  h.sqlite.query("select id, status, result, last_event_seq from sessions where task_id = ? order by created_at desc").get(taskId) as {
+  h.sqlite.query("select id, status, result from sessions where task_id = ? order by created_at desc").get(taskId) as {
     id: string;
     status: string;
     result: string | null;
-    last_event_seq: number;
   } | null;
+/** Events the control plane stored for the task's latest session. */
+const storedCount = (h: Harness, taskId: string) => {
+  const s = sessionOf(h, taskId);
+  return s ? (h.sqlite.query("select count(*) n from events where session_id = ?").get(s.id) as { n: number }).n : 0;
+};
 
 for (const [prefer, skip] of [
   ["jj", noJj],
@@ -123,11 +127,11 @@ describe("stale writer", () => {
     await d1.start();
     const taskId = await s.h.createTask({ prompt: prompt({ events: 1_000_000, intervalMs: 1 }) });
     const first = await waitFor(() => d1.store.forTask(taskId)[0], "the claim");
-    await waitFor(() => (sessionOf(s.h, taskId)?.last_event_seq ?? 0) >= 5, "some events at the control plane");
+    await waitFor(() => storedCount(s.h, taskId) >= 5, "some events at the control plane");
     const pid = must(must(d1.store.get(first.id), "d1.store.get(first.id)").pid, "value");
     await d1.crash(); // the daemon is down; its child keeps writing the log
     expect(alive(pid)).toBe(true);
-    const committed = must(sessionOf(s.h, taskId), "sessionOf(s.h, taskId)").last_event_seq;
+    const committed = storedCount(s.h, taskId);
 
     // past the TTL: the sweep takes the lease; another worker claims the task
     clock += 31_000;

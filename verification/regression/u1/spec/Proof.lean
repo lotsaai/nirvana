@@ -1,15 +1,16 @@
 import Quint
 
-/-! S2-U17: Veil step-route proof of the U1 lease properties C1-C6 and C7c on the re-frozen design model
-(spec/u1 model.qnt and props.qnt), updated from S7-U01's Proof.lean.
+/-! R2-U01: Veil step-route proof of the U1 lease properties C1-C6 and C7c on the repaired design model (no
+integer sequence numbers: event ids compared with `==` only, events stored as a list in arrival order; C3 and C5
+restated), updated from the pinned spec/u1 Proof.lean (S2-U17, from S7-U01's).
 
 Obligations: `inv_C1_holds`, `inv_C2_holds`, `inv_C3_holds`, `inv_C4_holds`, `inv_C5_holds`, `inv_C6_holds`,
-`inv_C7c_holds`, for every value of the constants that the approved assumes accept (`assume maxSeqNonNeg = MAX_SEQ >=
-0`, `assume leaseIdsBelowBig = LEASE_IDS.forall(i => i != NO_ID and i < BIG)`, `assume maxAttemptsPos = MAX_ATTEMPTS
->= 1`; owner rulings s2/RULINGS-2026-12-19T0504Z-u1-assumes.md and the coordinator's constant-sanity amendments),
-which Veil passes to every step as `assumptions th`. Supporting invariants are Lean structures here (`Inv1`, `InvB`,
-`InvA`, `Inv3`, `Inv5`, `Inv4`); nothing is added to the .qnt files. Every theorem other than the obligations carries
-a `#guard_msgs` axiom audit. C7 and C8 are not proved here (S2-U17 PROOF.md). -/
+`inv_C7c_holds`, for every value of the constants that the approved assumes accept (`assume leaseIdsBelowBig =
+LEASE_IDS.forall(i => i != NO_ID and i < BIG)`, `assume maxAttemptsPos = MAX_ATTEMPTS >= 1`; owner rulings
+s2/RULINGS-2026-12-19T0504Z-u1-assumes.md and the coordinator's constant-sanity amendments; `maxSeqNonNeg` went with
+MAX_SEQ), which Veil passes to every step as `assumptions th`. Supporting invariants are Lean structures here (`Inv1`,
+`InvB`, `InvA`, `Inv3`, `FreshOk`, `Inv4`) and the step predicate `S5`; nothing is added to the .qnt files. Every
+theorem other than the obligations carries a `#guard_msgs` axiom audit. C7 and C8 are not proved here. -/
 
 quint_module "props.qnt" (main := props) (invariants := [inv_C1, inv_C2, inv_C3, inv_C4, inv_C5, inv_C7c, inv_C6])
 
@@ -90,30 +91,30 @@ theorem activeLease_eq {L : Quint.Set Int} {ls : Quint.Map Int Lease} {t j : Int
 
 /-! ## The approved assumes -/
 
-/-- Veil's `assumptions` are the three approved assumes (lease ids are not `NO_ID` and are below `BIG`, `MAX_SEQ >= 0`,
+/-- Veil's `assumptions` are the two approved assumes (lease ids are not `NO_ID` and are below `BIG`,
 `MAX_ATTEMPTS >= 1`). -/
-theorem assm_all {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
-    (has : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS).assumptions
+theorem assm_all {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
+    (has : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS).assumptions
       th) :
-    (∀ i ∈ LEASE_IDS, i ≠ «model::NO_ID» ∧ i < «model::BIG») ∧ 0 ≤ MAX_SEQ ∧ 1 ≤ MAX_ATTEMPTS := by
+    (∀ i ∈ LEASE_IDS, i ≠ «model::NO_ID» ∧ i < «model::BIG») ∧ 1 ≤ MAX_ATTEMPTS := by
   cases th
   simp only [relationalTransitionSystem, Assumptions] at has
-  simp only [leaseIdsBelowBig, maxSeqNonNeg, maxAttemptsPos] at has
-  refine ⟨?_, ?_, ?_⟩ <;> simp_all
+  simp only [leaseIdsBelowBig, maxAttemptsPos] at has
+  refine ⟨?_, ?_⟩ <;> simp_all
 
 /-- info: 'props.assm_all' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms assm_all
 
-theorem assm_ok {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
-    (has : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS).assumptions
+theorem assm_ok {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
+    (has : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS).assumptions
       th) :
-    (∀ i ∈ LEASE_IDS, i < «model::BIG») ∧ 0 ≤ MAX_SEQ :=
-  ⟨fun i hi => ((assm_all has).1 i hi).2, (assm_all has).2.1⟩
+    ∀ i ∈ LEASE_IDS, i < «model::BIG» :=
+  fun i hi => ((assm_all has).1 i hi).2
 
 /-- info: 'props.assm_ok' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -268,12 +269,11 @@ theorem expS_get {S dead : Quint.Set Int} {ss : Quint.Map Int Session} {y : Int}
 #guard_msgs in
 #print axioms expS_get
 
-/-- A recording step keeps every session's opened flag, lease, task and cursor, and only interrupts running ones. -/
+/-- A recording step keeps every session's opened flag, lease and task, and only interrupts running ones. -/
 theorem expS_frame {S dead : Quint.Set Int} {ss : Quint.Map Int Session} :
     ∀ y ∈ S, (Quint.Map.get («model::expireSessions» S ss dead) y).opened = (Quint.Map.get ss y).opened ∧
       (Quint.Map.get («model::expireSessions» S ss dead) y).leaseId = (Quint.Map.get ss y).leaseId ∧
       (Quint.Map.get («model::expireSessions» S ss dead) y).taskId = (Quint.Map.get ss y).taskId ∧
-      (Quint.Map.get («model::expireSessions» S ss dead) y).lastEventSeq = (Quint.Map.get ss y).lastEventSeq ∧
       ((Quint.Map.get ss y).status ≠ .SRunning →
         (Quint.Map.get («model::expireSessions» S ss dead) y).status = (Quint.Map.get ss y).status) ∧
       ((Quint.Map.get ss y).status = .SRunning →
@@ -282,8 +282,8 @@ theorem expS_frame {S dead : Quint.Set Int} {ss : Quint.Map Int Session} :
   intro y hy
   rw [expS_get hy]
   split
-  · next h => exact ⟨rfl, rfl, rfl, rfl, fun hn => absurd h.2.2 hn, fun _ => Or.inr rfl⟩
-  · exact ⟨rfl, rfl, rfl, rfl, fun _ => rfl, fun h => Or.inl h⟩
+  · next h => exact ⟨rfl, rfl, rfl, fun hn => absurd h.2.2 hn, fun _ => Or.inr rfl⟩
+  · exact ⟨rfl, rfl, rfl, fun _ => rfl, fun h => Or.inl h⟩
 
 /-- info: 'props.expS_frame' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -487,9 +487,9 @@ theorem inv1_expire {L T dead : Quint.Set Int} {ts : Quint.Map Int Task} {ls : Q
 #guard_msgs in
 #print axioms inv1_expire
 
-theorem inv1_init {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS} {s}
+theorem inv1_init {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS} {s}
     (h : Initial th s) : Inv1 LEASE_IDS TASKS s.tasks s.leases := by
   cases h
   constructor <;> intro i hi <;> simp [Quint.Map.get_mapBy _ hi, «model::NO_LEASE»]
@@ -498,14 +498,14 @@ theorem inv1_init {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
 #guard_msgs in
 #print axioms inv1_init
 
-theorem inv1_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS} {s s'}
+theorem inv1_step {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS} {s s'}
     (h : Inv1 LEASE_IDS TASKS s.tasks s.leases) (hs : Step th s s') : Inv1 LEASE_IDS TASKS s'.tasks s'.leases := by
   cases hs with
   | claim_refuse_commitR => exact h
   | claim_recordR_commitR => exact inv1_expire h deadOk_deadOf
-  | claim_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc h1 h2 h3 =>
+  | claim_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc h1 h2 h3 =>
     refine inv1_claim
       (id := «model::minOf» (Quint.Set.filter LEASE_IDS fun i => !(Quint.Map.get s.leases i).created) «model::BIG»)
       h ht (by simp) (fun u hu => Quint.Map.get_put_of_ne _ (Ne.symm hu)) (minOf_le_dflt _ _) ?_ ?_ ?_
@@ -548,14 +548,15 @@ theorem inv1_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
   | ingest_refuse_commitR_14 => exact h
   | ingest_refuse_commitR_15 => exact h
   | ingest_refuse_commitR_16 => exact h
-  | ingest_commitR_17 =>
+  | ingest_refuse_commitR_17 => exact h
+  | ingest_commitR_18 =>
     refine inv1_frame h (shrinks_setBy fun _ => ⟨rfl, rfl, fun hr => by simp at hr⟩) fun u _ hq =>
       tasks_setBy (fun _ hk => ?_) u hq
     revert hk
     split <;> simp
-  | ingest_commitR_18 => exact h
+  | ingest_commitR_19 => exact h
   | ingest_recordR_commitR => exact inv1_expire h (deadOk_single ‹_›)
-  | ingest_refuse_commitR_20 => exact h
+  | ingest_refuse_commitR_21 => exact h
   | cancel_refuse_commitR => exact h
   | cancel_recordR_commitR => exact inv1_expire h deadOk_deadOf
   | cancel_commitR =>
@@ -596,7 +597,7 @@ theorem size_le_one {α : Type} [Ord α] [Std.TransCmp (compare : α → α → 
 #print axioms size_le_one
 
 theorem inv_C1_holds : holds% inv_C1 := by
-  intro TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS th st hr
+  intro TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS th st hr
   have h := reachable_induction (P := fun _ s => Inv1 LEASE_IDS TASKS s.tasks s.leases)
     (fun _ _ _ hi => inv1_init hi) (fun _ _ _ _ hP hst => inv1_step hP hst) th st hr
   show ∀ t ∈ TASKS, Quint.Set.size (Quint.Set.filter LEASE_IDS fun i =>
@@ -608,84 +609,222 @@ theorem inv_C1_holds : holds% inv_C1 := by
   exact h.uniq i hi.1 j hj.1 hi.2.1.1 hi.2.1.2 hj.2.1.1 hj.2.1.2 (hi.2.2.trans hj.2.2.symm)
 
 
-/-! ## ingestEvents' prefix -/
+/-! ## session_events' new items (`newItems`, R2-U01) -/
 
-theorem lastTaken_ge (M cur : Int) (seqs results : Quint.Set Int) :
-    cur ≤ «model::lastTaken» M cur seqs results := by
-  unfold «model::lastTaken»
-  refine Quint.Set.fold_induction (P := fun a => cur ≤ a) (Int.le_refl cur) ?_
-  intro acc x _ h
-  unfold «model::maxInt»
-  split <;> rename_i hh <;> simp only [decide_eq_true_eq] at hh <;> omega
+theorem foldl_inv {α β : Type} (P : β → Prop) (f : β → α → β) (l : List α) (b : β)
+    (hb : P b) (hf : ∀ b a, P b → P (f b a)) : P (l.foldl f b) := by
+  induction l generalizing b with
+  | nil => exact hb
+  | cons a l ih => exact ih _ (hf _ _ hb)
 
-/-- info: 'props.lastTaken_ge' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'props.foldl_inv' does not depend on any axioms -/
 #guard_msgs in
-#print axioms lastTaken_ge
+#print axioms foldl_inv
 
-theorem lastTaken_le (M cur : Int) (seqs results : Quint.Set Int) :
-    «model::lastTaken» M cur seqs results ≤ max cur M := by
-  unfold «model::lastTaken»
-  refine Quint.Set.fold_induction (P := fun a => a ≤ max cur M) (by omega) ?_
-  intro acc x hx h
-  simp only [Quint.Set.mem_filter, Quint.Set.mem_to] at hx
-  unfold «model::maxInt»
-  split <;> omega
+theorem foldl_inv_mem {α β : Type} (P : β → Prop) (f : β → α → β) (l : List α) (b : β)
+    (hb : P b) (hf : ∀ b, ∀ a ∈ l, P b → P (f b a)) : P (l.foldl f b) := by
+  induction l generalizing b with
+  | nil => exact hb
+  | cons a l ih =>
+    exact ih _ (hf _ _ List.mem_cons_self hb) fun b' a' ha' hb' => hf b' a' (List.mem_cons_of_mem _ ha') hb'
 
-/-- info: 'props.lastTaken_le' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'props.foldl_inv_mem' does not depend on any axioms -/
 #guard_msgs in
-#print axioms lastTaken_le
+#print axioms foldl_inv_mem
 
-theorem lastTaken_taken {M cur : Int} {seqs results : Quint.Set Int}
-    (hgt : «model::lastTaken» M cur seqs results > cur) :
-    «model::takenUpTo» M cur seqs results («model::lastTaken» M cur seqs results) = true := by
-  have key : «model::lastTaken» M cur seqs results = cur ∨
-      «model::takenUpTo» M cur seqs results («model::lastTaken» M cur seqs results) = true := by
-    unfold «model::lastTaken»
-    refine Quint.Set.fold_induction (P := fun a => a = cur ∨ «model::takenUpTo» M cur seqs results a = true)
-      (Or.inl rfl) ?_
-    intro acc x hx h
-    simp only [Quint.Set.mem_filter] at hx
-    unfold «model::maxInt»
-    split
-    · exact h
-    · exact Or.inr hx.2
-  rcases key with h | h
-  · omega
+theorem foldl_rel {α β γ : Type} (R : β → γ → Prop) (f : β → α → β) (g : γ → α → γ) (l : List α) (b : β)
+    (c : γ) (h0 : R b c) (hs : ∀ b c a, R b c → R (f b a) (g c a)) : R (l.foldl f b) (l.foldl g c) := by
+  induction l generalizing b c with
+  | nil => exact h0
+  | cons a l ih => exact ih _ _ (hs _ _ _ h0)
+
+/-- info: 'props.foldl_rel' does not depend on any axioms -/
+#guard_msgs in
+#print axioms foldl_rel
+
+theorem hasId_iff {l : List Event} {i : Int} : «model::hasId» l i = true ↔ ∃ e ∈ l, e.id = i := by
+  simp [«model::hasId», Quint.List.select, List.filter_eq_nil_iff]
+
+/-- info: 'props.hasId_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms hasId_iff
+
+theorem hasResult_iff {l : List Event} : «model::hasResult» l = true ↔ ∃ e ∈ l, e.isResult = true := by
+  simp [«model::hasResult», Quint.List.select, List.filter_eq_nil_iff]
+
+/-- info: 'props.hasResult_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms hasResult_iff
+
+theorem storedIn_iff {l : List Event} {i : Int} : storedIn l i = true ↔ ∃ e ∈ l, e.id = i := by
+  simp [storedIn, Quint.List.select, List.filter_eq_nil_iff]
+
+/-- info: 'props.storedIn_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms storedIn_iff
+
+/-- What `newItems` keeps of its accumulator for session `x`: every item is of `x`, a result item carries `pay`, no
+item's id is stored in `evs` or taken twice, and a result item, if any, is the only one and the last. -/
+structure FreshOk (evs : List Event) (x : Int) (pay : Payload) (acc : List Event) : Prop where
+  sid : ∀ e ∈ acc, e.sessionId = x
+  pay : ∀ e ∈ acc, e.isResult = true → e.payload = pay
+  out : ∀ e ∈ acc, ∀ f ∈ evs, e.id ≠ f.id
+  nodup : (acc.map (·.id)).Nodup
+  last : acc = acc.filter (fun e => !e.isResult) ++ acc.filter (fun e => e.isResult)
+  one : (acc.filter (fun e => e.isResult)).length ≤ 1
+
+theorem freshOk_nil (evs : List Event) (x : Int) (pay : Payload) : FreshOk evs x pay [] :=
+  ⟨by simp, by simp, by simp, by simp, by simp, by simp⟩
+
+/-- info: 'props.freshOk_nil' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms freshOk_nil
+
+theorem freshOk_append {evs acc : List Event} {x : Int} {pay : Payload} {e₀ : Event}
+    (h : FreshOk evs x pay acc) (hr : ¬∃ e ∈ acc, e.isResult = true) (hev : ¬∃ f ∈ evs, f.id = e₀.id)
+    (hac : ¬∃ e ∈ acc, e.id = e₀.id) (hs : e₀.sessionId = x) (hp : e₀.isResult = true → e₀.payload = pay) :
+    FreshOk evs x pay (acc ++ [e₀]) := by
+  have hnr : ∀ e ∈ acc, e.isResult = false := fun e he => by
+    cases hh : e.isResult
+    · rfl
+    · exact (hr ⟨e, he, hh⟩).elim
+  have hf1 : acc.filter (fun e => !e.isResult) = acc := List.filter_eq_self.mpr fun e he => by simp [hnr e he]
+  have hf2 : acc.filter (fun e => e.isResult) = [] := List.filter_eq_nil_iff.mpr fun e he => by simp [hnr e he]
+  constructor
+  · intro e he
+    rcases List.mem_append.mp he with he | he
+    · exact h.sid e he
+    · rw [List.mem_singleton.mp he]; exact hs
+  · intro e he hre
+    rcases List.mem_append.mp he with he | he
+    · exact h.pay e he hre
+    · rw [List.mem_singleton.mp he] at hre ⊢; exact hp hre
+  · intro e he f hf
+    rcases List.mem_append.mp he with he | he
+    · exact h.out e he f hf
+    · rw [List.mem_singleton.mp he]; exact fun hid => hev ⟨f, hf, hid.symm⟩
+  · rw [List.map_append, List.nodup_append]
+    refine ⟨h.nodup, by simp, ?_⟩
+    intro a ha b hb hab
+    simp only [List.map_cons, List.map_nil, List.mem_singleton] at hb
+    obtain ⟨e, he, rfl⟩ := List.mem_map.mp ha
+    exact hac ⟨e, he, hab.trans hb⟩
+  · cases h0 : e₀.isResult <;> simp [List.filter_append, hf1, hf2, h0]
+  · cases h0 : e₀.isResult <;> simp [List.filter_append, hf2, h0]
+
+/-- info: 'props.freshOk_append' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms freshOk_append
+
+/-- The items `newItems` stores keep `FreshOk`. -/
+theorem newItems_ok (evs : List Event) (x : Int) (batch : List Int) (results : Quint.Set Int) (pay : Payload) :
+    FreshOk evs x pay («model::newItems» evs x batch results pay) := by
+  unfold «model::newItems»
+  simp only [Quint.List.foldl]
+  refine foldl_inv (FreshOk evs x pay) _ batch [] (freshOk_nil evs x pay) ?_
+  intro acc i h
+  split
   · exact h
+  · next hc =>
+    simp only [Bool.or_eq_true, not_or] at hc
+    obtain ⟨⟨h1, h2⟩, h3⟩ := hc
+    refine freshOk_append h (fun hh => h1 (hasResult_iff.mpr hh)) (fun hh => h2 (hasId_iff.mpr hh))
+      (fun hh => h3 (hasId_iff.mpr hh)) rfl ?_
+    intro hr
+    simp_all
 
-/-- info: 'props.lastTaken_taken' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'props.newItems_ok' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms lastTaken_taken
+#print axioms newItems_ok
 
-theorem lastTaken_noResult {M cur : Int} {seqs results : Quint.Set Int}
-    (hgt : «model::lastTaken» M cur seqs results > cur) :
-    ∀ j, 1 ≤ j → j ≤ M → cur < j → j < «model::lastTaken» M cur seqs results → j ∉ results := by
-  have ht := lastTaken_taken hgt
-  simp only [«model::takenUpTo», Bool.and_eq_true, decide_eq_true_eq, Quint.Set.forall_eq_true,
-    Quint.Set.mem_to, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not,
-    Quint.Set.mem_eq_true] at ht
-  intro j h1 h2 h3 h4 hj
-  have := ht.2 j ⟨h1, h2⟩
-  grind
+/-- An events frame whose every id is stored stores nothing. -/
+theorem newItems_nil {evs : List Event} {x : Int} {batch : List Int} {results : Quint.Set Int} {pay : Payload}
+    (h : ∀ i ∈ batch, ∃ e ∈ evs, e.id = i) : «model::newItems» evs x batch results pay = [] := by
+  unfold «model::newItems»
+  simp only [Quint.List.foldl]
+  refine foldl_inv_mem (fun acc => acc = []) _ batch [] rfl ?_
+  intro acc i hi hacc
+  subst hacc
+  rw [if_pos (by simp [hasId_iff.mpr (h i hi)])]
 
-/-- info: 'props.lastTaken_noResult' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'props.newItems_nil' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms lastTaken_noResult
+#print axioms newItems_nil
 
-theorem lastTaken_contig {M cur : Int} {seqs results : Quint.Set Int}
-    (hgt : «model::lastTaken» M cur seqs results > cur) :
-    ∀ j, 1 ≤ j → j ≤ M → cur < j → j ≤ «model::lastTaken» M cur seqs results → j ∈ seqs := by
-  have ht := lastTaken_taken hgt
-  simp only [«model::takenUpTo», Bool.and_eq_true, decide_eq_true_eq, Quint.Set.forall_eq_true,
-    Quint.Set.mem_to, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not,
-    Quint.Set.mem_eq_true] at ht
-  intro j h1 h2 h3 h4
-  have := ht.1.2 j ⟨h1, h2⟩
-  grind
+/-- C2's pure replay of an events frame: every id of the batch is stored. -/
+theorem all_stored {evs : List Event} {batch : List Int}
+    (h : Quint.List.select batch (fun i => !storedIn evs i) = []) : ∀ i ∈ batch, ∃ e ∈ evs, e.id = i := by
+  intro i hi
+  have hn := List.filter_eq_nil_iff.mp h i hi
+  exact storedIn_iff.mp (by simpa using hn)
 
-/-- info: 'props.lastTaken_contig' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'props.all_stored' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms lastTaken_contig
+#print axioms all_stored
+
+/-- The ids of the items `newItems` stores are, in order, a prefix of the batch's ids not stored yet (props'
+`unstoredIds`). -/
+theorem newItems_prefix (evs : List Event) (x : Int) (batch : List Int) (results : Quint.Set Int) (pay : Payload) :
+    ((«model::newItems» evs x batch results pay).map (·.id)) <+: unstoredIds evs batch := by
+  unfold «model::newItems» unstoredIds
+  simp only [Quint.List.foldl]
+  refine (foldl_rel (fun (a : List Event) (b : List Int) =>
+      a.map (·.id) <+: b ∧ ((¬∃ e ∈ a, e.isResult = true) → a.map (·.id) = b)) _ _ batch [] []
+      ⟨List.nil_prefix, fun _ => rfl⟩ ?_).1
+  intro a b i ⟨hp, he⟩
+  by_cases hr : ∃ e ∈ a, e.isResult = true
+  · have hc : («model::hasResult» a || «model::hasId» evs i || «model::hasId» a i) = true := by
+      simp [hasResult_iff.mpr hr]
+    rw [if_pos hc]
+    refine ⟨?_, fun hn => (hn hr).elim⟩
+    split
+    · exact hp
+    · exact hp.trans (List.prefix_append _ _)
+  · have hab := he hr
+    subst hab
+    have hres : ¬«model::hasResult» a = true := fun hh => hr (hasResult_iff.mp hh)
+    by_cases hs : (∃ f ∈ evs, f.id = i) ∨ (∃ e ∈ a, e.id = i)
+    · have hc : («model::hasResult» a || «model::hasId» evs i || «model::hasId» a i) = true := by
+        rcases hs with hs | hs <;> simp [hasId_iff.mpr hs]
+      have hd : (storedIn evs i || decide (Quint.List.select (a.map (·.id)) (fun j => decide (j = i)) ≠ [])) = true := by
+        rcases hs with hs | ⟨e, he, hei⟩
+        · simp [storedIn_iff.mpr hs]
+        · simp [Quint.List.select, List.filter_eq_nil_iff]
+          exact Or.inr ⟨e, he, hei⟩
+      rw [if_pos hc, if_pos hd]
+      exact ⟨List.prefix_refl _, fun _ => rfl⟩
+    · have hc : ¬(«model::hasResult» a || «model::hasId» evs i || «model::hasId» a i) = true := by
+        simp only [Bool.or_eq_true, not_or]
+        exact ⟨⟨hres, fun hh => hs (Or.inl (hasId_iff.mp hh))⟩, fun hh => hs (Or.inr (hasId_iff.mp hh))⟩
+      have hd : ¬(storedIn evs i || decide (Quint.List.select (a.map (·.id)) (fun j => decide (j = i)) ≠ [])) = true := by
+        intro hh
+        simp only [Bool.or_eq_true, decide_eq_true_eq] at hh
+        rcases hh with hh | hh
+        · exact hs (Or.inl (storedIn_iff.mp hh))
+        · obtain ⟨j, hj⟩ := List.exists_mem_of_ne_nil _ hh
+          simp only [Quint.List.select, List.mem_filter, decide_eq_true_eq] at hj
+          obtain ⟨hj1, rfl⟩ := hj
+          obtain ⟨e, he, rfl⟩ := List.mem_map.mp hj1
+          exact hs (Or.inr ⟨e, he, rfl⟩)
+      rw [if_neg hc, if_neg hd]
+      exact ⟨by simp, fun _ => by simp⟩
+
+/-- info: 'props.newItems_prefix' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms newItems_prefix
+
+theorem idsOf_eq (l : List Event) : idsOf l = l.map (·.id) := by
+  unfold idsOf
+  simp only [Quint.List.foldl]
+  suffices h : ∀ acc : List Int, l.foldl (fun a e => a ++ [e.id]) acc = acc ++ l.map (·.id) by
+    simpa using h []
+  induction l with
+  | nil => intro acc; simp
+  | cons e l ih => intro acc; simp [ih]
+
+/-- info: 'props.idsOf_eq' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms idsOf_eq
 
 theorem sessionStatusOf_ne (p : Payload) : «model::sessionStatusOf» p ≠ .SRunning := by
   unfold «model::sessionStatusOf»
@@ -697,44 +836,78 @@ theorem sessionStatusOf_ne (p : Payload) : «model::sessionStatusOf» p ≠ .SRu
 #guard_msgs in
 #print axioms sessionStatusOf_ne
 
-/-! ## C3: one result item per session, last, and nothing after it -/
+/-! ## A session's stored items after a step appends the items `R` of session `x` -/
 
-/-- The event invariants: a stored item belongs to an opened session of the instance and is at or below its
-cursor; a result item is at the cursor and its session is no longer running; a session stores one item per seq. -/
-structure Inv3 (S : Quint.Set Int) (ss : Quint.Map Int Session) (evs : Quint.Set Event) : Prop where
+theorem rows_append_other {evs R : List Event} {x y : Int} (hR : ∀ e ∈ R, e.sessionId = x) (hy : y ≠ x) :
+    rowsOf (evs ++ R) y = rowsOf evs y ∧ resultRowsOf (evs ++ R) y = resultRowsOf evs y ∧
+      otherRowsOf (evs ++ R) y = otherRowsOf evs y := by
+  have hn : ∀ e ∈ R, ¬ e.sessionId = y := fun e he h => hy (h.symm.trans (hR e he))
+  have h1 : R.filter (fun e => decide (e.sessionId = y)) = [] :=
+    List.filter_eq_nil_iff.mpr fun e he => by simp [hn e he]
+  have h2 : R.filter (fun e => decide (e.sessionId = y) && e.isResult) = [] :=
+    List.filter_eq_nil_iff.mpr fun e he => by simp [hn e he]
+  have h3 : R.filter (fun e => decide (e.sessionId = y) && !e.isResult) = [] :=
+    List.filter_eq_nil_iff.mpr fun e he => by simp [hn e he]
+  refine ⟨?_, ?_, ?_⟩ <;>
+    simp only [rowsOf, resultRowsOf, otherRowsOf, Quint.List.select, List.filter_append, h1, h2, h3, List.append_nil]
+
+/-- info: 'props.rows_append_other' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms rows_append_other
+
+theorem rows_append_self {evs R : List Event} {x : Int} (hR : ∀ e ∈ R, e.sessionId = x) :
+    rowsOf (evs ++ R) x = rowsOf evs x ++ R ∧
+      resultRowsOf (evs ++ R) x = resultRowsOf evs x ++ R.filter (fun e => e.isResult) ∧
+      otherRowsOf (evs ++ R) x = otherRowsOf evs x ++ R.filter (fun e => !e.isResult) := by
+  have h1 : R.filter (fun e => decide (e.sessionId = x)) = R :=
+    List.filter_eq_self.mpr fun e he => by simp [hR e he]
+  have h2 : R.filter (fun e => decide (e.sessionId = x) && e.isResult) = R.filter (fun e => e.isResult) :=
+    List.filter_congr fun e he => by simp [hR e he]
+  have h3 : R.filter (fun e => decide (e.sessionId = x) && !e.isResult) = R.filter (fun e => !e.isResult) :=
+    List.filter_congr fun e he => by simp [hR e he]
+  refine ⟨?_, ?_, ?_⟩ <;>
+    simp only [rowsOf, resultRowsOf, otherRowsOf, Quint.List.select, List.filter_append, h1, h2, h3]
+
+/-- info: 'props.rows_append_self' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms rows_append_self
+
+/-! ## C3: one result item per session, its last stored item, and nothing stored after it -/
+
+/-- The event invariants: a stored item belongs to an opened session of the instance; a result item's session is no
+longer running; each session's stored items are its other items followed by its result items, of which there is at
+most one; no two stored items carry one id. -/
+structure Inv3 (S : Quint.Set Int) (ss : Quint.Map Int Session) (evs : List Event) : Prop where
   ses : ∀ e ∈ evs, e.sessionId ∈ S
   opened : ∀ e ∈ evs, (Quint.Map.get ss e.sessionId).opened = true
-  le : ∀ e ∈ evs, e.seq ≤ (Quint.Map.get ss e.sessionId).lastEventSeq
-  res : ∀ e ∈ evs, e.isResult = true →
-    e.seq = (Quint.Map.get ss e.sessionId).lastEventSeq ∧ (Quint.Map.get ss e.sessionId).status ≠ .SRunning
-  uniq : ∀ e₁ ∈ evs, ∀ e₂ ∈ evs, e₁.sessionId = e₂.sessionId → e₁.seq = e₂.seq → e₁ = e₂
+  res : ∀ e ∈ evs, e.isResult = true → (Quint.Map.get ss e.sessionId).status ≠ .SRunning
+  last : ∀ y, rowsOf evs y = otherRowsOf evs y ++ resultRowsOf evs y
+  one : ∀ y, (resultRowsOf evs y).length ≤ 1
+  nodup : (evs.map (·.id)).Nodup
 
-theorem inv3_frame {S : Quint.Set Int} {ss ss' : Quint.Map Int Session} {evs : Quint.Set Event}
+theorem inv3_frame {S : Quint.Set Int} {ss ss' : Quint.Map Int Session} {evs : List Event}
     (h : Inv3 S ss evs)
     (hf : ∀ y ∈ S, (Quint.Map.get ss' y).opened = (Quint.Map.get ss y).opened ∧
-      (Quint.Map.get ss' y).lastEventSeq = (Quint.Map.get ss y).lastEventSeq ∧
       ((Quint.Map.get ss' y).status = .SRunning → (Quint.Map.get ss y).status = .SRunning)) :
     Inv3 S ss' evs := by
   constructor
   · exact h.ses
   · intro e he; rw [(hf _ (h.ses e he)).1]; exact h.opened e he
-  · intro e he; rw [(hf _ (h.ses e he)).2.1]; exact h.le e he
-  · intro e he hr
-    obtain ⟨_, b, c⟩ := hf _ (h.ses e he)
-    obtain ⟨r1, r2⟩ := h.res e he hr
-    exact ⟨r1.trans b.symm, fun hs => r2 (c hs)⟩
-  · exact h.uniq
+  · intro e he hr hs
+    exact h.res e he hr ((hf _ (h.ses e he)).2 hs)
+  · exact h.last
+  · exact h.one
+  · exact h.nodup
 
 /-- info: 'props.inv3_frame' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms inv3_frame
 
 theorem ses_ite {P : Prop} {_ : Decidable P} {s r : Session}
-    (hr : r.opened = s.opened ∧ r.lastEventSeq = s.lastEventSeq ∧ r.status ≠ .SRunning) :
-    (if P then r else s).opened = s.opened ∧ (if P then r else s).lastEventSeq = s.lastEventSeq ∧
-      ((if P then r else s).status = .SRunning → s.status = .SRunning) := by
+    (hr : r.opened = s.opened ∧ r.status ≠ .SRunning) :
+    (if P then r else s).opened = s.opened ∧ ((if P then r else s).status = .SRunning → s.status = .SRunning) := by
   by_cases hp : P
-  · simp only [hp, ↓reduceIte]; exact ⟨hr.1, hr.2.1, fun h => absurd h hr.2.2⟩
+  · simp only [hp, ↓reduceIte]; exact ⟨hr.1, fun h => absurd h hr.2⟩
   · simp [hp]
 
 /-- info: 'props.ses_ite' depends on axioms: [propext] -/
@@ -743,10 +916,8 @@ theorem ses_ite {P : Prop} {_ : Decidable P} {s r : Session}
 
 theorem ses_mapBy {S : Quint.Set Int} {ss : Quint.Map Int Session} {f : Int → Session}
     (hf : ∀ y ∈ S, (f y).opened = (Quint.Map.get ss y).opened ∧
-      (f y).lastEventSeq = (Quint.Map.get ss y).lastEventSeq ∧
       ((f y).status = .SRunning → (Quint.Map.get ss y).status = .SRunning)) :
     ∀ y ∈ S, (Quint.Map.get (Quint.Map.mapBy S f) y).opened = (Quint.Map.get ss y).opened ∧
-      (Quint.Map.get (Quint.Map.mapBy S f) y).lastEventSeq = (Quint.Map.get ss y).lastEventSeq ∧
       ((Quint.Map.get (Quint.Map.mapBy S f) y).status = .SRunning → (Quint.Map.get ss y).status = .SRunning) := by
   intro y hy
   rw [Quint.Map.get_mapBy _ hy]
@@ -756,97 +927,93 @@ theorem ses_mapBy {S : Quint.Set Int} {ss : Quint.Map Int Session} {f : Int → 
 #guard_msgs in
 #print axioms ses_mapBy
 
-theorem inv3_put_fresh {S : Quint.Set Int} {ss : Quint.Map Int Session} {evs : Quint.Set Event} {x : Int}
+theorem inv3_put_fresh {S : Quint.Set Int} {ss : Quint.Map Int Session} {evs : List Event} {x : Int}
     {v : Session} (h : Inv3 S ss evs) (hx : ¬(Quint.Map.get ss x).opened = true) :
     Inv3 S (Quint.Map.put ss x v) evs := by
   have hne : ∀ e ∈ evs, x ≠ e.sessionId := fun e he hxe => hx (by rw [hxe]; exact h.opened e he)
   constructor
   · exact h.ses
   · intro e he; rw [Quint.Map.get_put_of_ne _ (hne e he)]; exact h.opened e he
-  · intro e he; rw [Quint.Map.get_put_of_ne _ (hne e he)]; exact h.le e he
   · intro e he hr; rw [Quint.Map.get_put_of_ne _ (hne e he)]; exact h.res e he hr
-  · exact h.uniq
+  · exact h.last
+  · exact h.one
+  · exact h.nodup
 
 /-- info: 'props.inv3_put_fresh' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms inv3_put_fresh
 
-theorem inv3_ingest {S : Quint.Set Int} {ss : Quint.Map Int Session} {evs : Quint.Set Event}
-    {x : Int} {seqs results : Quint.Set Int} {last : Int} {pay : Payload} {v : Session}
-    (h : Inv3 S ss evs) (hx : x ∈ S) (hop : (Quint.Map.get ss x).opened = true)
-    (hrun : (Quint.Map.get ss x).status = .SRunning)
-    (hcur : (Quint.Map.get ss x).lastEventSeq ≤ last)
-    (hvop : v.opened = true) (hvlast : v.lastEventSeq = last)
-    (hres : ∀ k ∈ seqs, (Quint.Map.get ss x).lastEventSeq < k → k ≤ last → k ∈ results →
-      k = last ∧ v.status ≠ .SRunning) :
-    Inv3 S (Quint.Map.put ss x v)
-      (Quint.Set.union evs
-        ((seqs.filter fun k => decide (k > (Quint.Map.get ss x).lastEventSeq) && decide (k ≤ last)).map
-          fun k => Event.mk (Quint.Set.mem k results)
-            (if Quint.Set.mem k results = true then pay else Payload.PNone) k x)) := by
-  have hnew : ∀ e, e ∈ ((seqs.filter fun k => decide (k > (Quint.Map.get ss x).lastEventSeq) &&
-          decide (k ≤ last)).map
-          fun k => Event.mk (Quint.Set.mem k results)
-            (if Quint.Set.mem k results = true then pay else Payload.PNone) k x) →
-      e.sessionId = x ∧ (Quint.Map.get ss x).lastEventSeq < e.seq ∧ e.seq ≤ last ∧ e.seq ∈ seqs ∧
-        (e.isResult = true ↔ e.seq ∈ results) := by
-    intro e he
-    simp only [Quint.Set.mem_map, Quint.Set.mem_filter, Bool.and_eq_true, decide_eq_true_eq] at he
-    obtain ⟨k, ⟨hk, hk1, hk2⟩, rfl⟩ := he
-    exact ⟨rfl, hk1, hk2, hk, by simp⟩
-  have hold : ∀ e ∈ evs, e.sessionId = x → e.seq ≤ (Quint.Map.get ss x).lastEventSeq ∧ e.isResult = false := by
-    intro e he hex
-    refine ⟨hex ▸ h.le e he, ?_⟩
-    cases hr : e.isResult
-    · rfl
-    · exact ((h.res e he hr).2 (by rw [hex]; exact hrun)).elim
-  have hget : ∀ y, Quint.Map.get (Quint.Map.put ss x v) y = if x = y then v else Quint.Map.get ss y :=
-    fun y => Quint.Map.get_put ss x y v
+/-- A running session has no stored result item. -/
+theorem noRes_running {S : Quint.Set Int} {ss : Quint.Map Int Session} {evs : List Event} {x : Int}
+    (h : Inv3 S ss evs) (hrun : (Quint.Map.get ss x).status = .SRunning) :
+    ∀ e ∈ evs, e.sessionId = x → e.isResult = false := by
+  intro e he hs
+  cases hh : e.isResult
+  · rfl
+  · exact ((h.res e he hh) (by rw [hs]; exact hrun)).elim
+
+/-- info: 'props.noRes_running' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms noRes_running
+
+theorem resultRows_running {S : Quint.Set Int} {ss : Quint.Map Int Session} {evs : List Event} {x : Int}
+    (h : Inv3 S ss evs) (hrun : (Quint.Map.get ss x).status = .SRunning) : resultRowsOf evs x = [] := by
+  have hn := noRes_running h hrun
+  simp only [resultRowsOf, Quint.List.select]
+  refine List.filter_eq_nil_iff.mpr fun e he => ?_
+  by_cases hs : e.sessionId = x
+  · simp [hs, hn e he hs]
+  · simp [hs]
+
+/-- info: 'props.resultRows_running' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms resultRows_running
+
+theorem inv3_ingest {S : Quint.Set Int} {ss ss' : Quint.Map Int Session} {evs R : List Event} {x : Int}
+    {pay : Payload} (h : Inv3 S ss evs) (hx : x ∈ S) (hrun : (Quint.Map.get ss x).status = .SRunning)
+    (hR : FreshOk evs x pay R)
+    (hop : ∀ y, (Quint.Map.get ss y).opened = true → (Quint.Map.get ss' y).opened = true)
+    (hxo : (Quint.Map.get ss' x).opened = true)
+    (hst : ∀ y, y ≠ x → (Quint.Map.get ss' y).status = (Quint.Map.get ss y).status)
+    (hxr : (∃ e ∈ R, e.isResult = true) → (Quint.Map.get ss' x).status ≠ .SRunning) :
+    Inv3 S ss' (evs ++ R) := by
+  have hxno := noRes_running h hrun
+  have hrr := resultRows_running h hrun
   constructor
   · intro e he
-    rcases (Quint.Set.mem_union e _ _).mp he with he | he
+    rcases List.mem_append.mp he with he | he
     · exact h.ses e he
-    · exact (hnew e he).1 ▸ hx
+    · rw [hR.sid e he]; exact hx
   · intro e he
-    rw [hget]
-    rcases (Quint.Set.mem_union e _ _).mp he with he | he
-    · split
-      · exact hvop
-      · exact h.opened e he
-    · rw [if_pos (hnew e he).1.symm]; exact hvop
-  · intro e he
-    rw [hget]
-    rcases (Quint.Set.mem_union e _ _).mp he with he | he
-    · split
-      · next hxe => rw [hvlast]; exact Int.le_trans (hold e he hxe.symm).1 hcur
-      · exact h.le e he
-    · obtain ⟨hs, _, hle, _⟩ := hnew e he
-      rw [if_pos hs.symm, hvlast]; exact hle
+    rcases List.mem_append.mp he with he | he
+    · exact hop _ (h.opened e he)
+    · rw [hR.sid e he]; exact hxo
   · intro e he hr
-    rw [hget]
-    rcases (Quint.Set.mem_union e _ _).mp he with he | he
-    · split
-      · next hxe => rw [(hold e he hxe.symm).2] at hr; exact Bool.noConfusion hr
-      · exact h.res e he hr
-    · obtain ⟨hs, hlt, hle, hk, hiff⟩ := hnew e he
-      rw [if_pos hs.symm, hvlast]
-      exact hres e.seq hk hlt hle (hiff.mp hr)
-  · intro e₁ he₁ e₂ he₂ hsid hseq
-    rcases (Quint.Set.mem_union e₁ _ _).mp he₁ with h1 | h1 <;>
-      rcases (Quint.Set.mem_union e₂ _ _).mp he₂ with h2 | h2
-    · exact h.uniq e₁ h1 e₂ h2 hsid hseq
-    · obtain ⟨hs, hlt, _⟩ := hnew e₂ h2
-      have := (hold e₁ h1 (hsid.trans hs)).1
-      omega
-    · obtain ⟨hs, hlt, _⟩ := hnew e₁ h1
-      have := (hold e₂ h2 (hsid.symm.trans hs)).1
-      omega
-    · simp only [Quint.Set.mem_map, Quint.Set.mem_filter] at h1 h2
-      obtain ⟨k₁, _, rfl⟩ := h1
-      obtain ⟨k₂, _, rfl⟩ := h2
-      simp only at hseq
-      subst hseq
-      rfl
+    rcases List.mem_append.mp he with he | he
+    · have hne : e.sessionId ≠ x := fun hs => by rw [hxno e he hs] at hr; exact Bool.noConfusion hr
+      rw [hst _ hne]; exact h.res e he hr
+    · rw [hR.sid e he]; exact hxr ⟨e, he, hr⟩
+  · intro y
+    by_cases hy : y = x
+    · subst hy
+      obtain ⟨a, b, c⟩ := rows_append_self (evs := evs) hR.sid
+      have hrows : rowsOf evs y = otherRowsOf evs y := by
+        have := h.last y; rw [hrr, List.append_nil] at this; exact this
+      rw [a, b, c, hrr, hrows, List.nil_append, List.append_assoc]
+      exact congrArg _ hR.last
+    · obtain ⟨a, b, c⟩ := rows_append_other (evs := evs) hR.sid hy
+      rw [a, b, c]; exact h.last y
+  · intro y
+    by_cases hy : y = x
+    · subst hy
+      rw [(rows_append_self (evs := evs) hR.sid).2.1, hrr, List.nil_append]; exact hR.one
+    · rw [(rows_append_other (evs := evs) hR.sid hy).2.1]; exact h.one y
+  · rw [List.map_append, List.nodup_append]
+    refine ⟨h.nodup, hR.nodup, ?_⟩
+    intro a ha b hb hab
+    obtain ⟨e, he, rfl⟩ := List.mem_map.mp ha
+    obtain ⟨f, hf, rfl⟩ := List.mem_map.mp hb
+    exact hR.out f hf e he hab.symm
 
 /-- info: 'props.inv3_ingest' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -854,71 +1021,41 @@ theorem inv3_ingest {S : Quint.Set Int} {ss : Quint.Map Int Session} {evs : Quin
 
 /-- After a step of `ingest` on a running session `x`, which stores items of `x` only, every session that had a
 result item before has the same items. -/
-theorem step3_ingest {S : Quint.Set Int} {ss : Quint.Map Int Session} {evs R : Quint.Set Event} {x : Int}
+theorem step3_ingest {S : Quint.Set Int} {ss : Quint.Map Int Session} {evs R : List Event} {x : Int}
     (h : Inv3 S ss evs) (hrun : (Quint.Map.get ss x).status = .SRunning) (hR : ∀ e ∈ R, e.sessionId = x) :
-    ∀ y ∈ S, resultRowsOf evs y ≠ Quint.Set.ofList [] → rowsOf (Quint.Set.union evs R) y = rowsOf evs y := by
+    ∀ y ∈ S, resultRowsOf evs y ≠ [] → rowsOf (evs ++ R) y = rowsOf evs y := by
   intro y _ hy
-  have hyx : y ≠ x := by
-    intro hyx
-    subst hyx
-    apply hy
-    apply Std.ExtTreeSet.ext_mem
-    intro e
-    simp only [resultRowsOf, Quint.Set.mem_filter, Quint.Set.mem_ofList, List.not_mem_nil, iff_false,
-      Bool.and_eq_true, decide_eq_true_eq]
-    rintro ⟨he, hsid, hr⟩
-    exact (h.res e he hr).2 (by rw [hsid]; exact hrun)
-  apply Std.ExtTreeSet.ext_mem
-  intro e
-  simp only [rowsOf, Quint.Set.mem_filter, Quint.Set.mem_union, decide_eq_true_eq]
-  constructor
-  · rintro ⟨he | he, hsid⟩
-    · exact ⟨he, hsid⟩
-    · exact (hyx (hsid.symm.trans (hR e he))).elim
-  · rintro ⟨he, hsid⟩
-    exact ⟨Or.inl he, hsid⟩
+  have hyx : y ≠ x := fun hyx => hy (hyx ▸ resultRows_running h hrun)
+  exact (rows_append_other hR hyx).1
 
 /-- info: 'props.step3_ingest' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms step3_ingest
 
-theorem seqs_bound {M : Int} {seqs : Quint.Set Int}
-    (h : seqs ∈ (Quint.Set.to 1 M).powerset.exclude (Quint.Set.ofList [Quint.Set.ofList []])) :
-    ∀ k ∈ seqs, 1 ≤ k ∧ k ≤ M := by
-  intro k hk
-  simp only [Quint.Set.mem_exclude, Quint.Set.mem_powerset, Quint.Set.mem_to] at h
-  exact h.1 k hk
-
-/-- info: 'props.seqs_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms seqs_bound
-
 /-- C3's pair: the event invariants, and C3's step part. -/
-def P3 (S : Quint.Set Int) (ss : Quint.Map Int Session) (evs prevEvs : Quint.Set Event) : Prop :=
-  Inv3 S ss evs ∧ ∀ y ∈ S, resultRowsOf prevEvs y ≠ Quint.Set.ofList [] → rowsOf evs y = rowsOf prevEvs y
+def P3 (S : Quint.Set Int) (ss : Quint.Map Int Session) (evs prevEvs : List Event) : Prop :=
+  Inv3 S ss evs ∧ ∀ y ∈ S, resultRowsOf prevEvs y ≠ [] → rowsOf evs y = rowsOf prevEvs y
 
-theorem inv3_init {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS} {s}
+theorem inv3_init {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS} {s}
     (h : Initial th s) : P3 SESSION_IDS s.sessions s.events s.prevEvents := by
   cases h
   refine ⟨?_, fun _ _ _ => rfl⟩
-  constructor <;> intro e he <;> simp at he
+  constructor <;> simp [rowsOf, otherRowsOf, resultRowsOf, Quint.List.select]
 
 /-- info: 'props.inv3_init' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms inv3_init
 
-
-/-- A recording step keeps the `Inv3`/`Inv5` frame of every session. -/
+/-- A recording step keeps the `Inv3` frame of every session. -/
 theorem expS_frame3 {S dead : Quint.Set Int} {ss : Quint.Map Int Session} :
     ∀ y ∈ S, (Quint.Map.get («model::expireSessions» S ss dead) y).opened = (Quint.Map.get ss y).opened ∧
-      (Quint.Map.get («model::expireSessions» S ss dead) y).lastEventSeq = (Quint.Map.get ss y).lastEventSeq ∧
       ((Quint.Map.get («model::expireSessions» S ss dead) y).status = .SRunning →
         (Quint.Map.get ss y).status = .SRunning) := by
   intro y hy
-  obtain ⟨a, _, _, b, c, _⟩ := expS_frame (dead := dead) (ss := ss) y hy
-  refine ⟨a, b, fun hr => Classical.byContradiction fun hn => ?_⟩
+  obtain ⟨a, _, _, c, _⟩ := expS_frame (dead := dead) (ss := ss) y hy
+  refine ⟨a, fun hr => Classical.byContradiction fun hn => ?_⟩
   rw [c hn] at hr
   exact hn hr
 
@@ -926,23 +1063,23 @@ theorem expS_frame3 {S dead : Quint.Set Int} {ss : Quint.Map Int Session} :
 #guard_msgs in
 #print axioms expS_frame3
 
-theorem inv3_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS} {s s'}
+theorem inv3_step {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS} {s s'}
     (h : P3 SESSION_IDS s.sessions s.events s.prevEvents) (hs : Step th s s') :
     P3 SESSION_IDS s'.sessions s'.events s'.prevEvents := by
   cases hs with
   | claim_refuse_commitR => exact ⟨h.1, fun _ _ _ => rfl⟩
   | claim_recordR_commitR => exact ⟨inv3_frame h.1 expS_frame3, fun _ _ _ => rfl⟩
   | claim_commitR =>
-    exact ⟨inv3_frame h.1 (ses_mapBy fun _ _ => ses_ite ⟨rfl, rfl, by simp⟩), fun _ _ _ => rfl⟩
+    exact ⟨inv3_frame h.1 (ses_mapBy fun _ _ => ses_ite ⟨rfl, by simp⟩), fun _ _ _ => rfl⟩
   | renew_commitR => exact ⟨h.1, fun _ _ _ => rfl⟩
   | renew_recordR_commitR => exact ⟨inv3_frame h.1 expS_frame3, fun _ _ _ => rfl⟩
   | renew_refuse_commitR => exact ⟨h.1, fun _ _ _ => rfl⟩
   | openSession_refuse_commitR_6 => exact ⟨h.1, fun _ _ _ => rfl⟩
   | openSession_refuse_commitR_7 => exact ⟨h.1, fun _ _ _ => rfl⟩
   | openSession_refuse_commitR_8 => exact ⟨h.1, fun _ _ _ => rfl⟩
-  | openSession_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc h1 h2 h3 h4 =>
+  | openSession_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc h1 h2 h3 h4 =>
     exact ⟨inv3_put_fresh h.1 h3, fun _ _ _ => rfl⟩
   | openSession_recordR_commitR => exact ⟨inv3_frame h.1 expS_frame3, fun _ _ _ => rfl⟩
   | openSession_refuse_commitR_11 => exact ⟨h.1, fun _ _ _ => rfl⟩
@@ -951,42 +1088,29 @@ theorem inv3_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
   | ingest_refuse_commitR_14 => exact ⟨h.1, fun _ _ _ => rfl⟩
   | ingest_refuse_commitR_15 => exact ⟨h.1, fun _ _ _ => rfl⟩
   | ingest_refuse_commitR_16 => exact ⟨h.1, fun _ _ _ => rfl⟩
-  | ingest_commitR_17 seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc hop hwk hlk k hk hkgt hhold hrun
-      hbad hgt hmem =>
-    refine ⟨inv3_ingest h.1 hx hop hrun (lastTaken_ge _ _ _ _) hop rfl ?_,
-      step3_ingest h.1 hrun ?_⟩
-    · intro j hj hlt hle hjr
-      refine ⟨?_, sessionStatusOf_ne _⟩
-      have hb := seqs_bound hseqs j hj
-      by_contra hne
-      exact lastTaken_noResult hgt j hb.1 hb.2 hlt (by omega) hjr
-    · intro e he
-      simp only [Quint.Set.mem_map] at he
-      obtain ⟨_, _, rfl⟩ := he
-      rfl
-  | ingest_commitR_18 seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc hop hwk hlk k hk hkgt hhold hrun
+  | ingest_refuse_commitR_17 => exact ⟨h.1, fun _ _ _ => rfl⟩
+  | ingest_commitR_18 results t ht w hw l hl x hx batch hbatch hres pay hpay c hc hop hwk hlk hfg hfr hhold hrun
+      hbad hterm =>
+    refine ⟨inv3_ingest h.1 hx hrun (newItems_ok _ _ _ _ _) (fun y hy => ?_) ?_ (fun y hy => ?_) (fun _ => ?_),
+      step3_ingest h.1 hrun (newItems_ok _ _ _ _ _).sid⟩
+    · rw [Quint.Map.get_put]
+      split
+      · next hxy => subst hxy; exact hy
+      · exact hy
+    · rw [Quint.Map.get_put_self]; exact hop
+    · rw [Quint.Map.get_put_of_ne _ (Ne.symm hy)]
+    · rw [Quint.Map.get_put_self]; exact sessionStatusOf_ne _
+  | ingest_commitR_19 results t ht w hw l hl x hx batch hbatch hres pay hpay c hc hop hwk hlk hfg hfr hhold hrun
       hbad hnt =>
-    refine ⟨inv3_ingest h.1 hx hop hrun (lastTaken_ge _ _ _ _) hop rfl ?_,
-      step3_ingest h.1 hrun ?_⟩
-    · intro j hj hlt hle hjr
-      exfalso
-      have hb := seqs_bound hseqs j hj
-      have hgt : «model::lastTaken» MAX_SEQ (Quint.Map.get s.sessions x).lastEventSeq seqs results >
-          (Quint.Map.get s.sessions x).lastEventSeq := by omega
-      by_cases hjl : j = «model::lastTaken» MAX_SEQ (Quint.Map.get s.sessions x).lastEventSeq seqs results
-      · subst hjl
-        exact hnt hgt (by simpa using hjr)
-      · exact lastTaken_noResult hgt j hb.1 hb.2 hlt (by omega) hjr
-    · intro e he
-      simp only [Quint.Set.mem_map] at he
-      obtain ⟨_, _, rfl⟩ := he
-      rfl
+    exact ⟨inv3_ingest h.1 hx hrun (newItems_ok _ _ _ _ _) (fun _ h => h) hop (fun _ _ => rfl)
+        (fun he => (hnt (hasResult_iff.mpr he)).elim),
+      step3_ingest h.1 hrun (newItems_ok _ _ _ _ _).sid⟩
   | ingest_recordR_commitR => exact ⟨inv3_frame h.1 expS_frame3, fun _ _ _ => rfl⟩
-  | ingest_refuse_commitR_20 => exact ⟨h.1, fun _ _ _ => rfl⟩
+  | ingest_refuse_commitR_21 => exact ⟨h.1, fun _ _ _ => rfl⟩
   | cancel_refuse_commitR => exact ⟨h.1, fun _ _ _ => rfl⟩
   | cancel_recordR_commitR => exact ⟨inv3_frame h.1 expS_frame3, fun _ _ _ => rfl⟩
   | cancel_commitR =>
-    exact ⟨inv3_frame h.1 (ses_mapBy fun _ _ => ses_ite ⟨rfl, rfl, by simp⟩), fun _ _ _ => rfl⟩
+    exact ⟨inv3_frame h.1 (ses_mapBy fun _ _ => ses_ite ⟨rfl, by simp⟩), fun _ _ _ => rfl⟩
   | read_recordR_commitR => exact ⟨inv3_frame h.1 expS_frame3, fun _ _ _ => rfl⟩
   | sweep_recordR_commitR => exact ⟨inv3_frame h.1 expS_frame3, fun _ _ _ => rfl⟩
   | tick => exact ⟨inv3_frame h.1 expS_frame3, fun _ _ _ => rfl⟩
@@ -997,252 +1121,98 @@ theorem inv3_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
 #print axioms inv3_step
 
 theorem inv_C3_holds : holds% inv_C3 := by
-  intro TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS th st hr
+  intro TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS th st hr
   have hP := reachable_induction (P := fun _ s => P3 SESSION_IDS s.sessions s.events s.prevEvents)
     (fun _ _ _ hi => inv3_init hi) (fun _ _ _ _ hP hst => inv3_step hP hst) th st hr
-  show ∀ x ∈ SESSION_IDS, (Quint.Set.size (resultRowsOf st.events x) ≤ 1 ∧
-      ∀ r ∈ resultRowsOf st.events x, ∀ e ∈ rowsOf st.events x, e.seq ≤ r.seq) ∧
-    (resultRowsOf st.prevEvents x ≠ Quint.Set.ofList [] → rowsOf st.events x = rowsOf st.prevEvents x)
+  show ∀ x ∈ SESSION_IDS, (Quint.List.length (resultRowsOf st.events x) ≤ 1 ∧
+      rowsOf st.events x = otherRowsOf st.events x ++ resultRowsOf st.events x) ∧
+    (resultRowsOf st.prevEvents x ≠ [] → rowsOf st.events x = rowsOf st.prevEvents x)
   intro x hx
-  have h := hP.1
-  refine ⟨⟨size_le_one ?_, ?_⟩, hP.2 x hx⟩
-  · intro r₁ h₁ r₂ h₂
-    simp only [resultRowsOf, Quint.Set.mem_filter, Bool.and_eq_true, decide_eq_true_eq] at h₁ h₂
-    have e₁ := (h.res r₁ h₁.1 h₁.2.2).1
-    have e₂ := (h.res r₂ h₂.1 h₂.2.2).1
-    rw [h₁.2.1] at e₁
-    rw [h₂.2.1] at e₂
-    exact h.uniq r₁ h₁.1 r₂ h₂.1 (h₁.2.1.trans h₂.2.1.symm) (e₁.trans e₂.symm)
-  · intro r hr e he
-    simp only [resultRowsOf, rowsOf, Quint.Set.mem_filter, Bool.and_eq_true, decide_eq_true_eq] at hr he
-    have h1 := (h.res r hr.1 hr.2.2).1
-    have h2 := h.le e he.1
-    rw [hr.2.1] at h1
-    rw [he.2] at h2
-    omega
-/-! ## C5: the stored seqs of a session are 1 to its cursor, each once
+  refine ⟨⟨?_, hP.1.last x⟩, hP.2 x hx⟩
+  have := hP.1.one x
+  simp only [Quint.List.length]
+  omega
 
-`inv_C5` needs the approved `assume maxSeqNonNeg = MAX_SEQ >= 0` (the initial state has `lastEventSeq = 0`, which is
-above a negative `MAX_SEQ`); Veil passes it to every step as `assumptions th` (`assm_ok`). -/
+/-! ## C5: each event id is stored at most once, and stored events are kept in arrival order -/
 
-/-- C5's supporting invariants: every stored seq is at least 1, a session stores every seq from 1 to its cursor,
-and the cursor is at most MAX_SEQ. -/
-structure Inv5 (M : Int) (S : Quint.Set Int) (ss : Quint.Map Int Session) (evs : Quint.Set Event) : Prop where
-  pos : ∀ e ∈ evs, 1 ≤ e.seq
-  full : ∀ x ∈ S, ∀ k, 1 ≤ k → k ≤ (Quint.Map.get ss x).lastEventSeq →
-    ∃ e ∈ evs, e.sessionId = x ∧ e.seq = k
-  max : ∀ x ∈ S, (Quint.Map.get ss x).lastEventSeq ≤ M
+/-- C5's step part: the stored list after a step is the list before it followed by items whose ids are, in order, a
+prefix of the last batch's ids not stored before (props' `unstoredIds`). -/
+def S5 (evs prevEvs : List Event) (batch : List Int) : Prop :=
+  ∃ R : List Event, evs = prevEvs ++ R ∧ R.map (·.id) <+: unstoredIds prevEvs batch
 
-theorem inv5_frame {M : Int} {S : Quint.Set Int} {ss ss' : Quint.Map Int Session} {evs : Quint.Set Event}
-    (h : Inv5 M S ss evs)
-    (hf : ∀ y ∈ S, (Quint.Map.get ss' y).opened = (Quint.Map.get ss y).opened ∧
-      (Quint.Map.get ss' y).lastEventSeq = (Quint.Map.get ss y).lastEventSeq ∧
-      ((Quint.Map.get ss' y).status = .SRunning → (Quint.Map.get ss y).status = .SRunning)) :
-    Inv5 M S ss' evs :=
-  ⟨h.pos, fun x hx k h1 h2 => h.full x hx k h1 (by rw [← (hf x hx).2.1]; exact h2),
-    fun x hx => by rw [(hf x hx).2.1]; exact h.max x hx⟩
+theorem s5_same (evs : List Event) (batch : List Int) : S5 evs evs batch :=
+  ⟨[], by simp, List.nil_prefix⟩
 
-/-- info: 'props.inv5_frame' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'props.s5_same' depends on axioms: [propext] -/
 #guard_msgs in
-#print axioms inv5_frame
+#print axioms s5_same
 
-theorem inv5_put_fresh {M : Int} {S : Quint.Set Int} {ss : Quint.Map Int Session} {evs : Quint.Set Event}
-    {x : Int} {v : Session} (hM : 0 ≤ M) (h : Inv5 M S ss evs) (hv : v.lastEventSeq = 0) :
-    Inv5 M S (Quint.Map.put ss x v) evs := by
-  refine ⟨h.pos, fun y hy k h1 h2 => ?_, fun y hy => ?_⟩
-  · rw [Quint.Map.get_put] at h2
-    split at h2
-    · rw [hv] at h2; omega
-    · exact h.full y hy k h1 h2
-  · rw [Quint.Map.get_put]
-    split
-    · rw [hv]; exact hM
-    · exact h.max y hy
+theorem s5_step {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS} {s s'}
+    (hs : Step th s s') : S5 s'.events s'.prevEvents s'.lastBatch := by
+  cases hs <;> first | exact s5_same _ _ | exact ⟨_, rfl, newItems_prefix _ _ _ _ _⟩
 
-/-- info: 'props.inv5_put_fresh' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'props.s5_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms inv5_put_fresh
+#print axioms s5_step
 
-theorem rows_spec {seqs results : Quint.Set Int} {cur last : Int} {pay : Payload} {x : Int} {R : Quint.Set Event}
-    (hR : R = ((seqs.filter fun k => decide (k > cur) && decide (k ≤ last)).map
-          fun k => Event.mk (Quint.Set.mem k results)
-            (if Quint.Set.mem k results = true then pay else Payload.PNone) k x)) :
-    (∀ e ∈ R, e.sessionId = x ∧ e.seq ∈ seqs) ∧
-      (∀ k ∈ seqs, cur < k → k ≤ last → ∃ e ∈ R, e.sessionId = x ∧ e.seq = k) := by
-  subst hR
-  refine ⟨fun e he => ?_, fun k hk h1 h2 => ?_⟩
-  · simp only [Quint.Set.mem_map, Quint.Set.mem_filter] at he
-    obtain ⟨k, ⟨hk, _⟩, rfl⟩ := he
-    exact ⟨rfl, hk⟩
-  · refine ⟨_, (Quint.Set.mem_map _ _ _).mpr ⟨k, (Quint.Set.mem_filter _ _ _).mpr ⟨hk, ?_⟩, rfl⟩, rfl, rfl⟩
-    simp only [Bool.and_eq_true, decide_eq_true_eq]
-    exact ⟨h1, h2⟩
+/-- No two positions of a list whose ids are distinct carry one id. -/
+theorem nth_id_inj {l : List Event} (h : (l.map (·.id)).Nodup) {j k : Int}
+    (hj : j ∈ Quint.List.indices l) (hk : k ∈ Quint.List.indices l)
+    (he : (Quint.List.nth l j).id = (Quint.List.nth l k).id) : j = k := by
+  simp only [Quint.List.indices, Quint.Set.mem_to, Quint.List.length] at hj hk
+  have hjl : j.toNat < l.length := by omega
+  have hkl : k.toNat < l.length := by omega
+  have ej : Quint.List.nth l j = l[j.toNat] := by
+    simp [Quint.List.nth, show ¬ j < 0 by omega, hjl]
+  have ek : Quint.List.nth l k = l[k.toNat] := by
+    simp [Quint.List.nth, show ¬ k < 0 by omega, hkl]
+  rw [ej, ek] at he
+  have hm : (l.map (·.id))[j.toNat]'(by simpa using hjl) = (l.map (·.id))[k.toNat]'(by simpa using hkl) := by
+    simpa using he
+  have := h.eq_of_getElem_eq _ _ hm
+  omega
 
-/-- info: 'props.rows_spec' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'props.nth_id_inj' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms rows_spec
+#print axioms nth_id_inj
 
-theorem inv5_ingest {M : Int} {S : Quint.Set Int} {ss : Quint.Map Int Session} {evs R : Quint.Set Event}
-    {x last : Int} {seqs : Quint.Set Int} {v : Session}
-    (h : Inv5 M S ss evs) (hlast : last ≤ M) (hvlast : v.lastEventSeq = last)
-    (hseqs : ∀ k ∈ seqs, 1 ≤ k ∧ k ≤ M)
-    (hcontig : ∀ k, 1 ≤ k → (Quint.Map.get ss x).lastEventSeq < k → k ≤ last → k ∈ seqs)
-    (hR : (∀ e ∈ R, e.sessionId = x ∧ e.seq ∈ seqs) ∧
-      (∀ k ∈ seqs, (Quint.Map.get ss x).lastEventSeq < k → k ≤ last → ∃ e ∈ R, e.sessionId = x ∧ e.seq = k)) :
-    Inv5 M S (Quint.Map.put ss x v) (Quint.Set.union evs R) := by
-  refine ⟨fun e he => ?_, fun y hy k h1 h2 => ?_, fun y hy => ?_⟩
-  · rcases (Quint.Set.mem_union e _ _).mp he with he | he
-    · exact h.pos e he
-    · exact (hseqs _ (hR.1 e he).2).1
-  · rw [Quint.Map.get_put] at h2
-    split at h2
-    · next hxy =>
-      subst hxy
-      rw [hvlast] at h2
-      by_cases hk : k ≤ (Quint.Map.get ss x).lastEventSeq
-      · obtain ⟨e, he, hs, hq⟩ := h.full x hy k h1 hk
-        exact ⟨e, (Quint.Set.mem_union e _ _).mpr (Or.inl he), hs, hq⟩
-      · have hks := hcontig k h1 (by omega) h2
-        obtain ⟨e, he, hs, hq⟩ := hR.2 k hks (by omega) h2
-        exact ⟨e, (Quint.Set.mem_union e _ _).mpr (Or.inr he), hs, hq⟩
-    · obtain ⟨e, he, hs, hq⟩ := h.full y hy k h1 h2
-      exact ⟨e, (Quint.Set.mem_union e _ _).mpr (Or.inl he), hs, hq⟩
-  · rw [Quint.Map.get_put]
-    split
-    · rw [hvlast]; exact hlast
-    · exact h.max y hy
+theorem prefix_slice {α : Type} [DecidableEq α] {a b : List α} (h : a <+: b) :
+    (if decide (Quint.List.length a ≤ Quint.List.length b) = true then
+      decide (Quint.List.slice b 0 (Quint.List.length a) = a) else false) = true := by
+  obtain ⟨t, rfl⟩ := h
+  have h1 : Quint.List.slice (a ++ t) 0 (Quint.List.length a) = a := by
+    simp [Quint.List.slice, Quint.List.length]
+  rw [h1]
+  simp [Quint.List.length]
+  omega
 
-/-- info: 'props.inv5_ingest' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'props.prefix_slice' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms inv5_ingest
+#print axioms prefix_slice
 
-theorem lastTaken_le_max {M cur : Int} {seqs results : Quint.Set Int} (hc : cur ≤ M) :
-    «model::lastTaken» M cur seqs results ≤ M :=
-  Int.le_trans (lastTaken_le M cur seqs results) (Int.max_le.mpr ⟨hc, Int.le_refl M⟩)
-
-/-- info: 'props.lastTaken_le_max' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms lastTaken_le_max
-
-theorem inv5_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int} (hM : 0 ≤ MAX_SEQ)
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS} {s s'}
-    (h : Inv5 MAX_SEQ SESSION_IDS s.sessions s.events) (hs : Step th s s') :
-    Inv5 MAX_SEQ SESSION_IDS s'.sessions s'.events := by
-  cases hs with
-  | claim_refuse_commitR => exact h
-  | claim_recordR_commitR => exact inv5_frame h expS_frame3
-  | claim_commitR =>
-    exact inv5_frame h (ses_mapBy fun _ _ => ses_ite ⟨rfl, rfl, by simp⟩)
-  | renew_commitR => exact h
-  | renew_recordR_commitR => exact inv5_frame h expS_frame3
-  | renew_refuse_commitR => exact h
-  | openSession_refuse_commitR_6 => exact h
-  | openSession_refuse_commitR_7 => exact h
-  | openSession_refuse_commitR_8 => exact h
-  | openSession_commitR => exact inv5_put_fresh hM h rfl
-  | openSession_recordR_commitR => exact inv5_frame h expS_frame3
-  | openSession_refuse_commitR_11 => exact h
-  | ingest_refuse_commitR_12 => exact h
-  | ingest_refuse_commitR_13 => exact h
-  | ingest_refuse_commitR_14 => exact h
-  | ingest_refuse_commitR_15 => exact h
-  | ingest_refuse_commitR_16 => exact h
-  | ingest_commitR_17 seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc hop hwk hlk k hk hkgt hhold hrun
-      hbad hgt hmem =>
-    refine inv5_ingest h (lastTaken_le_max (h.max x hx)) rfl (seqs_bound hseqs) ?_ (rows_spec rfl)
-    intro j h1 h2 h3
-    exact lastTaken_contig (by omega) j h1 (Int.le_trans h3 (lastTaken_le_max (h.max x hx))) h2 h3
-  | ingest_commitR_18 seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc hop hwk hlk k hk hkgt hhold hrun
-      hbad hnt =>
-    refine inv5_ingest h (lastTaken_le_max (h.max x hx)) rfl (seqs_bound hseqs) ?_ (rows_spec rfl)
-    intro j h1 h2 h3
-    exact lastTaken_contig (by omega) j h1 (Int.le_trans h3 (lastTaken_le_max (h.max x hx))) h2 h3
-  | ingest_recordR_commitR => exact inv5_frame h expS_frame3
-  | ingest_refuse_commitR_20 => exact h
-  | cancel_refuse_commitR => exact h
-  | cancel_recordR_commitR => exact inv5_frame h expS_frame3
-  | cancel_commitR =>
-    exact inv5_frame h (ses_mapBy fun _ _ => ses_ite ⟨rfl, rfl, by simp⟩)
-  | read_recordR_commitR => exact inv5_frame h expS_frame3
-  | sweep_recordR_commitR => exact inv5_frame h expS_frame3
-  | tick => exact inv5_frame h expS_frame3
-  | idle_refuse_commitR => exact h
-
-/-- info: 'props.inv5_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms inv5_step
-
-theorem one_le_size {α : Type} [Ord α] [Std.TransCmp (compare : α → α → Ordering)]
-    [Std.LawfulEqCmp (compare : α → α → Ordering)] {A : Quint.Set α} {e : α} (he : e ∈ A) :
-    1 ≤ Quint.Set.size A := by
-  have hs := Quint.Set.size_le_of_subseteq (s := Quint.Set.ofList [e]) (t := A)
-    (fun i hi => by rw [Quint.Set.mem_ofList, List.mem_singleton] at hi; exact hi ▸ he)
-  rw [Quint.Set.size_ofList (by simp)] at hs
-  simpa using hs
-
-/-- info: 'props.one_le_size' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms one_le_size
-
-/-- `inv_C5` of the state `s`. -/
-def C5At {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (_th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
-    (st : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
-  ∀ x ∈ SESSION_IDS,
-    ((∀ e ∈ rowsOf st.events x, 1 ≤ e.seq ∧ e.seq ≤ (Quint.Map.get st.sessions x).lastEventSeq) ∧
-      ∀ k ∈ Quint.Set.to 1 MAX_SEQ, k ≤ (Quint.Map.get st.sessions x).lastEventSeq →
-        (Quint.Set.filter (rowsOf st.events x) fun e => decide (e.seq = k)).size = 1) ∧
-    (Quint.Map.get st.sessions x).lastEventSeq ≤ MAX_SEQ
-
-/-- `C5At` is `inv_C5`: a proof of `C5At` in every reachable state of every instance is `holds% inv_C5`. -/
-theorem inv_C5_holds_of
-    (h : ∀ {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-      (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS) st,
-      (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS).reachable
-        th st → C5At th st) :
-    holds% inv_C5 := by
-  intro TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS th st hr
-  exact h th st hr
-
-/-- info: 'props.inv_C5_holds_of' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms inv_C5_holds_of
-
-/-- `inv_C5` in every reachable state, for every value of the constants the approved assumes accept. -/
-theorem inv_C5_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
-    (st : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS))
-    (hr : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS).reachable
-      th st) :
-    C5At th st := by
+theorem inv_C5_holds : holds% inv_C5 := by
+  intro TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS th st hr
   have hP := reachable_induction
-    (P := fun _ s => P3 SESSION_IDS s.sessions s.events s.prevEvents ∧ Inv5 MAX_SEQ SESSION_IDS s.sessions s.events)
-    (fun _ _ has hi => ⟨inv3_init hi, by
-      have hM := (assm_ok has).2
-      cases hi
-      refine ⟨fun e he => by simp at he, fun x hx k h1 h2 => ?_, fun x hx => ?_⟩
-      · simp [Quint.Map.get_mapBy _ hx, «model::NO_SESSION»] at h2; omega
-      · simp [Quint.Map.get_mapBy _ hx, «model::NO_SESSION»]; exact hM⟩)
-    (fun _ _ _ has hP hst => ⟨inv3_step hP.1 hst, inv5_step (assm_ok has).2 hP.2 hst⟩) th st hr
-  have h3 := hP.1.1
-  have h5 := hP.2
-  intro x hx
-  refine ⟨⟨fun e he => ?_, fun k hk hkl => ?_⟩, h5.max x hx⟩
-  · simp only [rowsOf, Quint.Set.mem_filter, decide_eq_true_eq] at he
-    exact ⟨h5.pos e he.1, by rw [← he.2]; exact h3.le e he.1⟩
-  · simp only [Quint.Set.mem_to] at hk
-    obtain ⟨e, he, hsid, hseq⟩ := h5.full x hx k hk.1 hkl
-    refine Int.le_antisymm (size_le_one fun a ha b hb => ?_) (one_le_size (e := e) (by simp [rowsOf, he, hsid, hseq]))
-    simp only [rowsOf, Quint.Set.mem_filter, decide_eq_true_eq] at ha hb
-    exact h3.uniq a ha.1.1 b hb.1.1 (ha.1.2.trans hb.1.2.symm) (ha.2.trans hb.2.symm)
-
-/-- info: 'props.inv_C5_of' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms inv_C5_of
-
-theorem inv_C5_holds : holds% inv_C5 := inv_C5_holds_of fun th st hr => inv_C5_of th st hr
+    (P := fun _ s => P3 SESSION_IDS s.sessions s.events s.prevEvents ∧ S5 s.events s.prevEvents s.lastBatch)
+    (fun _ _ _ hi => ⟨inv3_init hi, by cases hi; exact s5_same _ _⟩)
+    (fun _ _ _ _ hP hst => ⟨inv3_step hP.1 hst, s5_step hst⟩) th st hr
+  obtain ⟨R, hev, hpre⟩ := hP.2
+  have hnd := hP.1.1.nodup
+  have hafter : eventsAfter st.prevEvents st.events = R := by
+    rw [hev]
+    simp [eventsAfter, Quint.List.length, Quint.List.slice]
+    split
+    · exact List.take_of_length_le (by omega)
+    · exfalso; omega
+  show ((∀ j ∈ Quint.List.indices st.events, ∀ k ∈ Quint.List.indices st.events,
+      (Quint.List.nth st.events j).id = (Quint.List.nth st.events k).id → j = k) ∧
+    eventsPrefix st.prevEvents st.events = true) ∧
+    idsPrefix (idsOf (eventsAfter st.prevEvents st.events)) (unstoredIds st.prevEvents st.lastBatch) = true
+  refine ⟨⟨fun j hj k hk he => nth_id_inj hnd hj hk he, ?_⟩, ?_⟩
+  · unfold eventsPrefix; rw [hev]; exact prefix_slice ⟨R, rfl⟩
+  · unfold idsPrefix; rw [hafter, idsOf_eq]; exact prefix_slice hpre
 /-! ## C2
 
 `C2At` states `inv_C2` with the properties module's helpers applied to the theory; `inv_C2_holds_of` checks that it
@@ -1250,68 +1220,68 @@ is `inv_C2`. Its last conjunct is C2 judged on observable state (owner ruling 20
 changes no task, lease or session as every reply and read shows it (`taskView`, `leaseView`, `sessionView`) and
 stores no event. -/
 
-def uOf {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
+def uOf {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare} {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
     (ls : Quint.Map Int Lease) (t : Int) : Quint.Set Int :=
   unreleasedOf (TASKS := TASKS) (WORKERS := WORKERS) (SESSION_IDS := SESSION_IDS) (LEASE_IDS := LEASE_IDS)
-    (MAX_SEQ := MAX_SEQ) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ls t th
+    (EVENT_IDS := EVENT_IDS) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ls t th
 
-def leaseAtT {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
+def leaseAtT {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
     (ls : Quint.Map Int Lease) (i : Int) : Lease :=
   leaseAt (TASKS := TASKS) (WORKERS := WORKERS) (SESSION_IDS := SESSION_IDS) (LEASE_IDS := LEASE_IDS)
-    (MAX_SEQ := MAX_SEQ) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ls i th
+    (EVENT_IDS := EVENT_IDS) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ls i th
 
-def taskAtT {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
+def taskAtT {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
     (ts : Quint.Map Int Task) (t : Int) : Task :=
   taskAt (TASKS := TASKS) (WORKERS := WORKERS) (SESSION_IDS := SESSION_IDS) (LEASE_IDS := LEASE_IDS)
-    (MAX_SEQ := MAX_SEQ) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ts t th
+    (EVENT_IDS := EVENT_IDS) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ts t th
 
-def sessionAtT {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
+def sessionAtT {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
     (ss : Quint.Map Int Session) (x : Int) : Session :=
   sessionAt (TASKS := TASKS) (WORKERS := WORKERS) (SESSION_IDS := SESSION_IDS) (LEASE_IDS := LEASE_IDS)
-    (MAX_SEQ := MAX_SEQ) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ss x th
+    (EVENT_IDS := EVENT_IDS) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ss x th
 
-def heldAtT {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
+def heldAtT {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
     (ls : Quint.Map Int Lease) (c t w l : Int) : Bool :=
   heldAt (TASKS := TASKS) (WORKERS := WORKERS) (SESSION_IDS := SESSION_IDS) (LEASE_IDS := LEASE_IDS)
-    (MAX_SEQ := MAX_SEQ) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ls c t w l th
+    (EVENT_IDS := EVENT_IDS) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ls c t w l th
 
-def taskViewT {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
+def taskViewT {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
     (ts : Quint.Map Int Task) (ls : Quint.Map Int Lease) (c t : Int) : Task :=
   taskView (TASKS := TASKS) (WORKERS := WORKERS) (SESSION_IDS := SESSION_IDS) (LEASE_IDS := LEASE_IDS)
-    (MAX_SEQ := MAX_SEQ) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ts ls c t th
+    (EVENT_IDS := EVENT_IDS) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ts ls c t th
 
-def sessionViewT {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
+def sessionViewT {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
     (ls : Quint.Map Int Lease) (ss : Quint.Map Int Session) (c x : Int) : Session :=
   sessionView (TASKS := TASKS) (WORKERS := WORKERS) (SESSION_IDS := SESSION_IDS) (LEASE_IDS := LEASE_IDS)
-    (MAX_SEQ := MAX_SEQ) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ls ss c x th
+    (EVENT_IDS := EVENT_IDS) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ls ss c x th
 
 /-- C2's observable-unchanged conjunct of the state `s`. -/
-def ObsSame {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
-    (s : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
+def ObsSame {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
+    (s : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
   (((∀ t ∈ TASKS, taskViewT th s.tasks s.leases s.now t = taskViewT th s.prevTasks s.prevLeases s.prevNow t) ∧
       ∀ i ∈ LEASE_IDS, leaseView (Quint.Map.get s.leases i) s.now = leaseView (Quint.Map.get s.prevLeases i) s.prevNow) ∧
     ∀ x ∈ SESSION_IDS, sessionViewT th s.leases s.sessions s.now x = sessionViewT th s.prevLeases s.prevSessions s.prevNow x) ∧
   s.events = s.prevEvents
 
 /-- `inv_C2` of the state `s`, with the helpers applied to the theory. -/
-def C2At {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
-    (s : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
+def C2At {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare} {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
+    (s : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
   (((∀ i ∈ LEASE_IDS, (Quint.Map.get s.prevLeases i).created = true ∧
         (Quint.Map.get s.leases i).expiresAt ≠ (Quint.Map.get s.prevLeases i).expiresAt →
         s.lastReq.lease = i ∧
@@ -1332,26 +1302,26 @@ def C2At {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX
           (sessionAtT th s.prevSessions s.lastReq.session).workerId = s.lastReq.worker) ∧
         (sessionAtT th s.prevSessions s.lastReq.session).leaseId = s.lastReq.lease)) ∨
     (s.lastReq.kind = ReqKind.KIngest ∧ (sessionAtT th s.prevSessions s.lastReq.session).opened = true) ∧
-      ∀ k, k ∈ s.lastSeqs → k ≤ (sessionAtT th s.prevSessions s.lastReq.session).lastEventSeq) →
+      Quint.List.select s.lastBatch (fun i => !storedIn s.prevEvents i) = []) →
     ObsSame th s)
 
 /-- `C2At` is `inv_C2`: a proof of `C2At` in every reachable state of every instance is `holds% inv_C2`. -/
 theorem inv_C2_holds_of
-    (h : ∀ {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-      (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS) st,
-      (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS).reachable
+    (h : ∀ {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare} {TTL MAX_TIME MAX_ATTEMPTS : Int}
+      (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS) st,
+      (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS).reachable
         th st → C2At th st) :
     holds% inv_C2 := by
-  intro TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS th st hr
+  intro TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS th st hr
   exact h th st hr
 
 /-- info: 'props.inv_C2_holds_of' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms inv_C2_holds_of
 
-theorem uOf_mem {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem uOf_mem {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ls : Quint.Map Int Lease} {t i : Int} :
     i ∈ uOf th ls t ↔ i ∈ LEASE_IDS ∧ ((Quint.Map.get ls i).created = true ∧
       (Quint.Map.get ls i).released = false) ∧ (Quint.Map.get ls i).taskId = t := by
@@ -1362,9 +1332,9 @@ theorem uOf_mem {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
 #guard_msgs in
 #print axioms uOf_mem
 
-theorem leaseAtT_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem leaseAtT_of {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ls : Quint.Map Int Lease} {i : Int} (hi : i ∈ LEASE_IDS) : leaseAtT th ls i = Quint.Map.get ls i := by
   cases th
   simp [leaseAtT, leaseAt, hi]
@@ -1373,9 +1343,9 @@ theorem leaseAtT_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int co
 #guard_msgs in
 #print axioms leaseAtT_of
 
-theorem taskAtT_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem taskAtT_of {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ts : Quint.Map Int Task} {t : Int} (ht : t ∈ TASKS) : taskAtT th ts t = Quint.Map.get ts t := by
   cases th
   simp [taskAtT, taskAt, ht]
@@ -1384,9 +1354,9 @@ theorem taskAtT_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int com
 #guard_msgs in
 #print axioms taskAtT_of
 
-theorem sessionAtT_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem sessionAtT_of {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ss : Quint.Map Int Session} {x : Int} (hx : x ∈ SESSION_IDS) : sessionAtT th ss x = Quint.Map.get ss x := by
   cases th
   simp [sessionAtT, sessionAt, hx]
@@ -1395,9 +1365,9 @@ theorem sessionAtT_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int 
 #guard_msgs in
 #print axioms sessionAtT_of
 
-theorem heldAtT_of_holder {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem heldAtT_of_holder {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ts : Quint.Map Int Task} {ls : Quint.Map Int Lease} {c t w l : Int}
     (h : «model::holder» TASKS LEASE_IDS ts ls c t w l = true) :
     heldAtT th ls c t w l = true ∧ (Quint.Map.get ls l).taskId = t := by
@@ -1422,17 +1392,9 @@ theorem exp_ite {P : Prop} {_ : Decidable P} {l r : Lease} (hr : r.expiresAt = l
 #guard_msgs in
 #print axioms exp_ite
 
-theorem rows_union_other {evs R : Quint.Set Event} {x y : Int} (hR : ∀ e ∈ R, e.sessionId = x) (hyx : y ≠ x) :
-    rowsOf (Quint.Set.union evs R) y = rowsOf evs y := by
-  apply Std.ExtTreeSet.ext_mem
-  intro e
-  simp only [rowsOf, Quint.Set.mem_filter, Quint.Set.mem_union, decide_eq_true_eq]
-  constructor
-  · rintro ⟨he | he, hsid⟩
-    · exact ⟨he, hsid⟩
-    · exact (hyx (hsid.symm.trans (hR e he))).elim
-  · rintro ⟨he, hsid⟩
-    exact ⟨Or.inl he, hsid⟩
+theorem rows_union_other {evs R : List Event} {x y : Int} (hR : ∀ e ∈ R, e.sessionId = x) (hyx : y ≠ x) :
+    rowsOf (evs ++ R) y = rowsOf evs y :=
+  (rows_append_other hR hyx).1
 
 /-- info: 'props.rows_union_other' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -1473,9 +1435,9 @@ theorem ite_bool_iff {α : Type} {B : Bool} {P : Prop} [Decidable P] {X X' Y : �
 #guard_msgs in
 #print axioms ite_bool_iff
 
-theorem taskViewT_eq {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem taskViewT_eq {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ts : Quint.Map Int Task} {ls : Quint.Map Int Lease} {c u : Int} :
     taskViewT th ts ls c u =
       if ((Quint.Map.get ts u).status = .TLeased ∨ (Quint.Map.get ts u).status = .TRunning) ∧
@@ -1499,9 +1461,9 @@ theorem taskViewT_eq {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int c
 #guard_msgs in
 #print axioms taskViewT_eq
 
-theorem sessionViewT_eq {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem sessionViewT_eq {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ls : Quint.Map Int Lease} {ss : Quint.Map Int Session} {c x : Int} :
     sessionViewT th ls ss c x =
       if (Quint.Map.get ss x).opened = true ∧ (Quint.Map.get ss x).status = .SRunning ∧
@@ -1611,9 +1573,9 @@ theorem invB_claim {L T : Quint.Set Int} {ts ts' : Quint.Map Int Task} {ls ls' :
 #guard_msgs in
 #print axioms invB_claim
 
-theorem invB_init {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS} {s}
+theorem invB_init {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS} {s}
     (h : Initial th s) : InvB LEASE_IDS TASKS s.tasks s.leases := by
   cases h
   constructor
@@ -1624,15 +1586,15 @@ theorem invB_init {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
 #guard_msgs in
 #print axioms invB_init
 
-theorem invB_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS} {s s'}
+theorem invB_step {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS} {s s'}
     (h1 : Inv1 LEASE_IDS TASKS s.tasks s.leases) (h : InvB LEASE_IDS TASKS s.tasks s.leases) (hs : Step th s s') :
     InvB LEASE_IDS TASKS s'.tasks s'.leases := by
   cases hs with
   | claim_refuse_commitR => exact h
   | claim_recordR_commitR => exact invB_expire h1 h deadOk_deadOf
-  | claim_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc g1 g2 g3 =>
+  | claim_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc g1 g2 g3 =>
     refine invB_claim (a := «model::activeLease» LEASE_IDS s.leases t)
       (id := «model::minOf» (Quint.Set.filter LEASE_IDS fun i => !(Quint.Map.get s.leases i).created) «model::BIG»)
       h (by simp) (fun u hu => Quint.Map.get_put_of_ne _ (Ne.symm hu)) ?_ ?_
@@ -1667,8 +1629,9 @@ theorem invB_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
   | ingest_refuse_commitR_14 => exact h
   | ingest_refuse_commitR_15 => exact h
   | ingest_refuse_commitR_16 => exact h
-  | ingest_commitR_17 seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc hop hwk hlk k hk hkgt hhold hrun
-      hbad hgt hmem =>
+  | ingest_refuse_commitR_17 => exact h
+  | ingest_commitR_18 results t ht w hw l hl x hx batch hbatch hres pay hpay c hc hop hwk hlk hfg hfr hhold hrun
+      hbad hterm =>
     simp only [«model::holder», Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hhold
     obtain ⟨⟨⟨⟨⟨⟨_, hB⟩, hC⟩, hD⟩, _⟩, hF⟩, _⟩ := hhold
     have hlL : l ∈ LEASE_IDS := by simpa using hB
@@ -1680,12 +1643,12 @@ theorem invB_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
       hil (h1.uniq i hi l hlL c1 r1 hC hF (he.trans hD.symm))
     rw [Quint.Map.get_setBy_of_ne _ (Ne.symm hne)]
     exact hb
-  | ingest_commitR_18 => exact h
+  | ingest_commitR_19 => exact h
   | ingest_recordR_commitR => exact invB_expire h1 h (deadOk_single ‹_›)
-  | ingest_refuse_commitR_20 => exact h
+  | ingest_refuse_commitR_21 => exact h
   | cancel_refuse_commitR => exact h
   | cancel_recordR_commitR => exact invB_expire h1 h deadOk_deadOf
-  | cancel_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc g1 g2 =>
+  | cancel_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc g1 g2 =>
     refine invB_gen h fun i hi c1 r1 t1 => ?_
     by_cases hn : Quint.Set.mem i («model::activeLeases» LEASE_IDS s.leases t) = true
     · simp only [Quint.Map.get_mapBy _ hi, hn, ↓reduceIte] at r1
@@ -1753,9 +1716,9 @@ theorem expL_exp {L dead : Quint.Set Int} {ls : Quint.Map Int Lease} :
 #guard_msgs in
 #print axioms expL_exp
 
-theorem taskViewT_idle {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem taskViewT_idle {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ts : Quint.Map Int Task} {ls : Quint.Map Int Lease} {c u : Int}
     (h : ¬ (((Quint.Map.get ts u).status = .TLeased ∨ (Quint.Map.get ts u).status = .TRunning) ∧
           ∃ i ∈ LEASE_IDS, (Quint.Map.get ls i).created = true ∧ (Quint.Map.get ls i).released = false ∧
@@ -1768,9 +1731,9 @@ theorem taskViewT_idle {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int
 #guard_msgs in
 #print axioms taskViewT_idle
 
-theorem taskViewT_ended {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem taskViewT_ended {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ts : Quint.Map Int Task} {ls : Quint.Map Int Lease} {c u : Int}
     (h : ((Quint.Map.get ts u).status = .TLeased ∨ (Quint.Map.get ts u).status = .TRunning) ∧
           ∃ i ∈ LEASE_IDS, (Quint.Map.get ls i).created = true ∧ (Quint.Map.get ls i).released = false ∧
@@ -1784,9 +1747,9 @@ theorem taskViewT_ended {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet In
 #guard_msgs in
 #print axioms taskViewT_ended
 
-theorem sessionViewT_idle {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem sessionViewT_idle {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ls : Quint.Map Int Lease} {ss : Quint.Map Int Session} {c x : Int}
     (h : ¬ ((Quint.Map.get ss x).opened = true ∧ (Quint.Map.get ss x).status = .SRunning ∧
           (Quint.Map.get ss x).leaseId ∈ LEASE_IDS ∧
@@ -1801,9 +1764,9 @@ theorem sessionViewT_idle {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet 
 #guard_msgs in
 #print axioms sessionViewT_idle
 
-theorem sessionViewT_ended {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem sessionViewT_ended {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ls : Quint.Map Int Lease} {ss : Quint.Map Int Session} {c x : Int}
     (h : (Quint.Map.get ss x).opened = true ∧ (Quint.Map.get ss x).status = .SRunning ∧
           (Quint.Map.get ss x).leaseId ∈ LEASE_IDS ∧
@@ -1818,9 +1781,9 @@ theorem sessionViewT_ended {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet
 #guard_msgs in
 #print axioms sessionViewT_ended
 
-theorem obs_expire {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem obs_expire {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ts : Quint.Map Int Task} {ls : Quint.Map Int Lease} {ss : Quint.Map Int Session} {c : Int}
     {dead : Quint.Set Int}
     (h1 : Inv1 LEASE_IDS TASKS ts ls) (hB : InvB LEASE_IDS TASKS ts ls) (hd : DeadOk LEASE_IDS ls dead)
@@ -1907,10 +1870,10 @@ theorem obs_expire {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int com
 /-! ### C2 over the steps -/
 
 /-- A step that records the expiry of leases already past their deadline (or a clock step) keeps C2. -/
-theorem c2_record {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
-    {s s' : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)}
+theorem c2_record {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
+    {s s' : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)}
     {dead : Quint.Set Int}
     (h1 : Inv1 LEASE_IDS TASKS s.tasks s.leases) (hB : InvB LEASE_IDS TASKS s.tasks s.leases)
     (hd : DeadOk LEASE_IDS s.leases dead) (hpast : ∀ k ∈ dead, (Quint.Map.get s.leases k).expiresAt ≤ s.now)
@@ -1940,9 +1903,9 @@ theorem c2_record {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
 #guard_msgs in
 #print axioms c2_record
 
-theorem c2_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int} (hL : ∀ i ∈ LEASE_IDS, i < «model::BIG»)
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS} {s s'}
+theorem c2_step {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int} (hL : ∀ i ∈ LEASE_IDS, i < «model::BIG»)
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS} {s s'}
     (h : Inv1 LEASE_IDS TASKS s.tasks s.leases) (hB : InvB LEASE_IDS TASKS s.tasks s.leases) (hs : Step th s s') :
     C2At th s' := by
   cases hs with
@@ -1951,7 +1914,7 @@ theorem c2_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
       fun _ => ⟨⟨⟨fun _ _ => rfl, fun _ _ => rfl⟩, fun _ _ => rfl⟩, rfl⟩⟩
   | claim_recordR_commitR =>
     exact c2_record h hB deadOk_deadOf deadOf_past rfl rfl rfl rfl rfl rfl rfl rfl rfl (Or.inl rfl)
-  | claim_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc h1 h2 h3 =>
+  | claim_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc h1 h2 h3 =>
     obtain ⟨hidL, hidc⟩ := claim_id_free hL h3
     unfold C2At
     dsimp only
@@ -1985,7 +1948,7 @@ theorem c2_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
         · exact h1 ⟨⟨by rw [hact]; exact hi0, by rw [hact]; exact hlive⟩, by rw [hact]; exact hwi⟩ hbusy
       · cases hk
       · cases hk
-  | renew_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc hh =>
+  | renew_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc hh =>
     obtain ⟨hheld, htl⟩ := heldAtT_of_holder (th := th) hh
     unfold C2At
     dsimp only
@@ -2011,7 +1974,7 @@ theorem c2_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
   | openSession_refuse_commitR_8 =>
     exact ⟨⟨⟨fun _ _ hc => (hc.2 rfl).elim, fun _ _ hc => (hc.2 hc.1).elim⟩, fun _ _ hc => (hc rfl).elim⟩,
       fun _ => ⟨⟨⟨fun _ _ => rfl, fun _ _ => rfl⟩, fun _ _ => rfl⟩, rfl⟩⟩
-  | openSession_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc h1 h2 h3 h4 =>
+  | openSession_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc h1 h2 h3 h4 =>
     obtain ⟨hheld, _⟩ := heldAtT_of_holder (th := th) h2
     unfold C2At
     dsimp only
@@ -2048,8 +2011,11 @@ theorem c2_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
   | ingest_refuse_commitR_16 =>
     exact ⟨⟨⟨fun _ _ hc => (hc.2 rfl).elim, fun _ _ hc => (hc.2 hc.1).elim⟩, fun _ _ hc => (hc rfl).elim⟩,
       fun _ => ⟨⟨⟨fun _ _ => rfl, fun _ _ => rfl⟩, fun _ _ => rfl⟩, rfl⟩⟩
-  | ingest_commitR_17 seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc hop hwk hlk k hk hkgt hhold hrun
-      hbad hgt hmem =>
+  | ingest_refuse_commitR_17 =>
+    exact ⟨⟨⟨fun _ _ hc => (hc.2 rfl).elim, fun _ _ hc => (hc.2 hc.1).elim⟩, fun _ _ hc => (hc rfl).elim⟩,
+      fun _ => ⟨⟨⟨fun _ _ => rfl, fun _ _ => rfl⟩, fun _ _ => rfl⟩, rfl⟩⟩
+  | ingest_commitR_18 results t ht w hw l hl x hx batch hbatch hres pay hpay c hc hop hwk hlk hfg hfr hhold hrun
+      hbad hterm =>
     obtain ⟨hheld, _⟩ := heldAtT_of_holder (th := th) hhold
     unfold C2At
     dsimp only
@@ -2067,38 +2033,27 @@ theorem c2_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
       · exact (hc.2 hc1).elim
     · by_cases hyx : y = x
       · subst hyx; exact ⟨hheld, hlk⟩
-      · exact (hne (rows_union_other (fun e he => by
-          simp only [Quint.Set.mem_map] at he; obtain ⟨_, _, rfl⟩ := he; rfl) hyx)).elim
+      · exact (hne (rows_union_other (newItems_ok _ _ _ _ _).sid hyx)).elim
     · rcases hp with (⟨⟨hk', _⟩, _⟩ | ⟨⟨⟨⟨hk', _⟩, _⟩, _⟩, _⟩) | ⟨_, hall⟩
       · cases hk'
       · cases hk'
-      · simp only [sessionAtT_of hx] at hall
-        have := hall k hk
-        omega
-  | ingest_commitR_18 seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc hop hwk hlk k hk hkgt hhold hrun
+      · exact (hfr (newItems_nil (all_stored hall))).elim
+  | ingest_commitR_19 results t ht w hw l hl x hx batch hbatch hres pay hpay c hc hop hwk hlk hfg hfr hhold hrun
       hbad hnt =>
     obtain ⟨hheld, _⟩ := heldAtT_of_holder (th := th) hhold
     unfold C2At
     dsimp only
-    refine ⟨⟨⟨fun _ _ hc => (hc.2 rfl).elim, fun y hy hc => ?_⟩, fun y hy hne => ?_⟩, fun hp => ?_⟩
-    · have hc1 := hc.1
-      rw [Quint.Map.get_put] at hc1
-      split at hc1
-      · next he => subst he; exact (hc.2 hop).elim
-      · exact (hc.2 hc1).elim
+    refine ⟨⟨⟨fun _ _ hc => (hc.2 rfl).elim, fun _ _ hc => (hc.2 hc.1).elim⟩, fun y hy hne => ?_⟩, fun hp => ?_⟩
     · by_cases hyx : y = x
       · subst hyx; exact ⟨hheld, hlk⟩
-      · exact (hne (rows_union_other (fun e he => by
-          simp only [Quint.Set.mem_map] at he; obtain ⟨_, _, rfl⟩ := he; rfl) hyx)).elim
+      · exact (hne (rows_union_other (newItems_ok _ _ _ _ _).sid hyx)).elim
     · rcases hp with (⟨⟨hk', _⟩, _⟩ | ⟨⟨⟨⟨hk', _⟩, _⟩, _⟩, _⟩) | ⟨_, hall⟩
       · cases hk'
       · cases hk'
-      · simp only [sessionAtT_of hx] at hall
-        have := hall k hk
-        omega
+      · exact (hfr (newItems_nil (all_stored hall))).elim
   | ingest_recordR_commitR =>
     exact c2_record h hB (deadOk_single ‹_›) (single_past ‹_›) rfl rfl rfl rfl rfl rfl rfl rfl rfl (Or.inl rfl)
-  | ingest_refuse_commitR_20 =>
+  | ingest_refuse_commitR_21 =>
     exact ⟨⟨⟨fun _ _ hc => (hc.2 rfl).elim, fun _ _ hc => (hc.2 hc.1).elim⟩, fun _ _ hc => (hc rfl).elim⟩,
       fun _ => ⟨⟨⟨fun _ _ => rfl, fun _ _ => rfl⟩, fun _ _ => rfl⟩, rfl⟩⟩
   | cancel_refuse_commitR =>
@@ -2137,11 +2092,11 @@ theorem c2_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
 #print axioms c2_step
 
 /-- `inv_C2` in every reachable state, for every value of the constants the approved assumes accept. -/
-theorem inv_C2_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
-    (st : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS))
-    (hr : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS).reachable
+theorem inv_C2_of {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
+    (st : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS))
+    (hr : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS).reachable
       th st) :
     C2At th st :=
   (reachable_induction (P := fun th s => Inv1 LEASE_IDS TASKS s.tasks s.leases ∧
@@ -2151,7 +2106,7 @@ theorem inv_C2_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
       exact ⟨⟨⟨fun _ _ hc => (hc.2 rfl).elim, fun _ _ hc => (hc.2 hc.1).elim⟩, fun _ _ hc => (hc rfl).elim⟩,
         fun _ => ⟨⟨⟨fun _ _ => rfl, fun _ _ => rfl⟩, fun _ _ => rfl⟩, rfl⟩⟩⟩)
     (fun _ _ _ has hP hst => ⟨inv1_step hP.1 hst, invB_step hP.1 hP.2.1 hst,
-      c2_step (assm_ok has).1 hP.1 hP.2.1 hst⟩) th st hr).2.2
+      c2_step (assm_ok has) hP.1 hP.2.1 hst⟩) th st hr).2.2
 
 /-- info: 'props.inv_C2_of' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -2163,21 +2118,22 @@ theorem inv_C2_holds : holds% inv_C2 := inv_C2_holds_of fun th st hr => inv_C2_o
 
 `inv_C4` needs the approved `assume leaseIdsBelowBig = LEASE_IDS.forall(i => i < BIG)`: without it a claim can take
 `minOf(free, BIG) = BIG`, a lease id that already exists, and overwrite the lease of a settled session. -/
-def settledInT {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
+def settledInT {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
     (ts : Quint.Map Int Task) (ls : Quint.Map Int Lease) (ss : Quint.Map Int Session) (x : Int) : Bool :=
   settledIn (TASKS := TASKS) (WORKERS := WORKERS) (SESSION_IDS := SESSION_IDS) (LEASE_IDS := LEASE_IDS)
-    (MAX_SEQ := MAX_SEQ) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ts ls ss x th
+    (EVENT_IDS := EVENT_IDS) (TTL := TTL) (MAX_TIME := MAX_TIME) (MAX_ATTEMPTS := MAX_ATTEMPTS) ts ls ss x th
 
 /-- `inv_C4` of the state `s`, with the helpers applied to the theory. -/
-def C4At {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
-    (s : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
+def C4At {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare} {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
+    (s : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
   ∀ x ∈ SESSION_IDS, (Quint.Map.get s.sessions x).opened = true →
-    (decide (resultRowsOf s.events x ≠ Quint.Set.ofList []) = settledInT th s.tasks s.leases s.sessions x ∧
-      ∀ r ∈ resultRowsOf s.events x, statusMatches (Quint.Map.get s.sessions x).status r.payload = true) ∧
-    (resultRowsOf s.events x ≠ Quint.Set.ofList [] ∧ resultRowsOf s.prevEvents x = Quint.Set.ofList [] →
+    (decide (resultRowsOf s.events x ≠ []) = settledInT th s.tasks s.leases s.sessions x ∧
+      Quint.List.select (resultRowsOf s.events x)
+        (fun r => !statusMatches (Quint.Map.get s.sessions x).status r.payload) = []) ∧
+    (resultRowsOf s.events x ≠ [] ∧ resultRowsOf s.prevEvents x = [] →
       (¬(Quint.Map.get s.prevSessions x).status ∈ TERMINAL_SESSION ∧
           ¬(leaseAtT th s.prevLeases (Quint.Map.get s.sessions x).leaseId).released = true) ∧
         ¬(taskAtT th s.prevTasks (Quint.Map.get s.sessions x).taskId).status ∈
@@ -2185,38 +2141,29 @@ def C4At {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX
 
 /-- `C4At` is `inv_C4`: a proof of `C4At` in every reachable state of every instance is `holds% inv_C4`. -/
 theorem inv_C4_holds_of
-    (h : ∀ {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-      (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS) st,
-      (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS).reachable
+    (h : ∀ {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare} {TTL MAX_TIME MAX_ATTEMPTS : Int}
+      (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS) st,
+      (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS).reachable
         th st → C4At th st) :
     holds% inv_C4 := by
-  intro TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS th st hr
+  intro TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS th st hr
   exact h th st hr
 
 /-- info: 'props.inv_C4_holds_of' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms inv_C4_holds_of
 
-theorem rr_ne_iff {evs : Quint.Set Event} {x : Int} :
-    resultRowsOf evs x ≠ Quint.Set.ofList [] ↔ ∃ e ∈ evs, e.sessionId = x ∧ e.isResult = true := by
-  constructor
-  · intro h
-    refine Classical.byContradiction fun hn => h (Std.ExtTreeSet.ext_mem fun e => ?_)
-    simp only [resultRowsOf, Quint.Set.mem_filter, Bool.and_eq_true, decide_eq_true_eq, Quint.Set.mem_ofList,
-      List.not_mem_nil, iff_false]
-    exact fun ⟨he, hs, hr⟩ => hn ⟨e, he, hs, hr⟩
-  · rintro ⟨e, he, hs, hr⟩ heq
-    have hm : e ∈ resultRowsOf evs x := by simp [resultRowsOf, he, hs, hr]
-    rw [heq] at hm
-    simp at hm
+theorem rr_ne_iff {evs : List Event} {x : Int} :
+    resultRowsOf evs x ≠ [] ↔ ∃ e ∈ evs, e.sessionId = x ∧ e.isResult = true := by
+  simp [resultRowsOf, Quint.List.select, List.filter_eq_nil_iff]
 
 /-- info: 'props.rr_ne_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms rr_ne_iff
 
-theorem settled_true {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
+theorem settled_true {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
     {ts : Quint.Map Int Task} {ls : Quint.Map Int Lease} {ss : Quint.Map Int Session} {x : Int} {p : Payload}
     (hl : (Quint.Map.get ss x).leaseId ∈ LEASE_IDS) (ht : (Quint.Map.get ss x).taskId ∈ TASKS)
     (hp : p = .PCompleted ∨ p = .PFailed ∨ p = .PAborted)
@@ -2235,9 +2182,9 @@ theorem settled_true {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int c
 #guard_msgs in
 #print axioms settled_true
 
-theorem settled_false {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
+theorem settled_false {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
     {ts : Quint.Map Int Task} {ls : Quint.Map Int Lease} {ss : Quint.Map Int Session} {x : Int}
     (hl : (Quint.Map.get ss x).leaseId ∈ LEASE_IDS)
     (h : (Quint.Map.get ss x).status = .SRunning ∨ (Quint.Map.get ss x).status = .SInterrupted ∨
@@ -2293,7 +2240,7 @@ share a lease; the task of an unreleased lease is neither done nor failed; a ses
 running, interrupted, or aborted by a cancel that released its lease; a result item's payload is a terminal one, and
 its session, lease and task were settled by it. -/
 structure Inv4 (T L S : Quint.Set Int) (ts : Quint.Map Int Task) (ls : Quint.Map Int Lease)
-    (ss : Quint.Map Int Session) (evs : Quint.Set Event) : Prop where
+    (ss : Quint.Map Int Session) (evs : List Event) : Prop where
   ses : ∀ x ∈ S, (Quint.Map.get ss x).opened = true → (Quint.Map.get ss x).leaseId ∈ L ∧
     (Quint.Map.get ls (Quint.Map.get ss x).leaseId).created = true ∧
     (Quint.Map.get ls (Quint.Map.get ss x).leaseId).taskId = (Quint.Map.get ss x).taskId ∧
@@ -2326,7 +2273,7 @@ theorem sOf_ne_running {p : Payload} : «model::sessionStatusOf» p ≠ .SRunnin
 
 /-- The frame of `Inv4` for a step that adds no result item and changes no opened session but its status. -/
 theorem inv4_frame {T L S : Quint.Set Int} {ts ts' : Quint.Map Int Task} {ls ls' : Quint.Map Int Lease}
-    {ss ss' : Quint.Map Int Session} {evs evs' : Quint.Set Event}
+    {ss ss' : Quint.Map Int Session} {evs evs' : List Event}
     (h3 : Inv3 S ss evs) (h4 : Inv4 T L S ts ls ss evs)
     (hLP : ∀ i ∈ L, (Quint.Map.get ls i).created = true → (Quint.Map.get ls' i).created = true ∧
       (Quint.Map.get ls' i).taskId = (Quint.Map.get ls i).taskId ∧
@@ -2412,8 +2359,8 @@ theorem inv4_frame {T L S : Quint.Set Int} {ts ts' : Quint.Map Int Task} {ls ls'
 #guard_msgs in
 #print axioms inv4_frame
 
-theorem noNewResult {evs evs' : Quint.Set Event} {x : Int} (hE : ∀ e ∈ evs', e.isResult = true → e ∈ evs)
-    (h : resultRowsOf evs' x ≠ Quint.Set.ofList [] ∧ resultRowsOf evs x = Quint.Set.ofList []) : False := by
+theorem noNewResult {evs evs' : List Event} {x : Int} (hE : ∀ e ∈ evs', e.isResult = true → e ∈ evs)
+    (h : resultRowsOf evs' x ≠ [] ∧ resultRowsOf evs x = []) : False := by
   obtain ⟨e, he, hs, hr⟩ := rr_ne_iff.mp h.1
   exact rr_ne_iff.mpr ⟨e, hE e he hr, hs, hr⟩ h.2
 
@@ -2436,7 +2383,7 @@ theorem task_done_ne {P : Prop} {_ : Decidable P} {r k : Task}
 /-- `Inv4` after a step that adds no result item, keeps every opened session but its status, and changes each
 lease by keeping it, releasing an unreleased one, changing an unreleased one but its flags, or creating one. -/
 theorem inv4_gen {T L S : Quint.Set Int} {ts ts' : Quint.Map Int Task} {ls ls' : Quint.Map Int Lease}
-    {ss ss' : Quint.Map Int Session} {evs evs' : Quint.Set Event}
+    {ss ss' : Quint.Map Int Session} {evs evs' : List Event}
     (h1 : Inv1 L T ts ls) (h3 : Inv3 S ss evs) (h4 : Inv4 T L S ts ls ss evs)
     (hother : ∀ i ∈ L, Quint.Map.get ls' i = Quint.Map.get ls i ∨
       ((Quint.Map.get ls i).created = true ∧ (Quint.Map.get ls i).released = false ∧
@@ -2505,7 +2452,7 @@ theorem inv4_gen {T L S : Quint.Set Int} {ts ts' : Quint.Map Int Task} {ls ls' :
 #print axioms inv4_gen
 
 theorem inv4_open {T L S : Quint.Set Int} {ts ts' : Quint.Map Int Task} {ls : Quint.Map Int Lease}
-    {ss : Quint.Map Int Session} {evs : Quint.Set Event} {x l t : Int} {v : Session}
+    {ss : Quint.Map Int Session} {evs : List Event} {x l t : Int} {v : Session}
     (h3 : Inv3 S ss evs) (h4 : Inv4 T L S ts ls ss evs)
     (hxo : ¬(Quint.Map.get ss x).opened = true) (hl : l ∈ L) (hlc : (Quint.Map.get ls l).created = true)
     (hlt : (Quint.Map.get ls l).taskId = t) (ht : t ∈ T)
@@ -2559,7 +2506,7 @@ theorem inv4_open {T L S : Quint.Set Int} {ts ts' : Quint.Map Int Task} {ls : Qu
 #print axioms inv4_open
 
 theorem inv4_ingest7 {T L S : Quint.Set Int} {ts ts' : Quint.Map Int Task} {ls ls' : Quint.Map Int Lease}
-    {ss : Quint.Map Int Session} {evs R : Quint.Set Event} {x l : Int} {pay : Payload} {v : Session}
+    {ss : Quint.Map Int Session} {evs R : List Event} {x l : Int} {pay : Payload} {v : Session}
     (h1 : Inv1 L T ts ls) (h3 : Inv3 S ss evs) (h4 : Inv4 T L S ts ls ss evs)
     (hx : x ∈ S) (hop : (Quint.Map.get ss x).opened = true) (hrun : (Quint.Map.get ss x).status = .SRunning)
     (hlx : (Quint.Map.get ss x).leaseId = l) (hl : l ∈ L) (hlr : (Quint.Map.get ls l).released = false)
@@ -2576,7 +2523,7 @@ theorem inv4_ingest7 {T L S : Quint.Set Int} {ts ts' : Quint.Map Int Task} {ls l
       v.status = «model::sessionStatusOf» pay)
     (hR : ∀ e ∈ R, e.sessionId = x ∧ (e.isResult = true → e.payload = pay))
     (hRx : ∃ e ∈ R, e.sessionId = x ∧ e.isResult = true) :
-    Inv4 T L S ts' ls' (Quint.Map.put ss x v) (Quint.Set.union evs R) := by
+    Inv4 T L S ts' ls' (Quint.Map.put ss x v) (evs ++ R) := by
   obtain ⟨vo, vl, vt, vs⟩ := hv
   obtain ⟨a, b, c, d⟩ := h4.ses x hx hop
   rw [hlx] at a b c
@@ -2633,15 +2580,15 @@ theorem inv4_ingest7 {T L S : Quint.Set Int} {ts ts' : Quint.Map Int Task} {ls l
     · next hxy =>
       subst hxy
       obtain ⟨e, he, hs, hr⟩ := hRx
-      rw [hnr e ((Quint.Set.mem_union e _ _).mpr (Or.inr he)) hs] at hr
+      rw [hnr e (List.mem_append.mpr (Or.inr he)) hs] at hr
       exact Bool.noConfusion hr
     · next hxy =>
       rw [if_neg hxy] at ho
       have hyl := hother y hy ho (Ne.symm hxy)
       rw [hls _ hyl]
-      exact h4.noRes y hy ho fun e he hs => hnr e ((Quint.Set.mem_union e _ _).mpr (Or.inl he)) hs
+      exact h4.noRes y hy ho fun e he hs => hnr e (List.mem_append.mpr (Or.inl he)) hs
   · intro r hr hres
-    rcases (Quint.Set.mem_union r _ _).mp hr with hr | hr
+    rcases List.mem_append.mp hr with hr | hr
     · obtain ⟨p, st, rel, rr, tk⟩ := h4.res r hr hres
       have hyx : x ≠ r.sessionId := fun he => by
         rw [← he] at st; rw [hrun] at st; exact sOf_ne_running st.symm
@@ -2665,34 +2612,34 @@ theorem inv4_ingest7 {T L S : Quint.Set Int} {ts ts' : Quint.Map Int Task} {ls l
 
 /-- C4's step part: a result item stored at this step finds its session running, its lease unreleased and its
 task neither done nor failed. -/
-def C4Step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
-    (s : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
+def C4Step {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare} {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
+    (s : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
   ∀ x ∈ SESSION_IDS, (Quint.Map.get s.sessions x).opened = true →
-    (resultRowsOf s.events x ≠ Quint.Set.ofList [] ∧ resultRowsOf s.prevEvents x = Quint.Set.ofList [] →
+    (resultRowsOf s.events x ≠ [] ∧ resultRowsOf s.prevEvents x = [] →
       (¬(Quint.Map.get s.prevSessions x).status ∈ TERMINAL_SESSION ∧
           ¬(leaseAtT th s.prevLeases (Quint.Map.get s.sessions x).leaseId).released = true) ∧
         ¬(taskAtT th s.prevTasks (Quint.Map.get s.sessions x).taskId).status ∈
           Quint.Set.ofList [TaskStatus.TDone, TaskStatus.TFailed])
 
-theorem c4_now {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
-    {ts : Quint.Map Int Task} {ls : Quint.Map Int Lease} {ss : Quint.Map Int Session} {evs : Quint.Set Event}
+theorem c4_now {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
+    {ts : Quint.Map Int Task} {ls : Quint.Map Int Lease} {ss : Quint.Map Int Session} {evs : List Event}
     (h4 : Inv4 TASKS LEASE_IDS SESSION_IDS ts ls ss evs) :
     ∀ x ∈ SESSION_IDS, (Quint.Map.get ss x).opened = true →
-      decide (resultRowsOf evs x ≠ Quint.Set.ofList []) = settledInT th ts ls ss x ∧
-      ∀ r ∈ resultRowsOf evs x, statusMatches (Quint.Map.get ss x).status r.payload = true := by
+      decide (resultRowsOf evs x ≠ []) = settledInT th ts ls ss x ∧
+      Quint.List.select (resultRowsOf evs x) (fun r => !statusMatches (Quint.Map.get ss x).status r.payload) = [] := by
   intro x hx ho
   obtain ⟨a, b, _, d⟩ := h4.ses x hx ho
-  refine ⟨?_, fun r hr => ?_⟩
+  refine ⟨?_, ?_⟩
   · by_cases hR : ∃ e ∈ evs, e.sessionId = x ∧ e.isResult = true
     · obtain ⟨e, he, hs, hr⟩ := hR
       obtain ⟨p, st, rel, rr, tk⟩ := h4.res e he hr
       rw [hs] at st rel rr tk
       rw [decide_eq_true (rr_ne_iff.mpr ⟨e, he, hs, hr⟩)]
       exact (settled_true th a d p st b rel rr tk).symm
-    · have hn : ¬ resultRowsOf evs x ≠ Quint.Set.ofList [] := fun h => hR (rr_ne_iff.mp h)
+    · have hn : ¬ resultRowsOf evs x ≠ [] := fun h => hR (rr_ne_iff.mp h)
       rw [decide_eq_false hn]
       refine (settled_false th a ?_).symm
       have hnr : ∀ e ∈ evs, e.sessionId = x → e.isResult = false := fun e he hs => by
@@ -2703,11 +2650,12 @@ theorem c4_now {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare
       · exact Or.inl h
       · exact Or.inr (Or.inl h)
       · exact Or.inr (Or.inr ⟨h, h'⟩)
-  · simp only [resultRowsOf, Quint.Set.mem_filter, Bool.and_eq_true, decide_eq_true_eq] at hr
+  · refine List.filter_eq_nil_iff.mpr fun r hr => ?_
+    simp only [resultRowsOf, Quint.List.select, List.mem_filter, Bool.and_eq_true, decide_eq_true_eq] at hr
     obtain ⟨p, st, _⟩ := h4.res r hr.1 hr.2.2
     rw [hr.2.1] at st
-    rw [st]
-    exact statusMatches_of p
+    rw [st, statusMatches_of p]
+    simp
 
 /-- info: 'props.c4_now' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -2726,7 +2674,7 @@ theorem report_of_done {L : Quint.Set Int} {MAXA : Int} {ts : Quint.Map Int Task
 
 /-- Recording the expiry of created, unreleased leases keeps `Inv4`. -/
 theorem inv4_expire {T L S dead : Quint.Set Int} {ts : Quint.Map Int Task} {ls : Quint.Map Int Lease}
-    {ss : Quint.Map Int Session} {evs : Quint.Set Event} {MAXA : Int}
+    {ss : Quint.Map Int Session} {evs : List Event} {MAXA : Int}
     (h1 : Inv1 L T ts ls) (h3 : Inv3 S ss evs) (h4 : Inv4 T L S ts ls ss evs) (hd : DeadOk L ls dead) :
     Inv4 T L S («model::expireTasks» T MAXA ts ls dead) («model::expireLeases» L ls dead)
       («model::expireSessions» S ss dead) evs := by
@@ -2741,16 +2689,16 @@ theorem inv4_expire {T L S dead : Quint.Set Int} {ts : Quint.Map Int Task} {ls :
       obtain ⟨hkL, hkc, hkr⟩ := hd k hk
       exact Or.inr (Or.inl ⟨k, hkL, hkc, hkr, hku, by rw [expL_in hkL hk]⟩)
     · exact Or.inl (expT_out hu fun k hk' he => hk ⟨k, hk', he⟩)
-  · obtain ⟨a, b, c, _, e, f⟩ := expS_frame (dead := dead) (ss := ss) y hy
+  · obtain ⟨a, b, c, e, f⟩ := expS_frame (dead := dead) (ss := ss) y hy
     exact ⟨a, b, c, e, fun hr => (f hr).elim Or.inl (fun h => Or.inr (Or.inl h))⟩
 
 /-- info: 'props.inv4_expire' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms inv4_expire
 
-theorem c4_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int} (hL : ∀ i ∈ LEASE_IDS, i < «model::BIG»)
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS} {s s'}
+theorem c4_step {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int} (hL : ∀ i ∈ LEASE_IDS, i < «model::BIG»)
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS} {s s'}
     (h1 : Inv1 LEASE_IDS TASKS s.tasks s.leases) (h3 : Inv3 SESSION_IDS s.sessions s.events)
     (h4 : Inv4 TASKS LEASE_IDS SESSION_IDS s.tasks s.leases s.sessions s.events) (hs : Step th s s') :
     Inv4 TASKS LEASE_IDS SESSION_IDS s'.tasks s'.leases s'.sessions s'.events ∧ C4Step th s' := by
@@ -2758,7 +2706,7 @@ theorem c4_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
   | claim_refuse_commitR => exact ⟨h4, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
   | claim_recordR_commitR =>
     exact ⟨inv4_expire h1 h3 h4 deadOk_deadOf, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
-  | claim_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc h1' h2 h3' =>
+  | claim_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc h1' h2 h3' =>
     obtain ⟨hidL, hidc⟩ := claim_id_free hL h3'
     unfold C4Step
     dsimp only
@@ -2792,7 +2740,7 @@ theorem c4_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
       split
       · next hC => exact ⟨rfl, rfl, rfl, fun h => absurd hC.2 h, fun _ => Or.inr (Or.inl rfl)⟩
       · exact ⟨rfl, rfl, rfl, fun _ => rfl, fun h => Or.inl h⟩
-  | renew_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc hh =>
+  | renew_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc hh =>
     unfold C4Step
     dsimp only
     refine ⟨inv4_gen h1 h3 h4 (fun i hi => ?_) (fun u hu => Or.inl rfl)
@@ -2811,7 +2759,7 @@ theorem c4_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
   | openSession_refuse_commitR_6 => exact ⟨h4, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
   | openSession_refuse_commitR_7 => exact ⟨h4, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
   | openSession_refuse_commitR_8 => exact ⟨h4, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
-  | openSession_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc g1 g2 g3 g4 =>
+  | openSession_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc g1 g2 g3 g4 =>
     unfold C4Step
     dsimp only
     simp only [«model::holder», Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at g2
@@ -2839,14 +2787,15 @@ theorem c4_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
   | ingest_refuse_commitR_14 => exact ⟨h4, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
   | ingest_refuse_commitR_15 => exact ⟨h4, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
   | ingest_refuse_commitR_16 => exact ⟨h4, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
-  | ingest_commitR_17 seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc hop hwk hlk k hk hkgt hhold hrun
-      hbad hgt hmem =>
+  | ingest_refuse_commitR_17 => exact ⟨h4, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
+  | ingest_commitR_18 results t ht w hw l hl x hx batch hbatch hres pay hpay c hc hop hwk hlk hfg hfr hhold hrun
+      hbad hterm =>
     unfold C4Step
     dsimp only
     simp only [«model::holder», Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hhold
     have hlr := hhold.1.2
     have hpay' : pay = .PCompleted ∨ pay = .PFailed ∨ pay = .PAborted := by
-      have := hbad ⟨hgt, hmem⟩
+      have := hbad hterm
       simp only [«model::PAYLOADS», Quint.Set.mem_ofList, List.mem_cons, List.not_mem_nil] at hpay
       rcases hpay with h | h | h | h | h
       · exact Or.inl h
@@ -2854,25 +2803,12 @@ theorem c4_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
       · exact Or.inr (Or.inr h)
       · exact (this h).elim
       · exact h.elim
-    have hR : ∀ e ∈ ((seqs.filter fun k => decide (k > (Quint.Map.get s.sessions x).lastEventSeq) &&
-          decide (k ≤ «model::lastTaken» MAX_SEQ (Quint.Map.get s.sessions x).lastEventSeq seqs results)).map
-          fun k => Event.mk (Quint.Set.mem k results)
-            (if Quint.Set.mem k results = true then pay else Payload.PNone) k x),
-        e.sessionId = x ∧ (e.isResult = true → e.payload = pay) := by
-      intro e he
-      simp only [Quint.Set.mem_map] at he
-      obtain ⟨j, _, rfl⟩ := he
-      exact ⟨rfl, fun hj => by simp only at hj ⊢; rw [hj]; rfl⟩
-    have hRx : ∃ e ∈ ((seqs.filter fun k => decide (k > (Quint.Map.get s.sessions x).lastEventSeq) &&
-          decide (k ≤ «model::lastTaken» MAX_SEQ (Quint.Map.get s.sessions x).lastEventSeq seqs results)).map
-          fun k => Event.mk (Quint.Set.mem k results)
-            (if Quint.Set.mem k results = true then pay else Payload.PNone) k x),
-        e.sessionId = x ∧ e.isResult = true := by
-      have hlast : «model::lastTaken» MAX_SEQ (Quint.Map.get s.sessions x).lastEventSeq seqs results ∈ seqs := by
-        simp only [Quint.Set.mem_powerset] at hres
-        exact hres _ (by simpa using hmem)
-      exact ⟨_, (Quint.Set.mem_map _ _ _).mpr ⟨_, (Quint.Set.mem_filter _ _ _).mpr ⟨hlast, by
-        simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨hgt, Int.le_refl _⟩⟩, rfl⟩, rfl, hmem⟩
+    have hF := newItems_ok s.events x batch results pay
+    have hR : ∀ e ∈ «model::newItems» s.events x batch results pay,
+        e.sessionId = x ∧ (e.isResult = true → e.payload = pay) := fun e he => ⟨hF.sid e he, hF.pay e he⟩
+    have hRx : ∃ e ∈ «model::newItems» s.events x batch results pay, e.sessionId = x ∧ e.isResult = true := by
+      obtain ⟨e, he, hr⟩ := hasResult_iff.mp hterm
+      exact ⟨e, he, hF.sid e he, hr⟩
     obtain ⟨hxl, hxc, hxt, hxT⟩ := h4.ses x hx hop
     rw [hlk] at hxl hxc hxt
     have hdx := h4.dead l hl hxc hlr (by rw [hxt]; exact hxT)
@@ -2891,51 +2827,32 @@ theorem c4_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
       rintro (h | h); exact hdx.1 h; exact hdx.2 h
     · exfalso
       obtain ⟨e, he, hs, hr⟩ := rr_ne_iff.mp hc.1
-      rcases (Quint.Set.mem_union e _ _).mp he with he | he
+      rcases List.mem_append.mp he with he | he
       · exact rr_ne_iff.mpr ⟨e, he, hs, hr⟩ hc.2
       · exact hyx (hs.symm.trans (hR e he).1)
-  | ingest_commitR_18 seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc hop hwk hlk k hk hkgt hhold hrun
+  | ingest_commitR_19 results t ht w hw l hl x hx batch hbatch hres pay hpay c hc hop hwk hlk hfg hfr hhold hrun
       hbad hnt =>
     unfold C4Step
     dsimp only
-    have hnr : ∀ e ∈ ((seqs.filter fun k => decide (k > (Quint.Map.get s.sessions x).lastEventSeq) &&
-          decide (k ≤ «model::lastTaken» MAX_SEQ (Quint.Map.get s.sessions x).lastEventSeq seqs results)).map
-          fun k => Event.mk (Quint.Set.mem k results)
-            (if Quint.Set.mem k results = true then pay else Payload.PNone) k x), e.isResult = false := by
-      intro e he
-      simp only [Quint.Set.mem_map, Quint.Set.mem_filter, Bool.and_eq_true, decide_eq_true_eq] at he
-      obtain ⟨j, ⟨hj, hlt, hle⟩, rfl⟩ := he
-      cases hjr : Quint.Set.mem j results
+    have hnr : ∀ e ∈ «model::newItems» s.events x batch results pay, e.isResult = false := fun e he => by
+      cases hh : e.isResult
       · rfl
-      · exfalso
-        have hjr' : j ∈ results := by simpa using hjr
-        have hb := seqs_bound hseqs j hj
-        have hgt' : «model::lastTaken» MAX_SEQ (Quint.Map.get s.sessions x).lastEventSeq seqs results >
-            (Quint.Map.get s.sessions x).lastEventSeq := by omega
-        by_cases hjl : j = «model::lastTaken» MAX_SEQ (Quint.Map.get s.sessions x).lastEventSeq seqs results
-        · rw [hjl] at hjr; exact hnt hgt' hjr
-        · exact lastTaken_noResult hgt' j hb.1 hb.2 hlt (by omega) hjr'
-    have hE : ∀ e ∈ Quint.Set.union s.events ((seqs.filter fun k => decide (k > (Quint.Map.get s.sessions x).lastEventSeq) &&
-          decide (k ≤ «model::lastTaken» MAX_SEQ (Quint.Map.get s.sessions x).lastEventSeq seqs results)).map
-          fun k => Event.mk (Quint.Set.mem k results)
-            (if Quint.Set.mem k results = true then pay else Payload.PNone) k x), e.isResult = true → e ∈ s.events := by
+      · exact (hnt (hasResult_iff.mpr ⟨e, he, hh⟩)).elim
+    have hE : ∀ e ∈ s.events ++ «model::newItems» s.events x batch results pay, e.isResult = true → e ∈ s.events := by
       intro e he hr
-      rcases (Quint.Set.mem_union e _ _).mp he with he | he
+      rcases List.mem_append.mp he with he | he
       · exact he
       · rw [hnr e he] at hr; exact Bool.noConfusion hr
-    refine ⟨inv4_gen h1 h3 h4 (fun i _ => Or.inl rfl) (fun u _ => Or.inl rfl) (fun y hy => ?_) hE
-      (fun e he => (Quint.Set.mem_union e _ _).mpr (Or.inl he)), fun _ _ _ hc => (noNewResult hE hc).elim⟩
-    rw [Quint.Map.get_put]
-    split
-    · next he => subst he; exact ⟨rfl, rfl, rfl, fun _ => rfl, fun h => Or.inl h⟩
-    · exact ⟨rfl, rfl, rfl, fun _ => rfl, fun h => Or.inl h⟩
+    exact ⟨inv4_gen h1 h3 h4 (fun i _ => Or.inl rfl) (fun u _ => Or.inl rfl)
+      (fun y hy => ⟨rfl, rfl, rfl, fun _ => rfl, fun h => Or.inl h⟩) hE
+      (fun e he => List.mem_append.mpr (Or.inl he)), fun _ _ _ hc => (noNewResult hE hc).elim⟩
   | ingest_recordR_commitR =>
     exact ⟨inv4_expire h1 h3 h4 (deadOk_single ‹_›), fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
-  | ingest_refuse_commitR_20 => exact ⟨h4, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
+  | ingest_refuse_commitR_21 => exact ⟨h4, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
   | cancel_refuse_commitR => exact ⟨h4, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
   | cancel_recordR_commitR =>
     exact ⟨inv4_expire h1 h3 h4 deadOk_deadOf, fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩
-  | cancel_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc g1 g2 g3 =>
+  | cancel_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc g1 g2 g3 =>
     unfold C4Step
     dsimp only
     refine ⟨inv4_gen h1 h3 h4 (fun i hi => ?_) (fun u hu => ?_) (fun y hy => ?_) (fun e he _ => he)
@@ -2979,11 +2896,11 @@ theorem c4_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compar
 #print axioms c4_step
 
 /-- `inv_C4` in every reachable state, for every value of the constants the approved assumes accept. -/
-theorem inv_C4_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
-    (st : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS))
-    (hr : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS).reachable
+theorem inv_C4_of {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
+    (st : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS))
+    (hr : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS).reachable
       th st) :
     C4At th st := by
   have hP := reachable_induction
@@ -2995,7 +2912,7 @@ theorem inv_C4_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
         fun _ _ _ hc => (noNewResult (fun e he _ => he) hc).elim⟩ <;>
         simp_all [Quint.Map.get_mapBy, «model::NO_SESSION», «model::NO_LEASE»]⟩)
     (fun _ _ _ has hP hst => ⟨inv1_step hP.1 hst, inv3_step hP.2.1 hst,
-      c4_step (assm_ok has).1 hP.1 hP.2.1.1 hP.2.2.1 hst⟩) th st hr
+      c4_step (assm_ok has) hP.1 hP.2.1.1 hP.2.2.1 hst⟩) th st hr
   intro x hx ho
   exact ⟨c4_now th hP.2.2.1 x hx ho, hP.2.2.2 x hx ho⟩
 
@@ -3012,10 +2929,10 @@ supporting invariant is needed; the holder guard's lease_expired refusal is the 
 (`holderCheck_ne`: the other refusals of the guard never answer lease_expired). -/
 
 /-- `inv_C7c` of the state `s`, with the helpers applied to the theory. -/
-def C7cAt {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
-    (s : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
+def C7cAt {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
+    (s : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
   (s.lastReq.kind ∈ Quint.Set.ofList [ReqKind.KRenew, ReqKind.KOpen, ReqKind.KIngest] ∧ s.outcome = "lease_expired" →
       (leaseAtT th s.leases s.lastReq.lease).released = true ∧
         (leaseAtT th s.leases s.lastReq.lease).releaseReason = ReleaseReason.RExpired) ∧
@@ -3025,12 +2942,12 @@ def C7cAt {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
 
 /-- `C7cAt` is `inv_C7c`: a proof of `C7cAt` in every reachable state of every instance is `holds% inv_C7c`. -/
 theorem inv_C7c_holds_of
-    (h : ∀ {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-      (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS) st,
-      (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS).reachable
+    (h : ∀ {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare} {TTL MAX_TIME MAX_ATTEMPTS : Int}
+      (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS) st,
+      (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS).reachable
         th st → C7cAt th st) :
     holds% inv_C7c := by
-  intro TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS th st hr
+  intro TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS th st hr
   exact h th st hr
 
 /-- info: 'props.inv_C7c_holds_of' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -3060,9 +2977,9 @@ theorem holderCheck_ne {T L : Quint.Set Int} {ts : Quint.Map Int Task} {ls : Qui
 #print axioms holderCheck_ne
 
 /-- A step that records the expiry of the lease it names leaves that lease released expired. -/
-theorem single_recorded {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS}
+theorem single_recorded {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS}
     {ls : Quint.Map Int Lease} {l : Int} (hl : l ∈ LEASE_IDS) :
     (leaseAtT th («model::expireLeases» LEASE_IDS ls (Quint.Set.ofList [l])) l).released = true ∧
       (leaseAtT th («model::expireLeases» LEASE_IDS ls (Quint.Set.ofList [l])) l).releaseReason =
@@ -3074,27 +2991,23 @@ theorem single_recorded {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet In
 #guard_msgs in
 #print axioms single_recorded
 
-theorem c7c_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS} {s s'}
+theorem c7c_step {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS} {s s'}
     (hs : Step th s s') : C7cAt th s' := by
   cases hs with
-  | renew_recordR_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc =>
+  | renew_recordR_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc =>
     exact ⟨fun _ => single_recorded hl, fun h => by simp at h⟩
-  | openSession_recordR_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc =>
+  | openSession_recordR_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc =>
     exact ⟨fun _ => single_recorded hl, fun h => by simp at h⟩
-  | ingest_recordR_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc =>
+  | ingest_recordR_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc =>
     exact ⟨fun _ => single_recorded hl, fun h => by simp at h⟩
   | renew_refuse_commitR =>
     exact ⟨fun h => absurd h.2 (holderCheck_ne ‹_›), fun h => by simp at h⟩
   | openSession_refuse_commitR_11 =>
     exact ⟨fun h => absurd h.2 (holderCheck_ne ‹_›), fun h => by simp at h⟩
-  | ingest_refuse_commitR_20 =>
+  | ingest_refuse_commitR_21 =>
     exact ⟨fun h => absurd h.2 (holderCheck_ne ‹_›), fun h => by simp at h⟩
-  | ingest_commitR_18 =>
-    refine ⟨fun h => ?_, fun h => by simp at h⟩
-    have h2 := h.2
-    split at h2 <;> simp at h2
   | sweep_recordR_commitR =>
     refine ⟨fun h => by simp at h, fun h => by simp at h⟩
   | tick =>
@@ -3106,11 +3019,11 @@ theorem c7c_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compa
 #print axioms c7c_step
 
 /-- `inv_C7c` in every reachable state of every instance. -/
-theorem inv_C7c_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
-    (st : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS))
-    (hr : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS).reachable
+theorem inv_C7c_of {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
+    (st : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS))
+    (hr : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS).reachable
       th st) :
     C7cAt th st :=
   reachable_induction (P := fun th s => C7cAt th s)
@@ -3172,9 +3085,9 @@ theorem invA_expire {L T dead : Quint.Set Int} {ts : Quint.Map Int Task} {ls : Q
 #guard_msgs in
 #print axioms invA_expire
 
-theorem invA_init {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS} {s}
+theorem invA_init {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS} {s}
     (h : Initial th s) : InvA LEASE_IDS TASKS s.tasks s.leases := by
   cases h
   constructor
@@ -3185,15 +3098,15 @@ theorem invA_init {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
 #guard_msgs in
 #print axioms invA_init
 
-theorem invA_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int} (hL : ∀ i ∈ LEASE_IDS, i < «model::BIG»)
-    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS} {s s'}
+theorem invA_step {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int} (hL : ∀ i ∈ LEASE_IDS, i < «model::BIG»)
+    {th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS} {s s'}
     (h : InvA LEASE_IDS TASKS s.tasks s.leases) (hs : Step th s s') :
     InvA LEASE_IDS TASKS s'.tasks s'.leases := by
   cases hs with
   | claim_refuse_commitR => exact h
   | claim_recordR_commitR => exact invA_expire h
-  | claim_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc g1 g2 g3 =>
+  | claim_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc g1 g2 g3 =>
     obtain ⟨hidL, hidc⟩ := claim_id_free hL g3
     refine invA_gen h fun u hu hb => ?_
     by_cases hut : u = t
@@ -3240,8 +3153,9 @@ theorem invA_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
   | ingest_refuse_commitR_14 => exact h
   | ingest_refuse_commitR_15 => exact h
   | ingest_refuse_commitR_16 => exact h
-  | ingest_commitR_17 seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc hop hwk hlk k hk hkgt hhold hrun
-      hbad hgt hmem =>
+  | ingest_refuse_commitR_17 => exact h
+  | ingest_commitR_18 results t ht w hw l hl x hx batch hbatch hres pay hpay c hc hop hwk hlk hfg hfr hhold hrun
+      hbad hterm =>
     simp only [«model::holder», Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hhold
     obtain ⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, hD⟩, _⟩, _⟩, _⟩ := hhold
     refine invA_gen h fun u hu hb => Or.inr ?_
@@ -3256,12 +3170,12 @@ theorem invA_step {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
     have hil : i ≠ l := fun he => by subst he; exact hus (t1.symm.trans hD)
     rw [Quint.Map.get_setBy_of_ne _ (Ne.symm hil)]
     exact ⟨c1, r1, t1⟩
-  | ingest_commitR_18 => exact h
+  | ingest_commitR_19 => exact h
   | ingest_recordR_commitR => exact invA_expire h
-  | ingest_refuse_commitR_20 => exact h
+  | ingest_refuse_commitR_21 => exact h
   | cancel_refuse_commitR => exact h
   | cancel_recordR_commitR => exact invA_expire h
-  | cancel_commitR seqs results t ht w hw l hl x hx hseqs hres pay hpay c hc g1 g2 =>
+  | cancel_commitR results t ht w hw l hl x hx batch hbatch hres pay hpay c hc g1 g2 =>
     refine invA_gen h fun u hu hb => Or.inr ?_
     by_cases hut : u = t
     · subst hut
@@ -3308,8 +3222,8 @@ def liveSet (L : Quint.Set Int) (ls : Quint.Map Int Lease) (c t : Int) : Quint.S
       decide ((Quint.Map.get ls i).taskId = t)).filter fun i => decide (c < (Quint.Map.get ls i).expiresAt)
 
 /-- `inv_C6` of the state `s`. -/
-def C6At {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (s : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
+def C6At {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare} {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (s : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)) : Prop :=
   ∀ t ∈ TASKS,
     Quint.Set.mem («model::reportTask» LEASE_IDS MAX_ATTEMPTS s.tasks s.leases s.now t)
         (Quint.Set.ofList [TaskStatus.TLeased, TaskStatus.TRunning]) =
@@ -3319,12 +3233,12 @@ def C6At {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX
       Quint.Set.size (liveSet LEASE_IDS s.leases s.now t) = 0)
 
 theorem inv_C6_holds_of
-    (h : ∀ {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare} {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-      (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS) st,
-      (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS).reachable
+    (h : ∀ {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare} {TTL MAX_TIME MAX_ATTEMPTS : Int}
+      (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS) st,
+      (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS).reachable
         th st → C6At st) :
     holds% inv_C6 := by
-  intro TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS th st hr
+  intro TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS th st hr
   have hc := h th st hr
   cases th
   simp only [inv_C6, liveOf, unreleasedOf, isUnreleased]
@@ -3407,11 +3321,11 @@ theorem c6_of {L T : Quint.Set Int} {MAXA c : Int} {ts : Quint.Map Int Task} {ls
 #print axioms c6_of
 
 /-- `inv_C6` in every reachable state of every instance the amended assume accepts. -/
-theorem inv_C6_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int compare}
-    {MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS : Int}
-    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS)
-    (st : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS))
-    (hr : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS MAX_SEQ TTL MAX_TIME MAX_ATTEMPTS).reachable
+theorem inv_C6_of {TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS : Std.ExtTreeSet Int compare}
+    {TTL MAX_TIME MAX_ATTEMPTS : Int}
+    (th : Theory TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS)
+    (st : State (FieldAbstractType TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS))
+    (hr : (relationalTransitionSystem TASKS WORKERS SESSION_IDS LEASE_IDS EVENT_IDS TTL MAX_TIME MAX_ATTEMPTS).reachable
       th st) :
     C6At st := by
   have hP := reachable_induction
@@ -3420,7 +3334,7 @@ theorem inv_C6_of {TASKS WORKERS SESSION_IDS LEASE_IDS : Std.ExtTreeSet Int comp
       InvA LEASE_IDS TASKS s.tasks s.leases)
     (fun _ _ has hi => ⟨(assm_all has).1, inv1_init hi, invB_init hi, invA_init hi⟩)
     (fun _ _ _ has hP hst => ⟨(assm_all has).1, inv1_step hP.2.1 hst, invB_step hP.2.1 hP.2.2.1 hst,
-      invA_step (assm_ok has).1 hP.2.2.2 hst⟩) th st hr
+      invA_step (assm_ok has) hP.2.2.2 hst⟩) th st hr
   exact fun t ht => c6_of hP.1 hP.2.1 hP.2.2.1 hP.2.2.2 t ht
 
 /-- info: 'props.inv_C6_of' depends on axioms: [propext, Classical.choice, Quot.sound] -/

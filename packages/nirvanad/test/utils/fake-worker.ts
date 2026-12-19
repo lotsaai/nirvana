@@ -10,8 +10,8 @@ export type FakeWorkerOptions = {
   tags?: string[];
   runners?: ("claude" | "pi")[];
   slots?: number;
-  /** Session ids this worker still has locally; the server answers with its cursors for the ones this worker owns. */
-  sessions?: string[];
+  /** Sessions this worker still has locally with their unacked event ids; the server answers which are stored. */
+  sessions?: { session_id: string; unacked: string[] }[];
   /** Runs for every `task_offer` frame (after it is buffered). Use `claimOffers`/`declineOffers`, or your own. */
   onOffer?: (offer: Frame, w: FakeWorker) => void;
   /** Default wait ceiling (not a pause: waits return as soon as the frame is there). */
@@ -119,26 +119,29 @@ export class FakeWorker {
   renew = (task_id: string, lease_id: string) => this.request({ t: "lease_renew", task_id, lease_id });
   open = (a: { task_id: string; lease_id: string; session_id?: string; runner?: "claude" | "pi"; workspace?: Json }) =>
     this.request({ t: "session_open", session_id: a.session_id ?? newId(), runner: a.runner ?? "claude", workspace: null, ...a });
+  /** Event ids by (session, label): a test names its events with small numbers `n`; each gets one UUID v7. */
+  private readonly labels = new Map<string, string>();
+  idOf(session_id: string, n: number): string {
+    const key = `${session_id}\n${n}`;
+    const id = this.labels.get(key) ?? newId();
+    this.labels.set(key, id);
+    return id;
+  }
+  /** The ids of events `from..to` of a session. */
+  ids = (session_id: string, from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => this.idOf(session_id, from + i));
+  private batch(session_id: string, events: FakeEvent[]) {
+    return events.map(({ n, ...e }) => ({ id: this.idOf(session_id, n), ts: "t", type: "msg", payload: { n }, ...e }));
+  }
 
   /** Send one batch and wait for its `ack` or `nack` (the next one for that session). */
-  async events(session_id: string, lease_id: string, events: { seq: number; ts?: string; type?: string; payload?: Json }[]) {
+  async events(session_id: string, lease_id: string, events: FakeEvent[]) {
     const p = this.next((f) => (f.t === "ack" || f.t === "nack") && f.session_id === session_id, "ack/nack");
-    this.send({
-      t: "session_events",
-      session_id,
-      lease_id,
-      events: events.map((e) => ({ ts: "t", type: "msg", payload: { seq: e.seq }, ...e })),
-    });
+    this.send({ t: "session_events", session_id, lease_id, events: this.batch(session_id, events) });
     return (await p) as Frame;
   }
   /** Fire a batch without waiting for the reply. */
-  fire(session_id: string, lease_id: string, events: { seq: number; ts?: string; type?: string; payload?: Json }[]) {
-    this.send({
-      t: "session_events",
-      session_id,
-      lease_id,
-      events: events.map((e) => ({ ts: "t", type: "msg", payload: { seq: e.seq }, ...e })),
-    });
+  fire(session_id: string, lease_id: string, events: FakeEvent[]) {
+    this.send({ t: "session_events", session_id, lease_id, events: this.batch(session_id, events) });
   }
 
   /**
@@ -162,12 +165,12 @@ export class FakeWorker {
       ack = await this.events(
         session_id,
         lease_id,
-        Array.from({ length: Math.min(batch, count - s + 1) }, (_, i) => ({ seq: s + i })),
+        Array.from({ length: Math.min(batch, count - s + 1) }, (_, i) => ({ n: s + i })),
       );
     }
     if (!o.stopBeforeResult) {
       ack = await this.events(session_id, lease_id, [
-        { seq: count + 1, type: "result", payload: { status: o.status ?? "completed", summary: "done" } },
+        { n: count + 1, type: "result", payload: { status: o.status ?? "completed", summary: "done" } },
       ]);
     }
     return { lease_id, session_id, ack: must(ack, "ack") };
@@ -180,6 +183,9 @@ export class FakeWorker {
     this.ws.close();
   }
 }
+
+/** A test event: `n` labels it (its id is `idOf(session, n)`, its default payload `{n}`); `id` overrides the id. */
+export type FakeEvent = { n: number; id?: string; ts?: string; type?: string; payload?: Json };
 
 /** `onOffer` policies. */
 /** Claim every offer at once; the `res` lands in the inbox. */

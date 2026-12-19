@@ -5,7 +5,16 @@ import { join } from "node:path";
 import { events, sessions, workers } from "@nirvana/db";
 import { newId } from "@nirvana/protocol";
 import { eq } from "drizzle-orm";
-import { AdminClient, claim, createControlServer, ingestEvents, openSession, sweep, transcriptPages } from "../src/index.ts";
+import {
+  AdminClient,
+  claim,
+  createControlServer,
+  ingestEvents,
+  openSession,
+  readTranscript,
+  sweep,
+  transcriptPages,
+} from "../src/index.ts";
 import type { Db, InEvent } from "../src/index.ts";
 import { addTask, addWorker, at, memDb, must } from "./helpers.ts";
 import { startHarness, type Harness } from "./utils/index.ts";
@@ -21,16 +30,12 @@ function claimedLease(db: Db, a: Parameters<typeof claim>[1]): string {
 
 let h: Harness;
 afterEach(async () => h?.stop());
+const ID = Array.from({ length: 10 }, () => newId());
 const ev = (a: number, b: number, type = "msg"): InEvent[] =>
-  Array.from({ length: b - a + 1 }, (_, i) => ({ seq: a + i, ts: "t", type, payload: { i: a + i } }));
-const seqsOf = (sid: string) =>
-  h.db
-    .select()
-    .from(events)
-    .where(eq(events.sessionId, sid))
-    .all()
-    .map((e) => e.seq)
-    .sort((a, b) => a - b);
+  Array.from({ length: b - a + 1 }, (_, i) => ({ id: must(ID[a + i], "an id"), ts: "t", type, payload: { i: a + i } }));
+/** The session's stored event ids, in storage order. */
+const storedOf = (sid: string) =>
+  must(readTranscript(h.db, { sessionId: sid, afterId: null, limit: 1000 }), "the transcript").map((e) => e.id);
 
 async function running(o: Parameters<typeof startHarness>[0] = {}) {
   h = await startHarness(o);
@@ -46,13 +51,13 @@ async function running(o: Parameters<typeof startHarness>[0] = {}) {
 describe("#1 a null payload cannot wedge a session", () => {
   test("null or missing payload is nacked bad_frame, nothing stored, and the next valid batch is accepted", async () => {
     const { worker, lease, sid } = await running();
-    expect(await worker.events(sid, lease, [{ seq: 1, payload: null }])).toMatchObject({ t: "nack", reason: "bad_frame" });
-    worker.send({ t: "session_events", session_id: sid, lease_id: lease, events: [{ seq: 1, ts: "t", type: "msg" }] });
+    expect(await worker.events(sid, lease, [{ n: 1, payload: null }])).toMatchObject({ t: "nack", reason: "bad_frame" });
+    worker.send({ t: "session_events", session_id: sid, lease_id: lease, events: [{ id: worker.idOf(sid, 1), ts: "t", type: "msg" }] });
     expect(await worker.next((f) => f.t === "nack" || f.t === "error", "nack")).toMatchObject({ t: "nack", reason: "bad_frame" });
-    expect(seqsOf(sid)).toEqual([]);
-    expect(await worker.events(sid, lease, [{ seq: 1 }, { seq: 2, payload: 0 }, { seq: 3, payload: false }])).toMatchObject({
+    expect(storedOf(sid)).toEqual([]);
+    expect(await worker.events(sid, lease, [{ n: 1 }, { n: 2, payload: 0 }, { n: 3, payload: false }])).toMatchObject({
       t: "ack",
-      seq: 3,
+      ids: worker.ids(sid, 1, 3),
     });
   });
 });
@@ -77,7 +82,7 @@ describe("#2 a dropped reply closes the socket", () => {
     const sid = newId();
     await worker.open({ task_id: t, lease_id: c.lease_id as string, session_id: sid });
     dropping = true;
-    worker.fire(sid, c.lease_id as string, [{ seq: 1 }]);
+    worker.fire(sid, c.lease_id as string, [{ n: 1 }]);
     await worker.whenClosed();
     expect(must(worker.closed, "worker.closed").code).toBe(4413);
   });
@@ -95,13 +100,13 @@ describe("#3 transcript pages stay on one session", () => {
     await a.worker.events(
       s1,
       c1.lease_id as string,
-      [1, 2, 3, 4, 5].map((seq) => ({ seq })),
+      [1, 2, 3, 4, 5].map((n) => ({ n })),
     );
-    const seen: number[] = [];
+    const seen: string[] = [];
     const sessionsSeen = new Set<string>();
     let first = true;
-    for await (const page of transcriptPages(h.admin, { task_id: taskId }, 0, 2)) {
-      for (const e of page.events as { seq: number }[]) seen.push(e.seq);
+    for await (const page of transcriptPages(h.admin, { task_id: taskId }, undefined, 2)) {
+      for (const e of page.events as { id: string }[]) seen.push(e.id);
       sessionsSeen.add(page.session_id as string);
       if (first) {
         first = false;
@@ -112,10 +117,10 @@ describe("#3 transcript pages stay on one session", () => {
         const c2 = await b.worker.claim(taskId);
         const s2 = newId();
         await b.worker.open({ task_id: taskId, lease_id: c2.lease_id as string, session_id: s2 });
-        await b.worker.events(s2, c2.lease_id as string, [{ seq: 1 }, { seq: 2 }, { seq: 3 }]);
+        await b.worker.events(s2, c2.lease_id as string, [{ n: 1 }, { n: 2 }, { n: 3 }]);
       }
     }
-    expect(seen).toEqual([1, 2, 3, 4, 5]);
+    expect(seen).toEqual(a.worker.ids(s1, 1, 5));
     expect([...sessionsSeen]).toEqual([s1]);
   });
 });
@@ -184,7 +189,7 @@ describe("#6/#7 AdminClient", () => {
   });
 });
 
-describe("#8 duplicate seq inside a batch is dropped, not a gap", () => {
+describe("#8 duplicate id inside a batch is stored once", () => {
   function setup() {
     const { db } = memDb();
     const w = addWorker(db);
@@ -197,22 +202,25 @@ describe("#8 duplicate seq inside a batch is dropped, not a gap", () => {
   test("1,1,2 stores 1 and 2", () => {
     const { db, ingest, S } = setup();
     const [a, b] = ev(1, 2);
-    expect(ingest([must(a, "a"), must(a, "a"), must(b, "b")])).toMatchObject({ ok: true, ack: 2, inserted: 2 });
+    expect(ingest([must(a, "a"), must(a, "a"), must(b, "b")])).toMatchObject({ ok: true, ack: [ID[1], ID[2]], inserted: 2 });
     expect(db.select().from(events).where(eq(events.sessionId, S)).all()).toHaveLength(2);
   });
   test("1,1,result(2) settles the session", () => {
     const { ingest, db, S } = setup();
-    const r: InEvent = { seq: 2, ts: "t", type: "result", payload: { status: "completed" } };
+    const r: InEvent = { id: must(ID[2], "an id"), ts: "t", type: "result", payload: { status: "completed" } };
     expect(ingest([must(ev(1, 1)[0], "ev(1, 1)[0]"), must(ev(1, 1)[0], "ev(1, 1)[0]"), r])).toMatchObject({
       ok: true,
-      ack: 2,
+      ack: [ID[1], ID[2]],
       settled: "completed",
     });
     expect(must(db.select().from(sessions).where(eq(sessions.id, S)).get(), "the database row").status).toBe("completed");
   });
-  test("a real gap still stops the batch", () => {
-    const { ingest } = setup();
-    expect(ingest([...ev(1, 1), ...ev(1, 1), ...ev(3, 3)])).toMatchObject({ ack: 1, inserted: 1 });
+  test("ids are never ordered: 3 before 1 is stored as sent", () => {
+    const { db, ingest, S } = setup();
+    expect(ingest([...ev(3, 3), ...ev(1, 1), ...ev(3, 3)])).toMatchObject({ ack: [ID[3], ID[1]], inserted: 2 });
+    expect(must(readTranscript(db, { sessionId: S, afterId: null, limit: 10 }), "the transcript").map((e) => e.id)).toEqual(
+      [ID[3], ID[1]].map((x) => must(x, "an id")),
+    );
   });
 });
 
@@ -242,10 +250,10 @@ describe("a dropped follow_end closes the follower's socket", () => {
   test("the follower's connection closes with 4413 instead of waiting forever", async () => {
     let dropping = false;
     const { worker, lease, sid } = await running({ dropFrame: (f) => dropping && f.t === "follow_end" });
-    await worker.events(sid, lease, [{ seq: 1 }]);
-    expect(await h.admin.request({ t: "transcript.follow", session_id: sid, after_seq: 0 })).toMatchObject({ ok: true });
+    await worker.events(sid, lease, [{ n: 1 }]);
+    expect(await h.admin.request({ t: "transcript.follow", session_id: sid })).toMatchObject({ ok: true });
     dropping = true;
-    await worker.events(sid, lease, [{ seq: 2, type: "result", payload: { status: "failed" } }]);
+    await worker.events(sid, lease, [{ n: 2, type: "result", payload: { status: "failed" } }]);
     await Promise.race([h.admin.whenClosed(), new Promise((_, rej) => setTimeout(() => rej(new Error("follower left hanging")), 3000))]);
     expect(must(h.admin.closed, "h.admin.closed").code).toBe(4413);
   });

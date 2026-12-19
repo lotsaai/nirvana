@@ -41,14 +41,13 @@ export default function create(spec: SessionSpec): AgentAdapter {
     start(s: SessionSpec, ws: Workspace): AgentRun {
       let resolveResult!: (r: ResultEnvelope) => void;
       const done = new Promise<ResultEnvelope>((r) => (resolveResult = r));
-      const ev = (i: number, event: AgentEvent & { i?: number; pid?: number }): AgentEventEnvelope => ({
-        seq: i,
+      const ev = (event: AgentEvent & { i?: number; pid?: number }): AgentEventEnvelope => ({
+        id: Bun.randomUUIDv7(),
         ts: new Date().toISOString(),
         event,
       });
       async function* events(): AsyncGenerator<AgentEventEnvelope> {
         if (cfg.startsLog) appendFileSync(cfg.startsLog, `${process.pid}\n`);
-        let n = 0;
         const echoes = (cfg.echoEnv ?? []).map((k) => process.env[k] ?? "").join(" ");
         if (cfg.grandchild) {
           const gc = Bun.spawn(["sleep", "300"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }); // same process group
@@ -63,10 +62,10 @@ export default function create(spec: SessionSpec): AgentAdapter {
           waitForEscaped(Number(orphan), "sleep");
           writeFileSync(cfg.escape, `${sess.pid}\n${orphan}\n`);
         }
-        if (cfg.echoEnv) yield ev(++n, { type: "tool_result", callId: "c", isError: false, output: `env: ${echoes}` });
+        if (cfg.echoEnv) yield ev({ type: "tool_result", callId: "c", isError: false, output: `env: ${echoes}` });
         for (let i = 1; i <= (cfg.events ?? 3); i++) {
           if (cfg.intervalMs) await sleep(cfg.intervalMs);
-          yield ev(++n, { type: "assistant_text", text: `m${i}`, i, pid: process.pid });
+          yield ev({ type: "assistant_text", text: `m${i}`, i, pid: process.pid });
         }
         if (cfg.commit) {
           writeFileSync(join(ws.path, cfg.commit), `written by ${s.taskId}\n`);
@@ -80,8 +79,8 @@ export default function create(spec: SessionSpec): AgentAdapter {
         const usage = { inputTokens: 1, outputTokens: 2 };
         const handle = { agent: "claude" as const, sessionId: "fake" };
         if (cfg.mode === "ask") {
-          yield ev(++n, { type: "question", questionId: "q1", text: "which one?" });
-          yield ev(++n, { type: "settled", status: "waiting" });
+          yield ev({ type: "question", questionId: "q1", text: "which one?" });
+          yield ev({ type: "settled", status: "waiting" });
           resolveResult({
             agent: "claude",
             taskId: s.taskId,
@@ -93,7 +92,7 @@ export default function create(spec: SessionSpec): AgentAdapter {
           });
           return;
         }
-        yield ev(++n, { type: "settled", status: "completed", summary: "done" });
+        yield ev({ type: "settled", status: "completed", summary: "done" });
         resolveResult({
           agent: "claude",
           taskId: s.taskId,

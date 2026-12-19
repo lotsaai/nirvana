@@ -16,8 +16,9 @@ import { Database } from "bun:sqlite";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { defineDriver, stateCheck } from "@firfi/quint-connect";
-import { z } from "../../../../packages/protocol/node_modules/zod/index.js";
+import type * as ZodMod from "../../../../packages/protocol/node_modules/zod/index.js";
 import type * as IdsMod from "../../../../packages/protocol/src/ids.ts";
+import type { Json } from "../../../../packages/protocol/src/json.ts";
 import type * as ConfigMod from "../../../../packages/workspaced/src/config.ts";
 import type * as DbMod from "../../../../packages/workspaced/src/db.ts";
 import type * as IdentityMod from "../../../../packages/workspaced/src/identity.ts";
@@ -30,7 +31,9 @@ import type * as TailMod from "../../../../packages/workspaced/src/tail.ts";
 // Dynamic imports: the code root is chosen at run time ($S4_PACKAGES points at a mutated checkout's packages).
 export const PKG = resolve(process.env["S4_PACKAGES"] ?? join(import.meta.dir, "../../../../packages"));
 const WS = join(PKG, "workspaced/src");
-const { newId }: typeof IdsMod = await import(join(PKG, "protocol/src/ids.ts"));
+// zod too: a static relative path breaks when this package is replayed from a deeper working copy (unit R4-U02).
+const { z }: typeof ZodMod = await import(join(PKG, "protocol/node_modules/zod/index.js"));
+const { newId, isUuidV7 }: typeof IdsMod = await import(join(PKG, "protocol/src/ids.ts"));
 const { sessionDir }: typeof ConfigMod = await import(join(WS, "config.ts"));
 const { openWorkerDb }: typeof DbMod = await import(join(WS, "db.ts"));
 const { leaderStatus, readChildIdentity, readProcStat }: typeof IdentityMod = await import(join(WS, "identity.ts"));
@@ -60,10 +63,10 @@ const QUIET_LIMIT_MS = 10_000;
 
 // ---- the model's state, validated whole: strict, every variable. ITF keys are qualified by the main module
 // (`instance::props::events`); `unqualify` strips that one qualifier and refuses a key without it.
-const Line = z.object({ kind: z.string(), pay: z.bigint() }).strict();
-const Item = z.object({ seq: z.bigint(), itype: z.string(), pay: z.bigint() }).strict();
+const Line = z.object({ kind: z.string(), pay: z.bigint(), id: z.string() }).strict();
+const Item = z.object({ id: z.string(), itype: z.string(), pay: z.bigint() }).strict();
 const Win = z.object({ from: z.bigint(), n: z.bigint(), seen: z.bigint() }).strict();
-const per = <T extends z.ZodType>(v: T) => z.map(z.string(), v);
+const per = <T extends ZodMod.ZodType>(v: T) => z.map(z.string(), v);
 const SpecState = z
   .object({
     events: per(z.array(Line)),
@@ -71,8 +74,7 @@ const SpecState = z
     childAlive: per(z.boolean()),
     written: per(z.bigint()),
     logOffset: per(z.bigint()),
-    lastSeq: per(z.bigint()),
-    terminalSeq: per(z.bigint()),
+    resultQueued: per(z.boolean()),
     state: per(z.string()),
     enqueued: per(z.array(Item)),
     window: per(Win),
@@ -87,28 +89,27 @@ const SpecState = z
     released: per(z.boolean()),
   })
   .strict();
-type Spec = z.infer<typeof SpecState>;
+type Spec = ZodMod.infer<typeof SpecState>;
 const QUALIFIED = /^[A-Za-z_][A-Za-z0-9_]*::props::([A-Za-z]+)$/u;
-function unqualify(raw: object): { [key: string]: unknown } {
-  const out: { [key: string]: unknown } = {};
-  for (const [k, v] of Object.entries(raw)) {
-    const m = QUALIFIED.exec(k);
-    if (!m?.[1]) throw new Error(`unexpected state key ${k}`);
-    out[m[1]] = v;
-  }
-  return out;
+function unqualify(raw: object): object {
+  return Object.fromEntries(
+    Object.entries(raw).map(([k, v]) => {
+      const m = QUALIFIED.exec(k);
+      if (!m?.[1]) throw new Error(`unexpected state key ${k}`);
+      return [m[1], v];
+    }),
+  );
 }
 
 /** One session's compared variables (OBSERVED.tsv, compared = yes), in a fixed key order. */
 export type SessionObs = {
-  events: { kind: string; pay: number }[];
-  partial: { kind: string; pay: number };
+  events: { kind: string; pay: number; id: string }[];
+  partial: { kind: string; pay: number; id: string };
   childAlive: boolean;
   logOffset: number;
-  lastSeq: number;
-  terminalSeq: number;
+  resultQueued: boolean;
   state: string;
-  enqueued: { seq: number; itype: string; pay: number }[];
+  enqueued: { id: string; itype: string; pay: number }[];
   recorded: boolean;
   published: boolean;
 };
@@ -120,25 +121,50 @@ const at = <V>(m: Map<string, V>, s: string): V => {
   return v;
 };
 
+/**
+ * Ids are compared with == only (model header): both sides are renamed by first occurrence (sessions in order; each
+ * session's complete lines, partial line, then outbox items) to `#1`, `#2`, ..., so the model's `e1..e4` and the
+ * code's UUIDs compare by their equality pattern: which item carries which line's id, and which ids are fresh.
+ */
+function canonical(obs: Obs): Obs {
+  const names = new Map<string, string>();
+  const name = (id: string) => {
+    if (id === "") return "";
+    let n = names.get(id);
+    if (n === undefined) {
+      n = `#${names.size + 1}`;
+      names.set(id, n);
+    }
+    return n;
+  };
+  const out: Obs = {};
+  for (const [s, o] of Object.entries(obs)) {
+    const events = o.events.map((l) => ({ ...l, id: name(l.id) }));
+    const partial = { ...o.partial, id: name(o.partial.id) };
+    out[s] = { ...o, events, partial, enqueued: o.enqueued.map((i) => ({ id: name(i.id), itype: i.itype, pay: i.pay })) };
+  }
+  return out;
+}
+
 /** The model state projected on the compared variables. A partial line of kind "empty" has written no byte yet. */
 export function project(spec: Spec): Obs {
   const out: Obs = {};
   for (const s of SESSIONS) {
     const partial = at(spec.partial, s);
     out[s] = {
-      events: at(spec.events, s).map((l) => ({ kind: l.kind, pay: Number(l.pay) })),
-      partial: partial.kind === "empty" ? { kind: "none", pay: 0 } : { kind: partial.kind, pay: Number(partial.pay) },
+      events: at(spec.events, s).map((l) => ({ kind: l.kind, pay: Number(l.pay), id: l.id })),
+      partial:
+        partial.kind === "empty" ? { kind: "none", pay: 0, id: "" } : { kind: partial.kind, pay: Number(partial.pay), id: partial.id },
       childAlive: at(spec.childAlive, s),
       logOffset: Number(at(spec.logOffset, s)),
-      lastSeq: Number(at(spec.lastSeq, s)),
-      terminalSeq: Number(at(spec.terminalSeq, s)),
+      resultQueued: at(spec.resultQueued, s),
       state: at(spec.state, s),
-      enqueued: at(spec.enqueued, s).map((i) => ({ seq: Number(i.seq), itype: i.itype, pay: Number(i.pay) })),
+      enqueued: at(spec.enqueued, s).map((i) => ({ id: i.id, itype: i.itype, pay: Number(i.pay) })),
       recorded: at(spec.recorded, s),
       published: at(spec.published, s),
     };
   }
-  return out;
+  return canonical(out);
 }
 
 export const check = stateCheck(
@@ -146,26 +172,30 @@ export const check = stateCheck(
   (spec: Obs, impl: Obs) => JSON.stringify(spec) === JSON.stringify(impl),
 );
 
-// ---- the bytes the environment writes, one table row per shape of ../spec/model.qnt shapesOf (without the newline).
+// ---- the bytes the environment writes, one table row per shape of ../code/model.qnt shapesOf (without the newline).
 // Each carries the model's pay where the shape has room for it; an empty line and a bare CR carry none (their pay is
 // their position, which equals the model's pay: lines are started in order and only the last one can be partial).
+// Every JSON object shape but noId and badId carries a fresh UUID v7 (the adapter's event id, session-child.ts:79);
+// only a valid line's id is state (an invalid line's id is never used: its invalid_line gets a fresh one).
 const TS = "2026-12-18T00:00:00.000Z";
-const SHAPES: { [shape: string]: { kind: string; text: (pay: number) => string } } = {
-  plain: { kind: "valid", text: (pay) => JSON.stringify({ type: "ev", payload: { pay } }) },
-  ts: { kind: "valid", text: (pay) => JSON.stringify({ ts: TS, type: "ev", payload: { pay } }) },
-  crlf: { kind: "valid", text: (pay) => `${JSON.stringify({ type: "ev", payload: { pay } })}\r` },
+const SHAPES: { [shape: string]: { kind: string; text: (pay: number, id: string) => string } } = {
+  plain: { kind: "valid", text: (pay, id) => JSON.stringify({ id, type: "ev", payload: { pay } }) },
+  ts: { kind: "valid", text: (pay, id) => JSON.stringify({ id, ts: TS, type: "ev", payload: { pay } }) },
+  crlf: { kind: "valid", text: (pay, id) => `${JSON.stringify({ id, type: "ev", payload: { pay } })}\r` },
   nonJson: { kind: "invalid", text: (pay) => `#invalid pay=${pay}` },
   nonObject: { kind: "invalid", text: (pay) => JSON.stringify(["pay", pay]) },
-  type0: { kind: "invalid", text: (pay) => JSON.stringify({ type: "", payload: { pay } }) },
-  type65: { kind: "invalid", text: (pay) => JSON.stringify({ type: "t".repeat(65), payload: { pay } }) },
-  typeResult: { kind: "invalid", text: (pay) => JSON.stringify({ type: "result", payload: { pay } }) },
+  noId: { kind: "invalid", text: (pay) => JSON.stringify({ type: "ev", payload: { pay } }) },
+  badId: { kind: "invalid", text: (pay) => JSON.stringify({ id: `not-a-uuid-${pay}`, type: "ev", payload: { pay } }) },
+  type0: { kind: "invalid", text: (pay, id) => JSON.stringify({ id, type: "", payload: { pay } }) },
+  type65: { kind: "invalid", text: (pay, id) => JSON.stringify({ id, type: "t".repeat(65), payload: { pay } }) },
+  typeResult: { kind: "invalid", text: (pay, id) => JSON.stringify({ id, type: "result", payload: { pay } }) },
   bareCr: { kind: "invalid", text: () => "\r" },
   // a well-formed event, but longer than maxLineBytes: only the over-long path makes it invalid_line
   overlong: {
     kind: "invalid",
-    text: (pay) => {
-      const head = JSON.stringify({ type: "ev", payload: { pay, pad: "" } });
-      return JSON.stringify({ type: "ev", payload: { pay, pad: "x".repeat(OVERLONG_BYTES - head.length) } });
+    text: (pay, id) => {
+      const head = JSON.stringify({ id, type: "ev", payload: { pay, pad: "" } });
+      return JSON.stringify({ id, type: "ev", payload: { pay, pad: "x".repeat(OVERLONG_BYTES - head.length) } });
     },
   },
   bare: { kind: "empty", text: () => "" },
@@ -173,29 +203,37 @@ const SHAPES: { [shape: string]: { kind: string; text: (pay: number) => string }
 function lineText(kind: string, shape: string, pay: number): string {
   const row = SHAPES[shape];
   if (!row || row.kind !== kind) throw new Error(`shape ${shape} is not a shape of kind ${kind}`);
-  return row.text(pay);
+  return row.text(pay, newId());
 }
 const EvLine = z
-  .object({ ts: z.literal(TS).optional(), type: z.string(), payload: z.object({ pay: z.number(), pad: z.string().optional() }).strict() })
+  .object({
+    id: z.string().optional(),
+    ts: z.literal(TS).optional(),
+    type: z.string(),
+    payload: z.object({ pay: z.number(), pad: z.string().optional() }).strict(),
+  })
   .strict();
 const INVALID = /^#invalid pay=(\d+)$/u;
-/** The kind and pay of a line's bytes (the inverse of SHAPES). */
-function classify(text: string, position: number): { kind: string; pay: number } {
-  if (text === "") return { kind: "empty", pay: position };
-  if (text === "\r") return { kind: "invalid", pay: position };
+type Classified = { kind: string; pay: number; id: string };
+/** The kind, pay and (valid lines only) event id of a line's bytes (the inverse of SHAPES). */
+function classify(text: string, position: number): Classified {
+  if (text === "") return { kind: "empty", pay: position, id: "" };
+  if (text === "\r") return { kind: "invalid", pay: position, id: "" };
   const m = INVALID.exec(text);
-  if (m) return { kind: "invalid", pay: Number(m[1]) };
+  if (m) return { kind: "invalid", pay: Number(m[1]), id: "" };
   const body = text.endsWith("\r") ? text.slice(0, -1) : text;
   try {
-    const v: unknown = JSON.parse(body);
-    if (Array.isArray(v) && v.length === 2 && v[0] === "pay" && typeof v[1] === "number") return { kind: "invalid", pay: v[1] };
+    const v: Json = JSON.parse(body);
+    if (Array.isArray(v) && v.length === 2 && v[0] === "pay" && typeof v[1] === "number") return { kind: "invalid", pay: v[1], id: "" };
     const e = EvLine.safeParse(v);
     if (e.success) {
-      const valid = e.data.type === "ev" && Buffer.byteLength(text) <= MAX_LINE;
-      return { kind: valid ? "valid" : "invalid", pay: e.data.payload.pay };
+      const id = e.data.id;
+      if (e.data.type === "ev" && Buffer.byteLength(text) <= MAX_LINE && id !== undefined && isUuidV7(id))
+        return { kind: "valid", pay: e.data.payload.pay, id };
+      return { kind: "invalid", pay: e.data.payload.pay, id: "" };
     }
   } catch {}
-  return { kind: `unrecognised bytes ${JSON.stringify(text.slice(0, 80))}`, pay: -1 };
+  return { kind: `unrecognised bytes ${JSON.stringify(text.slice(0, 80))}`, pay: -1, id: "" };
 }
 
 // ---- per-trace context
@@ -238,15 +276,24 @@ type Trace = {
 };
 
 export type DriverOptions = { scratch: string };
-/** Reach counters: the code branches the red team found unreplayed (S5-U02 tickets); run.ts requires each > 0. */
-export const reach = { settleWithLinesPending: 0, partialOnlyWindow: 0, overlongLineConsumed: 0, reservedTypeLineConsumed: 0 };
+/**
+ * Reach counters: the code branches the red team found unreplayed (S5-U02 tickets), and the seq-free code's line
+ * without a usable id (tail.ts:44) consumed into an invalid_line with a fresh id; run.ts requires each > 0.
+ */
+export const reach = {
+  settleWithLinesPending: 0,
+  partialOnlyWindow: 0,
+  overlongLineConsumed: 0,
+  reservedTypeLineConsumed: 0,
+  noUsableIdLineConsumed: 0,
+};
 export const stats = { traces: 0, steps: 0, pids: [] as number[], errors: [] as string[], counts: {} as { [action: string]: number } };
 let current: Trace | null = null;
 
 const TRIGGERS = `
-CREATE TABLE IF NOT EXISTS mbt_inserted (rid INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, seq INTEGER NOT NULL, type TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mbt_inserted (rid INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, id TEXT NOT NULL, type TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS mbt_outbox_insert AFTER INSERT ON outbox BEGIN
-  INSERT INTO mbt_inserted (session_id, seq, type, payload) VALUES (NEW.session_id, NEW.seq, NEW.type, NEW.payload);
+  INSERT INTO mbt_inserted (session_id, id, type, payload) VALUES (NEW.session_id, NEW.id, NEW.type, NEW.payload);
 END;
 CREATE TABLE IF NOT EXISTS mbt_recorded (session_id TEXT PRIMARY KEY);
 CREATE TRIGGER IF NOT EXISTS mbt_running AFTER UPDATE OF state ON sessions WHEN NEW.state = 'running' BEGIN
@@ -360,11 +407,17 @@ function fileBytes(s: Sess): Buffer {
 }
 const newlines = (b: Uint8Array) => b.reduce((n, x) => (x === 10 ? n + 1 : n), 0);
 
-const RowObs = z.object({ id: z.string(), state: z.string(), dir: z.string(), log_offset: z.number(), last_seq: z.number(), terminal_seq: z.number().nullable() });
-const InsertedObs = z.object({ seq: z.number(), type: z.string(), payload: z.string() });
+const RowObs = z.object({
+  id: z.string(),
+  state: z.string(),
+  dir: z.string(),
+  log_offset: z.number(),
+  result_queued: z.number(),
+});
+const InsertedObs = z.object({ id: z.string(), type: z.string(), payload: z.string() });
 const EventPayload = z.object({ pay: z.number(), pad: z.string().optional() }).strict();
 const rowOf = (t: Trace, s: Sess) =>
-  RowObs.parse(observerOf(t).query("SELECT id, state, dir, log_offset, last_seq, terminal_seq FROM sessions WHERE id = ?").get(s.id));
+  RowObs.parse(observerOf(t).query("SELECT id, state, dir, log_offset, result_queued FROM sessions WHERE id = ?").get(s.id));
 
 /** The real state in the model's shape (OBSERVED.tsv). */
 export function observe(t: Trace): Obs {
@@ -381,33 +434,32 @@ export function observe(t: Trace): Obs {
     if (row.log_offset === 0) logOffset = 0;
     else if (row.log_offset <= bytes.length && bytes[row.log_offset - 1] === 10) logOffset = newlines(bytes.subarray(0, row.log_offset));
     const enqueued = o
-      .query("SELECT seq, type, payload FROM mbt_inserted WHERE session_id = ? ORDER BY rid")
+      .query("SELECT id, type, payload FROM mbt_inserted WHERE session_id = ? ORDER BY rid")
       .all(s.id)
       .map((r) => {
         const i = InsertedObs.parse(r);
-        if (i.type === "invalid_line") return { seq: i.seq, itype: "invalid_line", pay: 0 };
+        if (i.type === "invalid_line") return { id: i.id, itype: "invalid_line", pay: 0 };
         if (i.type === "ev") {
           const p = EventPayload.safeParse(JSON.parse(i.payload));
-          return { seq: i.seq, itype: "event", pay: p.success ? p.data.pay : -1 };
+          return { id: i.id, itype: "event", pay: p.success ? p.data.pay : -1 };
         }
         // the terminal item (pay 0 in the model), or any other type, kept as the code wrote it
-        return { seq: i.seq, itype: i.type, pay: 0 };
+        return { id: i.id, itype: i.type, pay: 0 };
       });
     const child = modelChild(s);
     out[s.name] = {
       events: complete.map((l, i) => classify(l, i + 1)),
-      partial: rest === "" ? { kind: "none", pay: 0 } : classify(rest, complete.length + 1),
+      partial: rest === "" ? { kind: "none", pay: 0, id: "" } : classify(rest, complete.length + 1),
       childAlive: child !== null && child.start !== null && leaderStatus({ pid: child.pid, pidStart: child.start }) === "alive",
       logOffset,
-      lastSeq: row.last_seq,
-      terminalSeq: row.terminal_seq ?? 0,
+      resultQueued: row.result_queued !== 0,
       state: ["claimed", "preparing", "spawning", "running"].includes(row.state) ? "running" : row.state,
       enqueued,
       recorded: o.query("SELECT 1 AS x FROM mbt_recorded WHERE session_id = ?").get(s.id) !== null,
       published: readChildIdentity(row.dir) !== null,
     };
   }
-  return out;
+  return canonical(out);
 }
 
 /** One daemon life: what createDaemon wires (daemon.ts:34-70), without the transport, on the trace's data dir. */
@@ -438,8 +490,8 @@ function startLife(t: Trace, o: DriverOptions): Life {
       at: (point, id) => {
         if (point === "spawned") t.spawned++;
         if (point === "settle:start") {
-          const { promise, resolve } = Promise.withResolvers<void>();
-          holds.set(id, resolve);
+          const { promise, resolve } = Promise.withResolvers<undefined>();
+          holds.set(id, () => resolve(undefined));
           return promise;
         }
       },
@@ -467,6 +519,7 @@ async function endTrace(t: Trace, keep: boolean): Promise<void> {
     for (const s of t.sessions) {
       reach.overlongLineConsumed += consumed(t, s, "overlong");
       reach.reservedTypeLineConsumed += consumed(t, s, "typeResult");
+      reach.noUsableIdLineConsumed += consumed(t, s, "noId") + consumed(t, s, "badId");
     }
     t.observer.close();
   }
@@ -561,7 +614,15 @@ export function makeDriver(o: DriverOptions) {
                 runner: "claude",
                 dirFor: (id) => sessionDir(config, id),
               });
-              const workspace = { driver: "worktree", taskId, path: join(root, "ws", taskId), branch: `nirvana/${taskId}`, repoPath: join(root, "repo"), baseSha: "0".repeat(40), baseRef: "main" };
+              const workspace = {
+                driver: "worktree",
+                taskId,
+                path: join(root, "ws", taskId),
+                branch: `nirvana/${taskId}`,
+                repoPath: join(root, "repo"),
+                baseSha: "0".repeat(40),
+                baseRef: "main",
+              };
               if (!store.update(row.id, { state: "spawning", workspace })) throw new Error("could not seed the row");
               t.sessions.push({ name, id: row.id, dir: row.dir, written: 0, shapes: [], window: undefined, children: [] });
             }
@@ -625,14 +686,17 @@ export function makeDriver(o: DriverOptions) {
           }),
         // transport.ts:293 hooks.onReady = supervisor.leasesConfirmed (daemon.ts:67)
         env_helloOk: () => step("env_helloOk", () => lifeOf(t).supervisor.leasesConfirmed()),
-        // an ack frame for the result's seq (transport.ts:412)
+        // an ack frame naming the result's id (transport.ts:424-425; hello_ok.stored takes the same call, :286)
         env_ackResult: ({ s }) =>
           step("env_ackResult", () => {
             const life = lifeOf(t);
             const id = sess(t, s).id;
-            const row = life.store.get(id);
-            if (!row || row.terminalSeq === null) throw new Error("ack of a session with no result");
-            life.outbox.ack(id, row.terminalSeq);
+            const result = z
+              .object({ id: z.string() })
+              .nullable()
+              .parse(observerOf(t).query("SELECT id FROM outbox WHERE session_id = ? AND type = 'result'").get(id));
+            if (!result) throw new Error("ack of a session with no queued result row");
+            life.outbox.ack(id, [result.id]);
           }),
         // the read half of a pass: the real pass is synchronous (tail.ts:98-193), so it runs whole at engine_tailCommit
         engine_tailRead: ({ s, n }) =>

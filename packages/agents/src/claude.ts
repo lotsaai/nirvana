@@ -281,7 +281,6 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
     const events = new Channel<AgentEventEnvelope>();
     const input = new Channel<SDKUserMessage>();
     const abortController = new AbortController();
-    let seq = 0;
     let settled = false;
     let abortRequested = false;
     let question: ResultEnvelope["question"];
@@ -292,7 +291,7 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
 
     const emit = (event: AgentEvent) => {
       if (settled) return;
-      events.push({ seq: ++seq, ts: new Date().toISOString(), event });
+      events.push({ id: Bun.randomUUIDv7(), ts: new Date().toISOString(), event });
       if (event.type === "question")
         question = { questionId: event.questionId, text: event.text, ...(event.options ? { options: event.options } : {}) };
       if (event.type === "settled") {

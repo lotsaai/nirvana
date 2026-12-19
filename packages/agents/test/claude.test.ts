@@ -122,10 +122,11 @@ async function collect(run: AgentRun): Promise<AgentEventEnvelope[]> {
 
 function expectWellFormed(events: AgentEventEnvelope[]) {
   expect(events.length).toBeGreaterThan(0);
-  events.forEach((e, i) => {
-    expect(e.seq).toBe(i + 1);
+  events.forEach((e) => {
+    expect(e.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
     expect(new Date(e.ts).toISOString()).toBe(e.ts);
   });
+  expect(new Set(events.map((e) => e.id)).size).toBe(events.length);
   expect(events.filter((e) => e.event.type === "settled").length).toBe(1);
   expect(lastEvent(events).type).toBe("settled");
 }

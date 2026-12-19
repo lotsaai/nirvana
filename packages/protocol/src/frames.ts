@@ -56,7 +56,7 @@ function stringsFit(value: Json, max: number): boolean {
 
 const Event = z
   .strictObject({
-    seq: z.number().int().min(1),
+    id,
     ts: text(64),
     type: text(64),
     // JSON null (or a missing payload) is not a payload: the column is NOT NULL, so one would wedge the session.
@@ -89,8 +89,14 @@ export const HelloFrame = z.discriminatedUnion("role", [
     runners: z.array(RUNNER).max(2),
     capacity: z.strictObject({ slots: z.number().int().min(1).max(1024) }),
     version: z.string().max(64).default(""),
-    /** Sessions the worker still has locally; the reply carries the server's cursor for each it owns. */
-    sessions: z.array(id).max(1000).default([]),
+    /**
+     * Sessions the worker still has locally, each with its outbox event ids not yet acknowledged; the reply says which
+     * of those ids the server has stored.
+     */
+    sessions: z
+      .array(z.strictObject({ session_id: id, unacked: z.array(id) }))
+      .max(1000)
+      .default([]),
   }),
 ]);
 export type Hello = z.infer<typeof HelloFrame>;
@@ -165,7 +171,7 @@ export const AdminFrame = z.discriminatedUnion("t", [
       t: z.literal("transcript.read"),
       rid: id,
       ...target,
-      after_seq: z.number().int().min(0).optional(),
+      after_id: id.optional(),
       limit: z.number().int().min(1).max(1000).optional(),
     })
     .refine(oneTarget, "exactly one of task_id and session_id"),
@@ -174,7 +180,7 @@ export const AdminFrame = z.discriminatedUnion("t", [
       t: z.literal("transcript.follow"),
       rid: id,
       ...target,
-      after_seq: z.number().int().min(0).optional(),
+      after_id: id.optional(),
     })
     .refine(oneTarget, "exactly one of task_id and session_id"),
 ]);
@@ -201,7 +207,7 @@ export const ServerFrame = z.discriminatedUnion("t", [
     role: z.enum(["admin", "worker"]),
     worker_id: id.optional(),
     lease_ttl_ms: z.number().optional(),
-    cursors: z.record(z.string(), z.number()).optional(),
+    stored: z.record(id, z.array(id)).optional(),
     leases: z
       .array(
         z.looseObject({
@@ -216,7 +222,7 @@ export const ServerFrame = z.discriminatedUnion("t", [
   }),
   z.looseObject({ t: z.literal("hb_ack") }),
   z.object({ t: z.literal("res"), rid: id, ok: z.boolean(), reason: z.string().optional() }).catchall(jsonValue),
-  z.looseObject({ t: z.literal("ack"), session_id: id, seq: z.number().int() }),
+  z.looseObject({ t: z.literal("ack"), session_id: id, ids: z.array(id) }),
   z.looseObject({ t: z.literal("nack"), session_id: id, reason: z.string() }),
   z.looseObject({
     t: z.literal("task_offer"),
@@ -229,7 +235,7 @@ export const ServerFrame = z.discriminatedUnion("t", [
   z.looseObject({
     t: z.literal("event"),
     session_id: id,
-    seq: z.number().int(),
+    id,
     ts: z.string(),
     type: z.string(),
     payload: jsonValue,
@@ -239,7 +245,7 @@ export const ServerFrame = z.discriminatedUnion("t", [
 ]);
 export type ServerMessage = z.infer<typeof ServerFrame>;
 
-/** The terminal item of a session: type `result`, always the last seq. */
+/** The terminal item of a session: type `result`, the last item stored. */
 export const ResultPayload = z.looseObject({ status: z.enum(["completed", "failed", "aborted"]) });
 
 // Close codes the server uses.

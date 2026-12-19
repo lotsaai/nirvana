@@ -108,7 +108,10 @@ test("cancel of a task whose last attempt's lease is past expires_at is refused 
 test("a lease_expired answer stays true after the clock steps back: the next renew is stale, never accepted", () => {
   const { db, wa, T1 } = setup();
   const l1 = leaseOf(claim(db, { taskId: T1, workerId: wa, ttlMs: 1000, now: at(0) }));
-  expect(renew(db, { taskId: T1, workerId: wa, leaseId: l1, ttlMs: 1000, now: at(1000) })).toMatchObject({ ok: false, reason: "lease_expired" });
+  expect(renew(db, { taskId: T1, workerId: wa, leaseId: l1, ttlMs: 1000, now: at(1000) })).toMatchObject({
+    ok: false,
+    reason: "lease_expired",
+  });
   expect(renew(db, { taskId: T1, workerId: wa, leaseId: l1, ttlMs: 1000, now: at(500) })).toMatchObject({
     ok: false,
     reason: "stale_lease",

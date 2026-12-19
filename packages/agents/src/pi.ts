@@ -204,7 +204,6 @@ class PiRun {
   readonly run: AgentRun;
 
   private readonly queue = new EventQueue();
-  private seq = 0;
   private settled = false;
   private resolveResult!: (r: ResultEnvelope) => void;
   private readonly resultPromise: Promise<ResultEnvelope>;
@@ -246,7 +245,7 @@ class PiRun {
 
   private emit(event: AgentEvent) {
     if (this.settled) return;
-    this.queue.push({ seq: ++this.seq, ts: new Date().toISOString(), event });
+    this.queue.push({ id: Bun.randomUUIDv7(), ts: new Date().toISOString(), event });
   }
 
   private fail(message: string) {

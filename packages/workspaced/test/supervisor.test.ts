@@ -79,7 +79,7 @@ describe("a session from claim to closed", () => {
     const { taskId, id } = await s.offer(d, { events: 5, startsLog: join(s.dir, "starts.log") });
     await waitFor(() => must(d.store.get(id), "d.store.get(id)").state === "closed", "the session to close");
     const ev = must(s.cp.events.get(id), "s.cp.events.get(id)");
-    expect(ev.map((e) => e.seq)).toEqual(ev.map((_, i) => i + 1));
+    expect(new Set(ev.map((e) => e.id)).size).toBe(ev.length);
     expect(s.types(id)).toEqual([
       "assistant_text",
       "assistant_text",
@@ -94,7 +94,7 @@ describe("a session from claim to closed", () => {
     expect(s.workspaces.calls).toEqual([`create:${taskId}`, `checkpoint:${taskId}`]);
     const row = must(d.store.get(id), "d.store.get(id)");
     expect(row.workspace).toMatchObject({ path: join(s.dir, "ws", taskId), baseRef: "main" }); // what session_open reports
-    expect(row).toMatchObject({ pgid: null, terminalSeq: ev.length });
+    expect(row).toMatchObject({ pgid: null, resultQueued: true });
     expect(existsSync(join(row.dir, RESULT_FILE))).toBe(true); // the session directory is kept
   });
 
@@ -195,7 +195,7 @@ describe("kill at each state: the next daemon finishes the session, and the chil
       await d2.start();
       await waitFor(() => must(d2.store.get(id), "d2.store.get(id)").state === "closed", `the session to close after a kill at ${point}`);
       const ev = must(s.cp.events.get(id), "s.cp.events.get(id)");
-      expect(ev.map((e) => e.seq)).toEqual(ev.map((_, i) => i + 1));
+      expect(new Set(ev.map((e) => e.id)).size).toBe(ev.length);
       expect(s.types(id).filter((t) => t === "assistant_text")).toHaveLength(20);
       expect(s.types(id).filter((t) => t === "result")).toEqual(["result"]);
       expect(must(ev.at(-1), "value").payload).toMatchObject({ status: "completed" });
@@ -212,7 +212,7 @@ describe("kill at each state: the next daemon finishes the session, and the chil
     await d1.start();
     const { id } = await s.offer(d1, { events: 3 });
     await waitFor(() => must(d1.store.get(id), "d1.store.get(id)").state === "settled", "settled");
-    expect(must(d1.store.get(id), "d1.store.get(id)").ackedSeq).toBe(0);
+    expect(d1.outbox.count(id)).toBe(5); // three events, `settled` and the result: none acked
     await d1.crash();
     s.cp.dropBatches = 0;
     const d2 = s.boot({ workspaces: s.workspaces });
@@ -296,7 +296,7 @@ describe("#3 the group is quiescent before any result is queued", () => {
     expect(alive(gc)).toBe(true); // ... and the grandchild still runs in its group
     expect(must(readProcStat(gc), "readProcStat(gc)").pgrp).toBe(must(row.pgid, "row.pgid"));
     await Bun.sleep(50); // (not for correctness: gives a premature result time to show up)
-    expect(must(d.store.get(id), "d.store.get(id)").terminalSeq).toBeNull();
+    expect(must(d.store.get(id), "d.store.get(id)").resultQueued).toBe(false);
     expect(s.types(id)).not.toContain("result");
     expect(s.workspaces.calls.filter((c) => c.startsWith("checkpoint"))).toEqual([]);
     release();
@@ -369,7 +369,7 @@ describe("#5 the settle path", () => {
     expect(must(ev.at(-1), "value").payload).toMatchObject({ status: "failed", summary: "session child exited without a result" });
   });
 
-  test("terminal item, terminal_seq and state are one transaction: a fault inside it leaves none of them, and the retry queues all", async () => {
+  test("terminal item, result_queued and state are one transaction: a fault inside it leaves none of them, and the retry queues all", async () => {
     const s = setup();
     let faulted = 0;
     const d = s.boot({
@@ -389,13 +389,13 @@ describe("#5 the settle path", () => {
     await waitFor(() => faulted >= 1, "the injected fault");
     // between the failed attempt and the retry: nothing of the settle was written
     const row = must(d.store.get(id), "d.store.get(id)");
-    if (row.terminalSeq === null) {
+    if (!row.resultQueued) {
       expect(row.state).toBe("running");
       expect(d.sqlite.query("select count(*) n from outbox where type = 'result'").get()).toEqual({ n: 0 });
     }
     await waitFor(() => must(d.store.get(id), "d.store.get(id)").state === "closed", "the retry to settle");
     expect(s.types(id).filter((t) => t === "result")).toEqual(["result"]);
-    expect(must(d.store.get(id), "d.store.get(id)").terminalSeq).toBe(must(s.cp.events.get(id), "s.cp.events.get(id)").length);
+    expect(must(d.store.get(id), "d.store.get(id)").resultQueued).toBe(true);
   });
 
   test("a failed checkpoint turns a completed result into failed with its message", async () => {
@@ -450,7 +450,7 @@ describe("finding 6: the settle path drains a large backlog in bounded passes", 
     expect(atDrained - atStart).toBeGreaterThan(0); // a timer fired while the backlog was being read
     const ev = must(s.cp.events.get(id), "s.cp.events.get(id)");
     expect(ev).toHaveLength(lines + 1); // every complete line, then the result
-    expect(ev.map((e) => e.seq)).toEqual(ev.map((_, i) => i + 1));
+    expect(new Set(ev.map((e) => e.id)).size).toBe(ev.length);
     expect(ev.at(-1)).toMatchObject({ type: "result", payload: { status: "completed" } });
     expect(ev.slice(0, -1).every((e) => e.type !== "result")).toBe(true);
   });
@@ -545,7 +545,7 @@ describe("recovery table", () => {
     const d1 = s.boot({ workspaces: s.workspaces });
     await d1.start();
     const { id } = await s.offer(d1, { events: 100, intervalMs: 5, startsLog: join(s.dir, "starts.log") });
-    await waitFor(() => must(d1.store.get(id), "d1.store.get(id)").lastSeq >= 10, "some events");
+    await waitFor(() => (s.cp.events.get(id)?.length ?? 0) >= 10, "some events");
     const pid = must(must(d1.store.get(id), "d1.store.get(id)").pid, "value");
     await d1.crash();
     expect(alive(pid)).toBe(true);
@@ -553,8 +553,8 @@ describe("recovery table", () => {
     expect(must(d2.store.get(id), "d2.store.get(id)").logOffset).toBeGreaterThan(0);
     await d2.start();
     await waitFor(() => must(d2.store.get(id), "d2.store.get(id)").state === "closed", "closed");
-    const seqs = must(s.cp.events.get(id), "s.cp.events.get(id)").map((e) => e.seq);
-    expect(seqs).toEqual(seqs.map((_, i) => i + 1));
+    const ids = must(s.cp.events.get(id), "s.cp.events.get(id)").map((e) => e.id);
+    expect(new Set(ids).size).toBe(ids.length);
     expect(s.types(id).filter((t) => t === "assistant_text")).toHaveLength(100);
     expect(must(d2.store.get(id), "d2.store.get(id)").pid).toBe(pid); // the same child wrote everything
   });
@@ -584,7 +584,7 @@ describe("recovery table", () => {
     const d1 = s.boot({ workspaces: s.workspaces });
     await d1.start();
     const { id } = await s.offer(d1, { events: 1_000_000, intervalMs: 1 });
-    await waitFor(() => must(d1.store.get(id), "d1.store.get(id)").lastSeq >= 3, "events");
+    await waitFor(() => (s.cp.events.get(id)?.length ?? 0) >= 3, "events");
     const row = must(d1.store.get(id), "d1.store.get(id)");
     await d1.crash();
     // the daemon had marked it interrupted (transport) and died before it killed the group
@@ -655,7 +655,7 @@ describe("pid reuse: identity is checked before any signal", () => {
     await d.start();
     await waitFor(
       () =>
-        must(d.store.get(running), "d.store.get(running)").terminalSeq !== null &&
+        must(d.store.get(running), "d.store.get(running)").resultQueued &&
         must(d.store.get(interrupted), "d.store.get(interrupted)").pgid === null,
       "both rows to be handled",
     );

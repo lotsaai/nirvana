@@ -12,7 +12,7 @@ const USAGE = `usage:
   nirvana task list [--status S] [--limit N]
   nirvana task cancel <task-id>
   nirvana worker add [--host H] [--tag X]... [--runner claude|pi]... [--slots N]
-  nirvana transcript <task-id> | --session <session-id> [--follow] [--after SEQ]`;
+  nirvana transcript <task-id> | --session <session-id> [--follow] [--after EVENT_ID]`;
 
 class Usage extends Error {}
 
@@ -56,7 +56,7 @@ const opt = (o: { [k: string]: Json | undefined }) => Object.fromEntries(Object.
 const out = (o: { [k: string]: Json | undefined }) => console.log(JSON.stringify(o));
 
 async function run(pos: string[], v: Values): Promise<number> {
-  let after = 0;
+  let after: string | undefined;
   const [cmd, sub, arg] = pos;
   const token = process.env.NIRVANA_ADMIN_TOKEN;
   if (!token) throw new Usage("NIRVANA_ADMIN_TOKEN is required");
@@ -89,9 +89,9 @@ async function run(pos: string[], v: Values): Promise<number> {
     };
   } else if (cmd === "transcript" && (sub || v.session) && pos.length <= 2) {
     const target = v.session ? { session_id: v.session } : { task_id: sub };
-    after = int(v.after, "--after") ?? 0;
+    after = typeof v.after === "string" ? v.after : undefined;
     if (!v.follow) frame = { t: "transcript.read", ...target };
-    else return follow(token, { t: "transcript.follow", ...target, after_seq: after });
+    else return follow(token, { t: "transcript.follow", ...target, ...opt({ after_id: after }) });
   } else {
     throw new Usage("unknown command");
   }
@@ -144,7 +144,7 @@ async function follow(token: string, frame: AdminRequest): Promise<number> {
   const c = await AdminClient.connect(process.env.NIRVANA_URL || "ws://127.0.0.1:7878/ws", token);
   const ended = new Promise<void>((resolve) => {
     c.onFrame((f) => {
-      if (f.t === "event") out({ session_id: f.session_id, seq: f.seq, ts: f.ts, type: f.type, payload: f.payload });
+      if (f.t === "event") out({ session_id: f.session_id, id: f.id, ts: f.ts, type: f.type, payload: f.payload });
       else if (f.t === "follow_end") {
         out({ end: f.reason, session_id: f.session_id });
         resolve();

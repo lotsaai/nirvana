@@ -1,7 +1,7 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import type { Json } from "@nirvana/protocol";
+import { isUuidV7, type Json } from "@nirvana/protocol";
 import { IMMEDIATE, type WorkerDb } from "./db.ts";
 import { EnqueueError, type Outbox } from "./outbox.ts";
 import { FINAL_STATES, sessions } from "./schema.ts";
@@ -10,9 +10,10 @@ import type { SessionStore } from "./store.ts";
 export const EVENTS_FILE = "events.jsonl";
 
 /**
- * One line of `events.jsonl`: a JSON object `{ts?, type, payload?}`. `ts` is ISO-8601 (the time of the tail is used
- * if it is missing or malformed); `type` is 1-64 characters. A line that is not that becomes an `invalid_line` event
- * (the error and the byte count, never the content), so one bad line cannot wedge a session.
+ * One line of `events.jsonl`: a JSON object `{id, ts?, type, payload?}`. `id` is the UUID v7 the agent adapter gave the
+ * event; `ts` is ISO-8601 (the time of the tail is used if it is missing or malformed); `type` is 1-64 characters. A
+ * line that is not that becomes an `invalid_line` event with an id the worker makes (the error and the byte count,
+ * never the content), so one bad line cannot wedge a session.
  */
 export type TailOptions = {
   chunkBytes?: number;
@@ -27,7 +28,7 @@ export type TailOptions = {
 
 const decoder = new TextDecoder();
 
-type Parsed = { type: string; payload: Json | undefined; ts?: string } | { invalid: string; bytes: number };
+type Parsed = { id: string; type: string; payload: Json | undefined; ts?: string } | { invalid: string; bytes: number };
 
 function parseLine(bytes: Uint8Array): Parsed {
   let end = bytes.length;
@@ -40,10 +41,11 @@ function parseLine(bytes: Uint8Array): Parsed {
     return { invalid: "not valid JSON", bytes: bytes.length };
   }
   if (v === null || typeof v !== "object" || Array.isArray(v)) return { invalid: "not a JSON object", bytes: bytes.length };
+  if (typeof v.id !== "string" || !isUuidV7(v.id)) return { invalid: "id must be a UUID v7", bytes: bytes.length };
   if (typeof v.type !== "string" || v.type.length < 1 || v.type.length > 64)
     return { invalid: "type must be 1-64 characters", bytes: bytes.length };
   const ts = typeof v.ts === "string" && v.ts.length <= 64 && !Number.isNaN(Date.parse(v.ts)) ? v.ts : undefined;
-  return { type: v.type, payload: v.payload, ...(ts === undefined ? {} : { ts }) };
+  return { id: v.id, type: v.type, payload: v.payload, ...(ts === undefined ? {} : { ts }) };
 }
 
 /**
@@ -101,7 +103,7 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
     for (;;) {
       if (spent >= budget) return { count: total, more: true };
       const s = store.get(sessionId);
-      if (!s || FINAL_STATES.includes(s.state) || s.terminalSeq !== null) return { count: total, more: false };
+      if (!s || FINAL_STATES.includes(s.state) || s.resultQueued) return { count: total, more: false };
       const path = join(s.dir, EVENTS_FILE);
       const scanFrom = skipScan.get(sessionId);
       if (scanFrom !== undefined) {
@@ -174,7 +176,7 @@ export function createTail(deps: { db: WorkerDb; outbox: Outbox; store: SessionS
             continue;
           }
           try {
-            outbox.enqueueIn(tx, sessionId, p.type, p.payload, p.ts === undefined ? {} : { ts: p.ts });
+            outbox.enqueueIn(tx, sessionId, p.type, p.payload, p.ts === undefined ? { id: p.id } : { id: p.id, ts: p.ts });
             n++;
           } catch (e) {
             if (!(e instanceof EnqueueError) || e.code !== "bad_event") throw e;

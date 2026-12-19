@@ -12,8 +12,9 @@
  *   claim past the maximum be attempted (v_C8_takeoverIgnoresMax needs a third lease to violate attempts <= max).
  * - SESSION_IDS = {1, 2}: a session of the first lease and a second one for the lease after a takeover (C2, C4, C7
  *   step parts over two sessions of one task).
- * - MAX_SEQ = 3: a result after at least one other item (w_C3_resultAfterEvents, seq >= 2) and a batch with a gap
- *   right after the stored prefix (w_C5_gapBatchStoredPrefix: {1, 3} or {2, 3} after 0, or {3} after 1).
+ * - EVENT_IDS = {1, 2, 3} (R2-U01, was MAX_SEQ = 3): a result after at least one other item
+ *   (w_C3_resultAfterEvents), a batch that resends a stored id beside a new one (w_C5_resendSkipsStored), a batch
+ *   with two new ids to show their order and a repeat within one batch; batches are lists of up to 3 ids.
  * - TTL = 2, MAX_TIME = 4: a lease taken at 0 expires at 2; the clock can pass the expiry of a second lease taken
  *   at 2 (expiresAt 4) and step back below it (C8: the n_unfail trace of S2-U04 reaches now 4 then 2), and a renew
  *   can extend a lease (expiresAt 2 -> 3 or 4, w_C2_renewExtends).
@@ -27,7 +28,7 @@ module instance_min {
     WORKERS = Set(1, 2),
     SESSION_IDS = Set(1, 2),
     LEASE_IDS = Set(1, 2, 3),
-    MAX_SEQ = 3,
+    EVENT_IDS = Set(1, 2, 3),
     TTL = 2,
     MAX_TIME = 4,
     MAX_ATTEMPTS = 2,

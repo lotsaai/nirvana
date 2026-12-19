@@ -1,3 +1,5 @@
+// R4-U03: the seq-free code. The compared pump state is its `sent` id set (room exhausted at MAX_INFLIGHT ids), the
+// cursor comparison is gone (control.db has none), and the enqueues carry the model's id pick.
 // S4-U08 u2b: S4-U07's runner for the fixed model (session_open modelled, F01). Added (marked S4-U08): the
 // session_open actions in the schema, the comparison of cp.sessOpen (control.db's session row) and sessions.opened
 // (in w.sess), the campaigns openError, openLost and openRefused, and three directed targets: a session_open asked
@@ -28,6 +30,7 @@ import {
 } from "@firfi/quint-connect/effect";
 import { relabel, type Itf } from "./relabel.ts";
 import { codeReach, Harness, modelState, PKG, type ModelState, type View } from "./harness.ts";
+import type { Json } from "../../../../packages/protocol/src/json.ts";
 
 const UNIT = join(import.meta.dir, "..");
 const SPEC = join(UNIT, "code");
@@ -63,14 +66,23 @@ console.log(`code under test: ${PKG}`);
 // ---- the model's compared state, read from the ITF state into the View shape
 type Spec = {
   w: View["w"];
-  d: { up: boolean; conn: View["d"]["conn"]; pumps: [number, { sent: number; acked: number }][]; blocked: number[] };
+  d: { up: boolean; conn: View["d"]["conn"]; pumps: [number, { sent: number[] }][]; blocked: number[] };
   net: View["net"];
   cp: View["cp"];
   g: { connections: number };
 };
-type J = unknown;
-const isObj = (v: J): v is Record<string, J> => typeof v === "object" && v !== null && !Array.isArray(v);
-const ord = (o: J): J => (isObj(o) ? Object.fromEntries(Object.keys(o).sort().map((k) => [k, ord(o[k])])) : Array.isArray(o) ? o.map(ord) : o);
+type J = Json;
+const isObj = (v: J): v is { [k: string]: J } => typeof v === "object" && v !== null && !Array.isArray(v);
+const ord = (o: J): J =>
+  isObj(o)
+    ? Object.fromEntries(
+        Object.keys(o)
+          .sort()
+          .map((k) => [k, ord(o[k] as J)]),
+      )
+    : Array.isArray(o)
+      ? o.map(ord)
+      : o;
 const canon = (v: J) => JSON.stringify(ord(v));
 
 function specOf(raw: J, prefix: string): Spec {
@@ -102,14 +114,16 @@ function diff(spec: Spec, impl: View): string[] {
   if (impl.d.blocked !== "?") cmp("d.blocked", spec.d.blocked, impl.d.blocked);
   if (impl.d.roomOrBlocked) {
     const p = spec.d.pumps.find(([k]) => k === 1)?.[1];
-    const ok = spec.d.blocked.includes(1) || (p !== undefined && p.sent - p.acked >= 2);
-    if (!ok) out.push(`d.pumps/blocked: code holds the session back (blocked or no room), model ${canon({ pumps: spec.d.pumps, blocked: spec.d.blocked })}`);
+    const ok = spec.d.blocked.includes(1) || (p !== undefined && p.sent.length >= 2);
+    if (!ok)
+      out.push(
+        `d.pumps/blocked: code holds the session back (blocked or no room), model ${canon({ pumps: spec.d.pumps, blocked: spec.d.blocked })}`,
+      );
   }
   cmp("net.toCp", spec.net.toCp, impl.net.toCp);
   cmp("net.toW", spec.net.toW, impl.net.toW);
   cmp("net.helloSess", spec.net.helloSess, impl.net.helloSess);
   cmp("net.cpReady", spec.net.cpReady, impl.net.cpReady);
-  cmp("cp.cursor", spec.cp.cursor, impl.cp.cursor);
   cmp("cp.events", spec.cp.events, impl.cp.events);
   // S4-U08: a session nirvanad never opened has no control.db row: its status is not observed ("?")
   if (!impl.cp.status.some(([, v]) => v === "?")) cmp("cp.status", spec.cp.status, impl.cp.status);
@@ -124,8 +138,8 @@ const s = { s: ITFBigInt };
 const SCHEMA = {
   init: {},
   idle: {},
-  engine_enqueueAny: { s: ITFBigInt, pay: ITFBigInt },
-  engine_enqueueResultAny: { s: ITFBigInt, pay: ITFBigInt },
+  engine_enqueueAny: { s: ITFBigInt, id: ITFBigInt, pay: ITFBigInt },
+  engine_enqueueResultAny: { s: ITFBigInt, id: ITFBigInt, pay: ITFBigInt },
   engine_syncAckAny: s,
   engine_syncCheckAny: s,
   engine_sendAny: { s: ITFBigInt, k: ITFBigInt },
@@ -148,7 +162,7 @@ const SCHEMA = {
   cp_ingest: {},
   env_disconnect: {},
   env_crash: {},
-  env_lose: { dir: Schema.String },
+  env_lose: {}, // R4-U03: a named step now (only a reply is lost: harness.ts takes toW)
   env_repeat: { dir: Schema.String },
   env_ingestError: {},
   env_sendThrowsAny: s,
@@ -163,34 +177,46 @@ const SCHEMA = {
   engine_openRes: {},
   engine_openTimeoutAny: s,
 };
-type Picks = { s?: bigint; pay?: bigint; k?: bigint; dir?: string; R?: unknown };
+type Picks = { s?: bigint; pay?: bigint; k?: bigint; dir?: string; R?: Json };
 
 function makeDriver(h: Harness) {
   const handlers = Object.fromEntries(
     Object.keys(SCHEMA).map((a) => [a, (p: Picks) => Effect.tryPromise({ try: () => h.act(a, p), catch: (e) => e })]),
   );
-  return defineDriver(SCHEMA, () => ({
-    ...handlers,
-    getState: () => Effect.sync(() => h.view()),
-  }) as never);
+  return defineDriver(
+    SCHEMA,
+    () =>
+      ({
+        ...handlers,
+        getState: () => Effect.sync(() => h.view()),
+      }) as never,
+  );
 }
 
 // ---- the directed targets (S5-U03 R1), counted on the model states of agreeing traces
 const TARGETS = [
-  "W_ResendAfterLostAck", "O_blockedOnReady", "renew_lease_expired", "nack_lease_expired", "reconnect_after_closed", "send_throws", "ingest_error",
+  "W_ResendAfterLostAck",
+  "O_blockedOnReady",
+  "renew_lease_expired",
+  "nack_lease_expired",
+  "reconnect_after_closed",
+  "send_throws",
+  "ingest_error",
   // S4-U08: F01's retry (engine_openAny after an internal reply), a refused session_open, a session_open request timer
-  "open_internal_retried", "open_refused", "open_timeout",
+  "open_internal_retried",
+  "open_refused",
+  "open_timeout",
 ] as const;
 type Target = (typeof TARGETS)[number];
 function targetsOf(t: Itf, prefix: string): Set<Target> {
   const hit = new Set<Target>();
-  const ms: ModelState[] = t.states.map((x) => modelState(x as Record<string, unknown>, prefix));
+  const ms: ModelState[] = t.states.map((x) => modelState(x, prefix));
   let internalSeen = false;
   for (const [j, m] of ms.entries()) {
     if (m.g.resentAfterLostAck.some(([, b]) => b)) hit.add("W_ResendAfterLostAck");
     if (m.d.conn.phase === "ready" && m.d.blocked.length > 0) hit.add("O_blockedOnReady");
     if (j === 0) continue;
-    const a = String((t.states[j] as Record<string, unknown>)["mbt::actionTaken"]);
+    const a = String((t.states[j] as Itf["states"][number])["mbt::actionTaken"]);
     const prev = ms[j - 1] as ModelState;
     if (a === "engine_leaseSignalAny" && prev.cp.lease.some(([, l]) => l === "expired")) hit.add("renew_lease_expired");
     if (a === "engine_nack" && prev.net.toW[0]?.reason === "lease_expired") hit.add("nack_lease_expired");
@@ -210,7 +236,10 @@ function targetsOf(t: Itf, prefix: string): Set<Target> {
 // the directed campaigns first: a mutant run with S4_STOP_AT_FIRST=1 then ends at its first divergence early.
 // S8-U01: S4_CAMPAIGN_COUNTS=name=n,... overrides the trace count of single campaigns (random included); helloRace added.
 const COUNTS = new Map(
-  (process.env.S4_CAMPAIGN_COUNTS ?? "").split(",").filter((kv) => kv !== "").map((kv) => [kv.split("=")[0], Number(kv.split("=")[1])] as const),
+  (process.env.S4_CAMPAIGN_COUNTS ?? "")
+    .split(",")
+    .filter((kv) => kv !== "")
+    .map((kv) => [kv.split("=")[0], Number(kv.split("=")[1])] as const),
 );
 const CAMPAIGNS = [
   { name: "lostAck", spec: join(SPEC, "campaign.qnt"), main: "campaign", step: "lostAckStep", n: N_CAMPAIGN },
@@ -239,17 +268,27 @@ async function main() {
   /** Steps whose state the code matched, by action: what the conformance claim covers. */
   const agreed = new Map<string, number>();
   const reached = new Map<Target, number>(TARGETS.map((x) => [x, 0]));
-  campaigns: for (const c of CAMPAIGNS) {
+  let stopped = false;
+  for (const c of CAMPAIGNS) {
     const raw = join(TRACES, "raw", c.name);
     mkdirSync(raw, { recursive: true });
     const prefix = `${c.main}::props::`;
     const gen = await Effect.runPromise(
-      generateTraces({ spec: c.spec, main: c.main, ...(c.step ? { step: c.step } : {}), nTraces: c.n, maxSteps: MAX_STEPS, seed: SEED, backend: "typescript", traceDir: raw }),
+      generateTraces({
+        spec: c.spec,
+        main: c.main,
+        ...(c.step ? { step: c.step } : {}),
+        nTraces: c.n,
+        maxSteps: MAX_STEPS,
+        seed: SEED,
+        backend: "typescript",
+        traceDir: raw,
+      }),
     );
     let named = 0;
     const traces: Itf[] = [];
     for (const [i, t] of gen.entries()) {
-      const r = relabel(t as unknown as Itf, prefix);
+      const r = relabel(t as object as Itf, prefix);
       named += r.named;
       traces.push(r.trace);
       writeFileSync(join(TRACES, `${c.name}_${String(i).padStart(3, "0")}.itf.json`), JSON.stringify(r.trace));
@@ -262,36 +301,41 @@ async function main() {
       const id = `${c.name}_${String(i).padStart(3, "0")}`;
       const h = new Harness(t, i, join(SCRATCH, c.name), prefix);
       const check = stateCheck(
-        (rawState) => Effect.sync(() => specOf(rawState, prefix)),
+        (rawState) => Effect.sync(() => specOf(rawState as Json, prefix)),
         (spec: Spec, impl: View) => {
           const d = diff(spec, impl);
           h.lastDiff = d.join("\n    ");
           return d.length === 0;
         },
       );
-      const layer = Layer.succeed(TraceGeneration, { generate: () => Effect.succeed([t as unknown as ItfTrace]) });
+      const layer = Layer.succeed(TraceGeneration, { generate: () => Effect.succeed([t as object as ItfTrace]) });
       let verdict = "green";
       try {
         await Effect.runPromise(
-          quintRunWithTraceGeneration({ spec: c.spec, seed: SEED, nTraces: 1, driverFactory: makeDriver(h), stateCheck: check }).pipe(Effect.provide(layer)),
+          quintRunWithTraceGeneration({ spec: c.spec, seed: SEED, nTraces: 1, driverFactory: makeDriver(h), stateCheck: check }).pipe(
+            Effect.provide(layer),
+          ),
         );
         green++;
         steps += t.states.length;
         for (const x of t.states) {
-          const a = String((x as Record<string, unknown>)["mbt::actionTaken"]);
+          const a = String(x["mbt::actionTaken"]);
           agreed.set(a, (agreed.get(a) ?? 0) + 1);
         }
         for (const x of targetsOf(t, prefix)) reached.set(x, (reached.get(x) ?? 0) + 1);
       } catch (e) {
-        const err = e as { _tag?: string; stepIndex?: number; message?: string; cause?: unknown };
+        const err = e as { _tag?: string; stepIndex?: number; message?: string; cause?: Error };
         const step = err.stepIndex ?? -1;
         steps += step + 1;
         for (const x of t.states.slice(0, Math.max(0, step))) {
-          const a = String((x as Record<string, unknown>)["mbt::actionTaken"]);
+          const a = String(x["mbt::actionTaken"]);
           agreed.set(a, (agreed.get(a) ?? 0) + 1);
         }
-        const action = (t.states[step] as Record<string, unknown> | undefined)?.["mbt::actionTaken"];
-        const why = err._tag === "StateMismatchError" ? h.lastDiff : `${err.message ?? String(e)}${err.cause ? ` (${String((err.cause as Error).message ?? err.cause)})` : ""}`;
+        const action = t.states[step]?.["mbt::actionTaken"];
+        const why =
+          err._tag === "StateMismatchError"
+            ? h.lastDiff
+            : `${err.message ?? String(e)}${err.cause ? ` (${String(err.cause.message ?? err.cause)})` : ""}`;
         verdict = `red at step ${step} (${String(action)}): ${err._tag ?? "error"}\n    ${why}`;
         reds.push(`${id} ${verdict}`);
       } finally {
@@ -299,22 +343,30 @@ async function main() {
       }
       console.log(`${id} ${verdict}`);
       if (verdict !== "green") {
-        const acts = t.states.map((x) => (x as Record<string, unknown>)["mbt::actionTaken"]).join(",");
+        const acts = t.states.map((x) => x["mbt::actionTaken"]).join(",");
         console.log(`    actions: ${acts}\n    code log: ${h.logs.slice(-12).join(" | ")}`);
         if (STOP_AT_FIRST) {
           console.log("S4_STOP_AT_FIRST: the run stops at its first divergence");
-          break campaigns;
+          stopped = true;
+          break;
         }
       }
     }
+    if (stopped) break;
   }
   rmSync(SCRATCH, { recursive: true, force: true });
   console.log(`summary: ${green} of ${total} traces agree at every step; ${reds.length} diverge`);
   for (const r of reds.slice(0, 20)) console.log(`DIVERGENCE ${r.split("\n")[0]}`);
-  const all = readFileSync(join(UNIT, "ACTIONS.txt"), "utf8").split("\n").filter((a) => a !== "");
+  const all = readFileSync(join(UNIT, "ACTIONS.txt"), "utf8")
+    .split("\n")
+    .filter((a) => a !== "");
   console.log(`steps agreed by action: ${all.map((a) => `${a}=${agreed.get(a) ?? 0}`).join(" ")}`);
   console.log(`actions with no agreed step: ${all.filter((a) => !agreed.get(a)).join(" ") || "none"}`);
-  console.log(`code-side counts: ${Object.entries(codeReach).map(([k, n]) => `${k}=${n}`).join(" ")}`);
+  console.log(
+    `code-side counts: ${Object.entries(codeReach)
+      .map(([k, n]) => `${k}=${n}`)
+      .join(" ")}`,
+  );
   const missing = TARGETS.filter((x) => !reached.get(x));
   for (const x of missing) console.log(`NOT REACHED: ${x}: no agreeing trace reaches this branch`);
   const ok = reds.length === 0 && green >= 50 && missing.length === 0;

@@ -127,9 +127,11 @@ export function makeDaemon(o: {
 }
 export type Daemon = ReturnType<typeof makeDaemon>;
 
-/** The scripted log writer: stands in for a session child appending to events.jsonl. */
-export const logLine = (dir: string, type: string, payload: Json = {}, ts?: string) =>
-  appendFileSync(join(dir, "events.jsonl"), `${JSON.stringify({ ...(ts ? { ts } : {}), type, payload })}\n`);
+/** The scripted log writer: stands in for a session child appending to events.jsonl. Returns the event's id. */
+export const logLine = (dir: string, type: string, payload: Json = {}, ts?: string, id = newId()) => {
+  appendFileSync(join(dir, "events.jsonl"), `${JSON.stringify({ id, ...(ts ? { ts } : {}), type, payload })}\n`);
+  return id;
+};
 export const logRaw = (dir: string, text: string) => appendFileSync(join(dir, "events.jsonl"), text);
 
 const isDead = (pid: number) => {

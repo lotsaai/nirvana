@@ -35,10 +35,11 @@ async function claimed(h: Harness, d: Daemon) {
 }
 const transcript = async (h: Harness, sessionId: string) =>
   (await h.admin.request({ t: "transcript.read", session_id: sessionId, limit: 1000 })).events as {
-    seq: number;
+    id: string;
     type: string;
     payload: { [key: string]: Json };
   }[];
+const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
 const cpTask = (h: Harness, taskId: string) =>
   (h.sqlite.query("select status from tasks where id = ?").get(taskId) as { status: string }).status;
 const cpSession = (h: Harness, sessionId: string) =>
@@ -56,8 +57,8 @@ test("offer -> claim -> open -> tailed events -> result: the transcript is reada
 
   for (let i = 1; i <= 120; i++) logLine(row.dir, "assistant_text", { i });
   d.tail.drain(row.id);
-  await waitFor(() => must(d.store.get(row.id), "the session").ackedSeq === 120, "120 events acked");
-  expect((await transcript(h, row.id)).map((e) => e.seq)).toEqual(Array.from({ length: 120 }, (_, i) => i + 1)); // mid-run
+  await waitFor(() => d.outbox.count(row.id) === 0, "120 events acked");
+  expect((await transcript(h, row.id)).map((e) => e.payload.i)).toEqual(range(120)); // mid-run
 
   d.outbox.enqueueResult(row.id, { status: "completed", summary: "done" });
   await waitFor(() => must(d.store.get(row.id), "the session").state === "closed", "the session to close");
@@ -65,9 +66,9 @@ test("offer -> claim -> open -> tailed events -> result: the transcript is reada
   expect(must(cpSession(h, row.id), "the nirvanad session").status).toBe("completed");
   const events = await transcript(h, row.id);
   expect(events).toHaveLength(121);
-  expect(events.at(-1)).toMatchObject({ seq: 121, type: "result", payload: { status: "completed" } });
+  expect(events.at(-1)).toMatchObject({ type: "result", payload: { status: "completed" } });
   expect(d.outbox.count(row.id)).toBe(0);
-  expect(d.store.get(row.id)).toMatchObject({ ackedSeq: 121, terminalSeq: 121 });
+  expect(d.store.get(row.id)).toMatchObject({ resultQueued: true, state: "closed" });
 });
 
 test("#9 a canary credential in a tailed event and in the terminal payload reaches neither the outbox nor the control plane", async () => {
@@ -101,7 +102,7 @@ test("#6 an event of 3 x 128 KiB strings is bounded to {truncated, bytes} and ac
   logLine(row.dir, "tool_result", { a: big, b: big, c: big });
   logLine(row.dir, "tool_result", { one: "y".repeat(200_000) });
   d.tail.drain(row.id);
-  await waitFor(() => must(d.store.get(row.id), "the session").ackedSeq === 2, "both events acked");
+  await waitFor(() => d.outbox.count(row.id) === 0, "both events acked");
   const [first, second] = await transcript(h, row.id);
   expect(must(first, "first").payload).toMatchObject({ truncated: true });
   expect(must(first, "first").payload.bytes).toBeGreaterThan(3 * MAX_STRING_BYTES);
@@ -146,14 +147,14 @@ test("#7 the result is committed, the ack is lost, the daemon reconnects => clos
   d.setRunning(row.id);
   logLine(row.dir, "e", {});
   d.tail.drain(row.id);
-  await waitFor(() => must(d.store.get(row.id), "the session").ackedSeq === 1, "the first event acked");
+  await waitFor(() => d.outbox.count(row.id) === 0, "the first event acked");
   dropAck = true; // the ack of the result batch is lost; the real server then closes the socket, as it cannot answer
   d.outbox.enqueueResult(row.id, { status: "completed" });
   await waitFor(() => must(d.store.get(row.id), "the session").state === "closed", "closed after the reconnect");
   expect(dropped).toBe(1);
   expect(cpTask(h, taskId)).toBe("done");
   expect(hooked).toEqual([]);
-  expect(d.store.get(row.id)).toMatchObject({ ackedSeq: 2, terminalSeq: 2 });
+  expect(d.store.get(row.id)).toMatchObject({ resultQueued: true, state: "closed" });
   expect(d.outbox.count(row.id)).toBe(0);
 });
 
@@ -164,7 +165,7 @@ test("#7 an admin cancel interrupts the running session: outbox dropped and the 
   d.setRunning(row.id);
   logLine(row.dir, "e", {});
   d.tail.drain(row.id);
-  await waitFor(() => must(d.store.get(row.id), "the session").ackedSeq === 1, "an event acked");
+  await waitFor(() => d.outbox.count(row.id) === 0, "an event acked");
   const r = await h.admin.request({ t: "task.cancel", task_id: taskId });
   expect(r.ok).toBe(true);
   await waitFor(() => must(d.store.get(row.id), "the session").state === "interrupted", "interrupted");
@@ -215,14 +216,14 @@ test("a network drop in the middle of traffic loses and duplicates nothing", asy
   d.setRunning(row.id);
   for (let i = 1; i <= 50; i++) logLine(row.dir, "e", { i });
   d.tail.drain(row.id);
-  await waitFor(() => must(d.store.get(row.id), "the session").ackedSeq === 50, "50 acked");
+  await waitFor(() => d.outbox.count(row.id) === 0, "50 acked");
   for (let i = 51; i <= 100; i++) logLine(row.dir, "e", { i });
   d.tail.drain(row.id);
   d.transport.reconnect();
   for (let i = 101; i <= 150; i++) logLine(row.dir, "e", { i });
   d.tail.drain(row.id);
-  await waitFor(() => must(d.store.get(row.id), "the session").ackedSeq === 150, "150 acked");
-  expect((await transcript(h, row.id)).map((e) => e.seq)).toEqual(Array.from({ length: 150 }, (_, i) => i + 1));
+  await waitFor(() => d.outbox.count(row.id) === 0, "150 acked");
+  expect((await transcript(h, row.id)).map((e) => e.payload.i)).toEqual(range(150));
 });
 
 /** A worker registered for both runners; its first claim reply is lost, so the lease is only known from the next hello_ok. */

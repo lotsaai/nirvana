@@ -1,6 +1,5 @@
 import type { ServerWebSocket } from "bun";
 import { HelloFrame, WorkerFrame, newId, type Json } from "@nirvana/protocol";
-import { must } from "../src/must.ts";
 
 type JsonObject = { [key: string]: Json };
 type Frame = { t: string } & JsonObject;
@@ -13,7 +12,8 @@ const obj = (v: Json | undefined): JsonObject => (v !== null && typeof v === "ob
 /**
  * A scripted control plane for the cases the real one cannot be made to do: withholding or dropping frames while the
  * connection stays up. It speaks the wire protocol and validates every worker frame against the real zod schemas
- * (`invalid` collects the ones that fail). Cursors follow the real rule: only the contiguous prefix is taken.
+ * (`invalid` collects the ones that fail). Ingest follows the real rule: stored ids are skipped, the rest appended in
+ * batch order and cut after the first result; the ack names the batch's stored ids.
  */
 export class FakeCp {
   readonly url: string;
@@ -21,14 +21,17 @@ export class FakeCp {
   readonly frames: (Frame & { conn: number })[] = [];
   readonly invalid: string[] = [];
   /** Events accepted per session. */
-  readonly events = new Map<string, { seq: number; type: string; payload: Json }[]>();
-  readonly cursors = new Map<string, number>();
+  readonly events = new Map<string, { id: string; type: string; payload: Json }[]>();
+  /** Sessions the server knows (opened). */
+  readonly known = new Set<string>();
   /** The leases `hello_ok` reports. */
   leases: FakeLease[] = [];
   connections = 0;
   readonly sockets = new Set<ServerWebSocket<{ n: number }>>();
   /** Swallow the next N `session_events` batches (no ack), connection stays up. */
   dropBatches = 0;
+  /** Store the next N `session_events` batches but lose their ack (connection stays up). */
+  dropAcks = 0;
   /** Do not answer anything (heartbeats included). */
   mute = false;
   /** While true, `session_open` is not answered; `releaseOpens()` answers the held ones. */
@@ -109,15 +112,20 @@ export class FakeCp {
     if (raw.t === "hello") {
       const h = HelloFrame.safeParse(raw);
       if (!h.success) this.invalid.push(`hello: ${h.error.message}`);
-      const ids = Array.isArray(raw.sessions) ? raw.sessions.filter((x): x is string => typeof x === "string") : [];
-      const cursors: Record<string, number> = {};
-      for (const id of ids) if (this.cursors.has(id)) cursors[id] = must(this.cursors.get(id), "the cursor");
+      const stored: Record<string, string[]> = {};
+      for (const s of Array.isArray(raw.sessions) ? raw.sessions : []) {
+        const o = obj(s);
+        const id = str(o.session_id);
+        if (!this.known.has(id)) continue;
+        const have = new Set((this.events.get(id) ?? []).map((e) => e.id));
+        stored[id] = (Array.isArray(o.unacked) ? o.unacked : []).flatMap((x) => (typeof x === "string" && have.has(x) ? [x] : []));
+      }
       return this.reply(ws, {
         t: "hello_ok",
         role: "worker",
         worker_id: this.workerId,
         lease_ttl_ms: this.leaseTtlMs,
-        cursors,
+        stored,
         leases: this.leases,
       });
     }
@@ -152,7 +160,7 @@ export class FakeCp {
         const answer = () => {
           if (this.openFails) return this.reply(ws, { t: "res", rid: raw.rid, ok: false, reason: this.openFails });
           this.forget.delete(sessionId);
-          if (!this.cursors.has(sessionId)) this.cursors.set(sessionId, 0);
+          this.known.add(sessionId);
           const l = this.leases.find((x) => x.lease_id === raw.lease_id);
           if (l) l.session_id = sessionId;
           this.reply(ws, { t: "res", rid: raw.rid, ok: true, replay: false });
@@ -164,17 +172,24 @@ export class FakeCp {
         if (this.dropBatches > 0) return void this.dropBatches--;
         if (this.forget.has(sessionId)) return this.reply(ws, { t: "nack", session_id: sessionId, reason: "no_such_session" });
         if (this.nackWith) return this.reply(ws, { t: "nack", session_id: sessionId, reason: this.nackWith });
-        let cur = this.cursors.get(sessionId) ?? 0;
         const stored = this.events.get(sessionId) ?? [];
-        for (const item of Array.isArray(raw.events) ? raw.events : []) {
-          const e = obj(item);
-          if (typeof e.seq !== "number" || e.seq !== cur + 1) break; // only the contiguous prefix is taken
-          stored.push({ seq: e.seq, type: str(e.type), payload: e.payload ?? null });
-          cur = e.seq;
+        const have = new Set(stored.map((e) => e.id));
+        const batch = (Array.isArray(raw.events) ? raw.events : []).map(obj);
+        // nothing after a stored result
+        if (!stored.some((e) => e.type === "result")) {
+          for (const e of batch) {
+            const id = str(e.id);
+            if (have.has(id)) continue;
+            stored.push({ id, type: str(e.type), payload: e.payload ?? null });
+            have.add(id);
+            if (e.type === "result") break;
+          }
         }
         this.events.set(sessionId, stored);
-        this.cursors.set(sessionId, cur);
-        return this.reply(ws, { t: "ack", session_id: sessionId, seq: cur });
+        this.known.add(sessionId);
+        if (this.dropAcks > 0) return void this.dropAcks--;
+        const ids = [...new Set(batch.map((e) => str(e.id)).filter((id) => have.has(id)))];
+        return this.reply(ws, { t: "ack", session_id: sessionId, ids });
       }
     }
   }

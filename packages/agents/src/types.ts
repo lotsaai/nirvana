@@ -47,10 +47,10 @@ export type AgentEvent =
 
 export type RunStatus = "completed" | "waiting" | "aborted" | "failed";
 
-/** Every event a run emits, numbered so a consumer can resume from a cursor without duplicates. */
+/** Every event a run emits, with an id made with the event, so a consumer can store it at most once. */
 export interface AgentEventEnvelope {
-  /** 1-based, strictly increasing within one run. */
-  seq: number;
+  /** UUID v7, made where the event is made; compared for equality only. */
+  id: string;
   /** ISO-8601. */
   ts: string;
   event: AgentEvent;

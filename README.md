@@ -55,6 +55,7 @@ bun install
 hk install --mise         # git hooks: fix on commit, check on push
 mise run check            # oxfmt, oxlint, tsc, betterleaks, pkl (hk check --all)
 mise run verify           # check + bun test
+mise run verify --full    # also the verification regression (models, proofs, trace replay; ~40 min)
 bun test                  # offline, includes the end-to-end test; suites skip with a warning without git/jj
 bun run test:m3           # the M3 check (daemon SIGKILLed three times mid-stream) 20 times in a row
 bun run test:integration  # opt-in, real Claude and Pi, costs money (see packages/agents/README.md)

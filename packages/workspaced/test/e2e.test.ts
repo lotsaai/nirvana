@@ -48,7 +48,7 @@ test.skipIf(noJj !== undefined)(
 
     // the transcript, read through the CLI: the agent's events in order, then the result
     const events = await stack.transcript(taskId);
-    expect(events.map((e) => e.seq)).toEqual(events.map((_, i) => i + 1));
+    expect(new Set(events.map((e) => e.id)).size).toBe(events.length);
     expect(events.filter((e) => e.type === "assistant_text")).toHaveLength(3);
     expect(must(events.at(-1), "the last event")).toMatchObject({ type: "result", payload: { status: "completed" } });
     expect(Date.now() - t0).toBeLessThan(20_000); // create -> claim -> workspace -> agent -> transcript

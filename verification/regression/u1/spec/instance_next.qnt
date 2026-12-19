@@ -9,7 +9,7 @@
  * - LEASE_IDS = {1, 2, 3, 4}: both tasks can reach their last attempt (2 + 2 leases), or one task its last attempt
  *   while the other holds a lease.
  * - SESSION_IDS = {1, 2, 3}: a session per lease across a takeover, plus one for the other task.
- * - MAX_SEQ = 4: longer batches and gaps (C3, C5).
+ * - EVENT_IDS = {1, 2, 3, 4} (R2-U01, was MAX_SEQ = 4): longer batches, resends and repeats (C3, C5).
  * - TTL = 2, MAX_TIME = 5: leases taken at 0..3 can all expire, and the clock can step back below the last one (C8).
  * - MAX_ATTEMPTS = 2, as in instance_min: with 3 (the code default, tasks.ts:183) the 30-step, 50 000-sample runs of
  *   S2-U12 did not reach an expired last attempt often enough for the C8 hazards and the clock-back witness
@@ -22,7 +22,7 @@ module instance_next {
     WORKERS = Set(1, 2, 3),
     SESSION_IDS = Set(1, 2, 3),
     LEASE_IDS = Set(1, 2, 3, 4),
-    MAX_SEQ = 4,
+    EVENT_IDS = Set(1, 2, 3, 4),
     TTL = 2,
     MAX_TIME = 5,
     MAX_ATTEMPTS = 2,

@@ -1,3 +1,5 @@
+// R4-U02: unchanged but for this line; the seq-free code model (../code) and driver; driver.ts also requires the
+// reach counter noUsableIdLineConsumed (a line with no UUID v7 id consumed).
 // S4-U08 u2a: S4-U06's runner, unchanged but for this header; it runs against ../spec (the R1 fixed model) and the
 // code named by S4_PACKAGES (driver.ts: only its relative import paths changed, one directory deeper).
 // Runner of unit S4-U06: checks the spec pins and assumes, then generates ITF traces of this unit's model (quint run
@@ -76,17 +78,36 @@ function diff(expected: Obs, actual: Obs): string[] {
 }
 
 const campaigns = [
-  { name: "pinned", spec: join(SPEC, "instance.qnt"), main: "instance", step: undefined, n: Number(values.traces), dir: join(UNIT, "traces") },
-  { name: "campaign", spec: join(SPEC, "campaign.qnt"), main: "campaign", step: "campaignStep", n: Number(values["campaign-traces"]), dir: join(UNIT, "traces", "campaign") },
+  {
+    name: "pinned",
+    spec: join(SPEC, "instance.qnt"),
+    main: "instance",
+    step: undefined,
+    n: Number(values.traces),
+    dir: join(UNIT, "traces"),
+  },
+  {
+    name: "campaign",
+    spec: join(SPEC, "campaign.qnt"),
+    main: "campaign",
+    step: "campaignStep",
+    n: Number(values["campaign-traces"]),
+    dir: join(UNIT, "traces", "campaign"),
+  },
 ];
 let green = true;
 for (const c of campaigns) {
   mkdirSync(c.dir, { recursive: true });
   // quint-connect replays every *.itf.json in the directory: drop the last run's traces (subdirectories stay)
   for (const f of readdirSync(c.dir)) if (f.endsWith(".itf.json")) rmSync(join(c.dir, f));
-  const traceFile = (index: number) => readdirSync(c.dir).filter((f) => f.endsWith(".itf.json")).sort()[index] ?? "?";
+  const traceFile = (index: number) =>
+    readdirSync(c.dir)
+      .filter((f) => f.endsWith(".itf.json"))
+      .sort()[index] ?? "?";
   const before = { traces: stats.traces, steps: stats.steps };
-  console.log(`campaign ${c.name}: spec ${c.spec}, main ${c.main}, step ${c.step ?? "step"}, ${c.n} traces, max-steps ${maxSteps}, seed ${seed}, traces in ${c.dir}`);
+  console.log(
+    `campaign ${c.name}: spec ${c.spec}, main ${c.main}, step ${c.step ?? "step"}, ${c.n} traces, max-steps ${maxSteps}, seed ${seed}, traces in ${c.dir}`,
+  );
   try {
     const result = await run({
       spec: c.spec,
@@ -108,7 +129,9 @@ for (const c of campaigns) {
     green = false;
     console.log(`FIRST DIVERGENCE (campaign ${c.name})`);
     if (e instanceof StateMismatchError) {
-      console.log(`trace ${e.traceIndex} (${traceFile(e.traceIndex)}), step ${e.stepIndex}, action ${traceActions().at(-1) ?? "?"}: state mismatch`);
+      console.log(
+        `trace ${e.traceIndex} (${traceFile(e.traceIndex)}), step ${e.stepIndex}, action ${traceActions().at(-1) ?? "?"}: state mismatch`,
+      );
       for (const line of diff(e.expected as Obs, e.actual as Obs)) console.log(`  ${line}`);
       console.log(`  model (compared variables): ${JSON.stringify(e.expected)}`);
       console.log(`  code  (compared variables): ${JSON.stringify(e.actual)}`);
@@ -127,8 +150,16 @@ for (const c of campaigns) {
   if (!green) break;
 }
 console.log(`children started and stopped: ${stats.pids.length}`);
-console.log(`replayed steps by action: ${Object.entries(stats.counts).map(([a, n]) => `${a}=${n}`).join(" ")}`);
-console.log(`reached: ${Object.entries(reach).map(([k, n]) => `${k}=${n}`).join(" ")}`);
+console.log(
+  `replayed steps by action: ${Object.entries(stats.counts)
+    .map(([a, n]) => `${a}=${n}`)
+    .join(" ")}`,
+);
+console.log(
+  `reached: ${Object.entries(reach)
+    .map(([k, n]) => `${k}=${n}`)
+    .join(" ")}`,
+);
 if (green && stats.errors.length > 0) green = false;
 if (green)
   for (const [k, n] of Object.entries(reach))

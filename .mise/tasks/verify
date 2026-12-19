@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
 
-#MISE description="Run checks and tests"
+#MISE description="Run checks and tests; --full also runs the verification regression (~40 min)"
 #MISE depends=["check", "test"]
+#MISE dir="{{config_root}}"
+#USAGE flag "--full" help="Also run the verification regression (test:regression)"
+
+set -euo pipefail
+
+# After check and test, not beside them: the regression needs the machine to itself.
+if [ "${usage_full:-false}" = "true" ]; then
+  mise run test:regression
+fi

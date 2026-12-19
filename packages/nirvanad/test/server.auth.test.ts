@@ -110,7 +110,7 @@ describe("bad frames", () => {
     worker.send({ t: "claim", rid, task_id: "nope" });
     expect(await worker.next((f) => f.t === "res" && f.rid === rid)).toMatchObject({ ok: false, reason: "bad_frame" });
     const session_id = newId();
-    worker.send({ t: "session_events", session_id, lease_id: newId(), events: [{ seq: 0 }] });
+    worker.send({ t: "session_events", session_id, lease_id: newId(), events: [{ id: "not-a-uuid" }] });
     expect(await worker.next((f) => f.t === "nack")).toMatchObject({ session_id, reason: "bad_frame" });
     worker.sendRaw("{not json");
     expect(await worker.next((f) => f.t === "error")).toMatchObject({ reason: "bad_json" });
@@ -127,7 +127,7 @@ describe("bad frames", () => {
     const c = await worker.claim(taskId);
     const sid = newId();
     await worker.open({ task_id: taskId, lease_id: c.lease_id as string, session_id: sid });
-    const nack = await worker.events(sid, c.lease_id as string, [{ seq: 1, payload: { s: "x".repeat(128 * 1024 + 1) } }]);
+    const nack = await worker.events(sid, c.lease_id as string, [{ n: 1, payload: { s: "x".repeat(128 * 1024 + 1) } }]);
     expect(nack).toMatchObject({ t: "nack", reason: "bad_frame" });
     const r = await h.admin.request({ t: "transcript.read", session_id: sid });
     expect(r.events).toEqual([]);

@@ -178,13 +178,13 @@ export async function startStack(o: StackOptions) {
         }
       },
       /** `nirvana transcript <task-id>`: every event of the task's session, in order. */
-      async transcript(taskId: string): Promise<{ seq: number; type: string; payload: Json }[]> {
+      async transcript(taskId: string): Promise<{ id: string; type: string; payload: Json }[]> {
         const r = await cli(["transcript", taskId]);
         if (r.code !== 0) throw new Error(`nirvana transcript exited ${r.code}: ${r.stdout}${r.stderr}`);
         return r.stdout
           .trim()
           .split("\n")
-          .flatMap((l) => (JSON.parse(l) as { events: { seq: number; type: string; payload: Json }[] }).events);
+          .flatMap((l) => (JSON.parse(l) as { events: { id: string; type: string; payload: Json }[] }).events);
       },
       /** The daemon's local state of the task's session (read-only look at worker.db), or null before it exists. */
       sessionState(taskId: string): string | null {

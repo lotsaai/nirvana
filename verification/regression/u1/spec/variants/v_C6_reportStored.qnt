@@ -1,4 +1,4 @@
-// HAZARD v_C6_reportStored: reportTask reports the stored status (cd2e984, tasks.ts:53-73): an expired lease's task still counts as leased (S8-U01: rebuilt on the re-frozen model d30f32d0)
+// HAZARD v_C6_reportStored: reportTask reports the stored status (cd2e984, tasks.ts:53-73): an expired lease's task still counts as leased
 // -*- mode: Bluespec; -*-
 /**
  * U1 design model: nirvanad lease, session and result settlement (subsystems task-lease and session-log over
@@ -42,10 +42,22 @@
  * expiresAt; event ts and payload contents other than the result status; the database's unique indexes are NOT
  * enforced as a rollback (a state they would refuse is visible to the properties instead).
  *
+ * R2-U01 (rollback ticket ROLLBACK-S8-S2-seq.md; design docs/design/v0.md sections 3-5 and 8, `[D]` Ivan,
+ * 2026-12-20): there is no integer sequence number. Every event carries a UUID v7 id made where the event is made;
+ * the model draws event ids from the abstract finite set EVENT_IDS and compares them only with `==`. control.db's
+ * events are a list in storage (arrival) order. session_events stores, in batch order, every item whose id is not
+ * stored yet (an id is stored at most once; a repeat within the batch is skipped too), cuts the batch after its
+ * first `result` item, and stores nothing for a session after its result (the session is settled). The session's
+ * integer cursor `lastEventSeq` is gone.
+ *
+ * R2-U04 (finding F1 of R4-U01; design docs/design/v0.md section 5, `[D]` Ivan, 2026-12-20): a session_events frame
+ * carrying an id already stored under another session is refused bad_frame and nothing from it is stored
+ * (`foreignId`); an id already stored for the same session is still skipped.
+ *
  * Ghost state for step properties: `prevTasks`, `prevLeases`, `prevSessions`, `prevEvents` and `prevNow` are the
  * pre-state of the last step; `lastReq` is the request (frame, admin call, timer or clock step) that the last step
- * handled and `lastSeqs` the seqs of its event batch (empty for any other request). They are separate variables,
- * not one record, so that Apalache can generate them in the one-step induction.
+ * handled and `lastBatch` the event ids of its event batch, in batch order (empty for any other request). They are
+ * separate variables, not one record, so that Apalache can generate them in the one-step induction.
  */
 module model {
   // ---------------------------------------------------------------- constants (instance modules fix them)
@@ -53,7 +65,7 @@ module model {
   const WORKERS: Set[int]      // worker ids from the authenticated connection (server.ts:308, C-M129); never NO_ID
   const SESSION_IDS: Set[int]  // session ids a worker may choose (sessions.ts:22-26); never NO_ID
   const LEASE_IDS: Set[int]    // lease ids newId() may return (tasks.ts:116); never NO_ID
-  const MAX_SEQ: int           // largest event seq a frame carries
+  const EVENT_IDS: Set[int]    // event ids (UUID v7, made where the event is made); compared with == only, never ordered
   const TTL: int               // lease ttlMs (tasks.ts:117,146), positive (C-P016)
   const MAX_TIME: int          // the clock takes values 0..MAX_TIME
   const MAX_ATTEMPTS: int      // the sweep's maxAttempts (tasks.ts:183, default 3)
@@ -77,11 +89,10 @@ module model {
   }
   // sessions row; `opened` false = no row with this id; `result` = the result item's payload status (sessions.result)
   type Session = {
-    opened: bool, taskId: int, leaseId: int, workerId: int, status: SessionStatus, lastEventSeq: int,
-    result: Payload,
+    opened: bool, taskId: int, leaseId: int, workerId: int, status: SessionStatus, result: Payload,
   }
-  // events row (session_id, seq, type, payload status); the row id is abstracted
-  type Event = { sessionId: int, seq: int, isResult: bool, payload: Payload }
+  // events row (id, session_id, type, payload status); `id` is the event's UUID v7, made where the event is made
+  type Event = { id: int, sessionId: int, isResult: bool, payload: Payload }
   // the request the last step handled: frame kind, the authenticated worker, and the task, lease and session the
   // frame names (NO_ID where the request names none)
   type Req = { kind: ReqKind, worker: int, task: int, lease: int, session: int }
@@ -90,15 +101,15 @@ module model {
   var tasks: int -> Task          // control.db tasks (status, attempts)
   var leases: int -> Lease        // control.db leases
   var sessions: int -> Session    // control.db sessions
-  var events: Set[Event]          // control.db events
+  var events: List[Event]         // control.db events, in storage (arrival) order
   var now: int                    // the control plane's clock (Date.now, types.ts:31)
   var prevTasks: int -> Task      // ghost: tasks before the last step
   var prevLeases: int -> Lease    // ghost: leases before the last step
   var prevSessions: int -> Session // ghost: sessions before the last step
-  var prevEvents: Set[Event]      // ghost: events before the last step
+  var prevEvents: List[Event]     // ghost: events before the last step
   var prevNow: int                // ghost: the clock before (and during) the last step
   var lastReq: Req                // ghost: request handled by the last step
-  var lastSeqs: Set[int]          // ghost: seqs of the event batch the last step handled
+  var lastBatch: List[int]        // ghost: the event ids of the batch the last step handled, in batch order
   // S2-U17 (S6-U04 ticket T4): what the last reply showed, and what replies have shown so far
   var outcome: str                // the reply reason of the last request (a Fail reason or the success branch)
   var replyTask: Set[TaskStatus]  // the task status the last reply carried (empty: none)
@@ -115,7 +126,7 @@ module model {
     created: false, taskId: NO_ID, workerId: NO_ID, expiresAt: 0, released: false, releaseReason: RNull, attempt: 0,
   }
   pure val NO_SESSION: Session = {
-    opened: false, taskId: NO_ID, leaseId: NO_ID, workerId: NO_ID, status: SRunning, lastEventSeq: 0, result: PNone,
+    opened: false, taskId: NO_ID, leaseId: NO_ID, workerId: NO_ID, status: SRunning, result: PNone,
   }
   pure val PAYLOADS = Set(PCompleted, PFailed, PAborted, PBad)
 
@@ -164,16 +175,22 @@ module model {
   pure def sessionStatusOf(p: Payload): SessionStatus =
     if (p == PCompleted) SCompleted else if (p == PFailed) SFailed else SAborted
 
-  // ingestEvents' contiguous prefix (sessions.ts:87-95): seqs cur+1..k are all in the batch and none before k is a
-  // result item (the batch is cut after the first result)
-  pure def takenUpTo(cur: int, seqs: Set[int], results: Set[int], k: int): bool = and {
-    k > cur,
-    1.to(MAX_SEQ).forall(j => (j > cur and j <= k) implies seqs.contains(j)),
-    1.to(MAX_SEQ).forall(j => (j > cur and j < k) implies not(results.contains(j))),
-  }
-  // the last seq taken (the new lastEventSeq, sessions.ts:101-103); cur when nothing is taken
-  pure def lastTaken(cur: int, seqs: Set[int], results: Set[int]): int =
-    1.to(MAX_SEQ).filter(k => takenUpTo(cur, seqs, results, k)).fold(cur, (a, b) => maxInt(a, b))
+  // an item with id `i` is in `l` (ids compared with == only)
+  pure def hasId(l: List[Event], i: int): bool = l.select(e => e.id == i) != []
+  // `l` holds an item of type result
+  pure def hasResult(l: List[Event]): bool = l.select(e => e.isResult) != []
+  // R2-U04 (docs/design/v0.md section 5, `[D]` Ivan, 2026-12-20): some id of `batch` is stored under a session other
+  // than `x`
+  pure def foreignId(evs: List[Event], x: int, batch: List[int]): bool =
+    batch.select(i => evs.select(e => e.id == i and e.sessionId != x) != []) != []
+  // the items session_events stores for session `x` (design v0.md sections 4, 5, 8): the batch's items in batch
+  // order, each whose id is not stored yet (in `evs`) and was not taken earlier in the same batch, cut after the first
+  // result item. A batch item is of type result when its id is in `results`; every result item of the frame carries
+  // the payload status `pay`.
+  pure def newItems(evs: List[Event], x: int, batch: List[int], results: Set[int], pay: Payload): List[Event] =
+    batch.foldl([], (acc, i) =>
+      if (hasResult(acc) or hasId(evs, i) or hasId(acc, i)) acc
+      else acc.append({ id: i, sessionId: x, isResult: results.contains(i), payload: if (results.contains(i)) pay else PNone }))
 
   // the task status the control plane reports (getTask, listTasks, the dispatcher's offer and cancel's check): a
   // leased or running task whose unreleased lease is past its expiresAt counts as queued, or failed once its attempts
@@ -237,10 +254,11 @@ module model {
     if (TASKS.contains(req.task) and rt == Set(TFailed)) Set(req.task) else Set()
 
   // ---------------------------------------------------------------- actions
-  // one committed (or refused) transaction with its reply: the next table contents, the clock unchanged; `seqs` is
-  // the event batch's seqs, `out` the reply reason, `rt` and `rs` the task and session statuses the reply carries
+  // one committed (or refused) transaction with its reply: the next table contents, the clock unchanged; `batch` is
+  // the event batch's ids in batch order, `out` the reply reason, `rt` and `rs` the task and session statuses the reply
+  // carries
   action commitR(
-    t2: int -> Task, l2: int -> Lease, s2: int -> Session, e2: Set[Event], req: Req, seqs: Set[int], out: str,
+    t2: int -> Task, l2: int -> Lease, s2: int -> Session, e2: List[Event], req: Req, batch: List[int], out: str,
     rt: Set[TaskStatus], rs: Set[SessionStatus],
   ): bool = all {
     tasks' = t2,
@@ -254,7 +272,7 @@ module model {
     prevEvents' = events,
     prevNow' = now,
     lastReq' = req,
-    lastSeqs' = seqs,
+    lastBatch' = batch,
     outcome' = out,
     replyTask' = rt,
     replySess' = rs,
@@ -264,26 +282,26 @@ module model {
     prevShownFail' = shownFail,
   }
   // a request that writes nothing (a refusal or a replay)
-  action refuse(req: Req, seqs: Set[int], out: str): bool =
-    commitR(tasks, leases, sessions, events, req, seqs, out, Set(), Set())
+  action refuse(req: Req, batch: List[int], out: str): bool =
+    commitR(tasks, leases, sessions, events, req, batch, out, Set(), Set())
   // a request whose transaction records the expiry of the leases `dead` (and writes nothing else)
-  action recordR(dead: Set[int], req: Req, seqs: Set[int], out: str, rt: Set[TaskStatus], rs: Set[SessionStatus]): bool =
+  action recordR(dead: Set[int], req: Req, batch: List[int], out: str, rt: Set[TaskStatus], rs: Set[SessionStatus]): bool =
     commitR(expireTasks(tasks, leases, dead), expireLeases(leases, dead), expireSessions(sessions, dead), events, req,
-      seqs, out, rt, rs)
+      batch, out, rt, rs)
 
   action init = all {
     tasks' = TASKS.mapBy(_ => { status: TQueued, attempts: 0 }),
     leases' = LEASE_IDS.mapBy(_ => NO_LEASE),
     sessions' = SESSION_IDS.mapBy(_ => NO_SESSION),
-    events' = Set(),
+    events' = [],
     now' = 0,
     prevTasks' = TASKS.mapBy(_ => { status: TQueued, attempts: 0 }),
     prevLeases' = LEASE_IDS.mapBy(_ => NO_LEASE),
     prevSessions' = SESSION_IDS.mapBy(_ => NO_SESSION),
-    prevEvents' = Set(),
+    prevEvents' = [],
     prevNow' = 0,
     lastReq' = { kind: KInit, worker: NO_ID, task: NO_ID, lease: NO_ID, session: NO_ID },
-    lastSeqs' = Set(),
+    lastBatch' = [],
     outcome' = "init",
     replyTask' = Set(),
     replySess' = Set(),
@@ -312,9 +330,9 @@ module model {
     val id = minOf(free, BIG)
     val req = { kind: KClaim, worker: w, task: t, lease: NO_ID, session: NO_ID }
     if (replay)
-      refuse(req, Set(), "replay")
+      refuse(req, [], "replay")
     else if (not(task.status == TQueued or takeover))
-      recordR(deadOf(leases, now, t), req, Set(), "not_queued", Set(reportTask(tasks, leases, now, t)), Set())
+      recordR(deadOf(leases, now, t), req, [], "not_queued", Set(reportTask(tasks, leases, now, t)), Set())
     else all {
       free != Set(), // instance bound: no lease id left
       commitR(
@@ -332,7 +350,7 @@ module model {
         }),
         events,
         { ...req, lease: id },
-        Set(),
+        [],
         "leased",
         Set(),
         Set(),
@@ -346,11 +364,11 @@ module model {
     val req = { kind: KRenew, worker: w, task: t, lease: l, session: NO_ID }
     if (holder(tasks, leases, now, t, w, l))
       commitR(tasks, leases.setBy(l, x => { ...x, expiresAt: maxInt(x.expiresAt, now + TTL) }), sessions, events, req,
-        Set(), "renewed", Set(), Set())
+        [], "renewed", Set(), Set())
     else if (expiredHolder(tasks, leases, now, t, w, l))
-      recordR(Set(l), req, Set(), "lease_expired", Set(), Set())
+      recordR(Set(l), req, [], "lease_expired", Set(), Set())
     else
-      refuse(req, Set(), holderCheck(leases, now, t, w, l))
+      refuse(req, [], holderCheck(leases, now, t, w, l))
   }
 
   // worker `session_open` frame (sessions.ts:22-63; C-M003, C-M043): conflict when the id exists for another task,
@@ -362,80 +380,79 @@ module model {
     val leaseTaken = SESSION_IDS.exists(y => sessions.get(y).opened and sessions.get(y).leaseId == l)
     val req = { kind: KOpen, worker: w, task: t, lease: l, session: x }
     if (conflict)
-      refuse(req, Set(), "conflict:session")
+      refuse(req, [], "conflict:session")
     else if (holder(tasks, leases, now, t, w, l)) {
       if (ex.opened)
-        refuse(req, Set(), "replay")
+        refuse(req, [], "replay")
       else if (leaseTaken)
-        refuse(req, Set(), "conflict:lease")
+        refuse(req, [], "conflict:lease")
       else
         commitR(
           tasks.setBy(t, k => if (k.status == TLeased) { ...k, status: TRunning } else k),
           leases,
           sessions.set(x, {
-            opened: true, taskId: t, leaseId: l, workerId: w, status: SRunning, lastEventSeq: 0, result: PNone,
+            opened: true, taskId: t, leaseId: l, workerId: w, status: SRunning, result: PNone,
           }),
           events,
           req,
-          Set(),
+          [],
           "opened",
           Set(),
           Set(),
         )
     }
     else if (expiredHolder(tasks, leases, now, t, w, l))
-      recordR(Set(l), req, Set(), "lease_expired", Set(), Set())
+      recordR(Set(l), req, [], "lease_expired", Set(), Set())
     else
-      refuse(req, Set(), holderCheck(leases, now, t, w, l))
+      refuse(req, [], holderCheck(leases, now, t, w, l))
   }
 
-  // worker `session_events` frame (sessions.ts:71-119; C-M006, C-M018, C-M046, C-M060, C-M065, C-M071). The batch
-  // has one item per seq in `seqs`; the items in `results` are of type result, all with payload status `pay`.
-  // Unknown session, or another worker or lease: refused. No seq above the cursor: pure replay, no write. Holder
-  // guard (its lease_expired refusal records the expiry, C7c); the session must be running. The contiguous prefix
-  // after the cursor, cut after the first result, is stored; an invalid terminal payload refuses the whole frame. A
-  // stored result settles session, lease and task.
-  action ingest(x: int, w: int, l: int, seqs: Set[int], results: Set[int], pay: Payload): bool = {
+  // worker `session_events` frame (design v0.md section 5, R2-U01; sessions.ts:71-119 at cd2e984 with its seq checks
+  // replaced; C-M006, C-M018, C-M046, C-M060, C-M065, C-M071). `batch` lists the items' event ids in batch order; the
+  // items whose ids are in `results` are of type result, all with payload status `pay`. Unknown session, or another
+  // worker or lease: refused. An id of the batch stored under another session (R2-U04, design v0.md section 5, `[D]`
+  // Ivan 2026-12-20): refused bad_frame, nothing stored. Every id of the batch already stored: pure replay, no write.
+  // Holder guard (its lease_expired refusal records the expiry, C7c); the session must be running. The items whose
+  // ids are not stored yet are stored in batch order, cut after the first result (`newItems`); an invalid terminal
+  // payload refuses the whole frame. A stored result settles session, lease and task.
+  action ingest(x: int, w: int, l: int, batch: List[int], results: Set[int], pay: Payload): bool = {
     val s = sessions.get(x)
-    val cur = s.lastEventSeq
-    val last = lastTaken(cur, seqs, results)
-    val term = last > cur and results.contains(last)
-    val rows = seqs.filter(k => k > cur and k <= last).map(k => {
-      sessionId: x, seq: k, isResult: results.contains(k), payload: if (results.contains(k)) pay else PNone,
-    })
+    val fresh = newItems(events, x, batch, results, pay)
+    val term = hasResult(fresh)
     val done = pay == PCompleted
     val req = { kind: KIngest, worker: w, task: NO_ID, lease: l, session: x }
     if (not(s.opened))
-      refuse(req, seqs, "no_such_session")
+      refuse(req, batch, "no_such_session")
     else if (s.workerId != w or s.leaseId != l)
-      refuse(req, seqs, "stale_lease:owner")
-    else if (not(seqs.exists(k => k > cur)))
-      refuse(req, seqs, "ack_replay")
+      refuse(req, batch, "stale_lease:owner")
+    else if (foreignId(events, x, batch))
+      refuse(req, batch, "bad_frame")
+    else if (fresh == [])
+      refuse(req, batch, "ack_replay")
     else if (holder(tasks, leases, now, s.taskId, w, l)) {
       if (s.status != SRunning)
-        refuse(req, seqs, "stale_lease:status")
+        refuse(req, batch, "stale_lease:status")
       else if (term and pay == PBad)
-        refuse(req, seqs, "bad_terminal")
+        refuse(req, batch, "bad_terminal")
       else if (term)
         commitR(
           tasks.setBy(s.taskId, k => { ...k, status: if (done) TDone else TFailed }),
           leases.setBy(l, k => { ...k, released: true, releaseReason: if (done) RCompleted else RFailed }),
-          sessions.set(x, { ...s, lastEventSeq: last, status: sessionStatusOf(pay), result: pay }),
-          events.union(rows),
+          sessions.set(x, { ...s, status: sessionStatusOf(pay), result: pay }),
+          events.concat(fresh),
           req,
-          seqs,
+          batch,
           "settled",
           Set(),
           Set(),
         )
       else
-        commitR(tasks, leases, sessions.set(x, { ...s, lastEventSeq: last }), events.union(rows), req, seqs,
-          if (last == cur) "gap" else "stored", Set(), Set())
+        commitR(tasks, leases, sessions, events.concat(fresh), req, batch, "stored", Set(), Set())
     }
     else if (expiredHolder(tasks, leases, now, s.taskId, w, l))
-      recordR(Set(l), req, seqs, "lease_expired", Set(), Set())
+      recordR(Set(l), req, batch, "lease_expired", Set(), Set())
     else
-      refuse(req, seqs, holderCheck(leases, now, s.taskId, w, l))
+      refuse(req, batch, holderCheck(leases, now, s.taskId, w, l))
   }
 
   // admin `task.cancel` (tasks.ts:153-175; C-M004, C-M016, C-M044): cancelled is a replay, done or failed refused
@@ -451,9 +468,9 @@ module model {
     val st = reportTask(tasks, leases, now, t)
     val req = { kind: KCancel, worker: NO_ID, task: t, lease: act, session: NO_ID }
     if (st == TCancelled)
-      refuse(req, Set(), "replay")
+      refuse(req, [], "replay")
     else if (st == TDone or st == TFailed)
-      recordR(deadOf(leases, now, t), req, Set(), "bad_state", Set(st), Set())
+      recordR(deadOf(leases, now, t), req, [], "bad_state", Set(st), Set())
     else
       commitR(
         tasks.set(t, { ...task, status: TCancelled }),
@@ -466,7 +483,7 @@ module model {
         }),
         events,
         req,
-        Set(),
+        [],
         if (own != Set()) "cancelled:lease" else "cancelled:nolease",
         Set(),
         Set(),
@@ -479,7 +496,7 @@ module model {
   action read(t: int): bool = {
     val act = activeLease(leases, t)
     val req = { kind: KRead, worker: NO_ID, task: t, lease: NO_ID, session: NO_ID }
-    recordR(deadOf(leases, now, t), req, Set(), "read", Set(reportTask(tasks, leases, now, t)),
+    recordR(deadOf(leases, now, t), req, [], "read", Set(reportTask(tasks, leases, now, t)),
       SESSION_IDS.filter(y => act != NO_ID and sessions.get(y).opened and sessions.get(y).leaseId == act)
         .map(y => reportSession(leases, sessions, now, y)))
   }
@@ -490,7 +507,7 @@ module model {
   action sweep: bool = {
     val dead = deadAt(leases, now)
     val req = { kind: KSweep, worker: NO_ID, task: NO_ID, lease: NO_ID, session: NO_ID }
-    recordR(dead, req, Set(), if (dead == Set()) "none" else "expired", Set(), Set())
+    recordR(dead, req, [], if (dead == Set()) "none" else "expired", Set(), Set())
   }
 
   // the control plane's clock steps to any value, back or forward (environment freedom; C-S015). Design intent (C8 as
@@ -519,7 +536,7 @@ module model {
       prevEvents' = events,
       prevNow' = now,
       lastReq' = { kind: KClock, worker: NO_ID, task: NO_ID, lease: NO_ID, session: NO_ID },
-      lastSeqs' = Set(),
+      lastBatch' = [],
       outcome' = if (c < now) "back" else if (c > now) "forward" else "same",
       replyTask' = Set(),
       replySess' = Set(),
@@ -531,22 +548,23 @@ module model {
   }
 
   // the legitimate idle step: nothing arrives, nothing changes
-  action idle: bool = refuse({ kind: KIdle, worker: NO_ID, task: NO_ID, lease: NO_ID, session: NO_ID }, Set(), "idle")
+  action idle: bool = refuse({ kind: KIdle, worker: NO_ID, task: NO_ID, lease: NO_ID, session: NO_ID }, [], "idle")
 
   action step = {
     nondet t = TASKS.oneOf()
     nondet w = WORKERS.oneOf()
     nondet l = LEASE_IDS.oneOf()
     nondet x = SESSION_IDS.oneOf()
-    nondet seqs = 1.to(MAX_SEQ).powerset().exclude(Set(Set())).oneOf()
-    nondet results = seqs.powerset().oneOf()
+    // a frame's batch: any nonempty list of event ids (repeats allowed), at most as long as EVENT_IDS is large
+    nondet batch = EVENT_IDS.allListsUpTo(EVENT_IDS.size()).filter(b => b != []).oneOf()
+    nondet results = EVENT_IDS.powerset().oneOf()
     nondet pay = PAYLOADS.oneOf()
     nondet c = 0.to(MAX_TIME).oneOf()
     any {
       claim(t, w),
       renew(t, w, l),
       openSession(x, t, w, l),
-      ingest(x, w, l, seqs, results, pay),
+      ingest(x, w, l, batch, results, pay),
       cancel(t),
       read(t),
       sweep,

@@ -1,0 +1,7 @@
+variant	targeted_invariant	lemma
+c12_gap	C12_StoredPrefix	inv_step
+c12_storesStoredId	C12_StoredPrefix	inv_step
+c13_ackOnSend	C13_DeleteOnlyStored	inv_step
+c13_stallDrops	C13_DeleteOnlyStored	inv_step
+c13_interruptLiveLease	C13_DeleteOnlyStored	inv_step
+c13_helloDeletesListed	C13_DeleteOnlyStored	inv_step

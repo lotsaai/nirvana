@@ -3,7 +3,7 @@ export type { CreateTaskInput } from "./tasks.ts";
 export { holder } from "./holder.ts";
 export { IMMEDIATE } from "./types.ts";
 export type { Clock, Db, Fail, FailReason, Ok, Tx } from "./types.ts";
-export { cursorsFor, getSession, ingestEvents, liveLeasesFor, openSession, readTranscript, sessionForTask } from "./sessions.ts";
+export { getSession, ingestEvents, liveLeasesFor, openSession, readTranscript, sessionForTask, storedFor } from "./sessions.ts";
 export type { InEvent } from "./sessions.ts";
 export { createControlServer, taskSpec } from "./server.ts";
 export type { ControlServer, ServerOptions } from "./server.ts";

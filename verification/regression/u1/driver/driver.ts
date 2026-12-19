@@ -1,4 +1,13 @@
 /**
+ * R4-U01 (seq-free code, ROLLBACK-S8-S2-seq.md): events carry worker-made UUID v7 ids; the model's EVENT_IDS map to
+ * one UUID each per trace (the same UUID whichever session a frame names, so an id reused across sessions reaches the
+ * code as such), `events` is the list of rows in storage order (rowid), `lastBatch` the frame's ids in batch order,
+ * sessions have no cursor. session_events' reply check: `ack` = the batch's ids (first occurrence order) stored for
+ * the session after the step, `inserted`, `settled`; and the hello_ok.stored read (storedFor) with the batch's ids as
+ * the worker's unacked ids = the ids of the batch stored for that session, for the worker that owns it, else nothing.
+ * zod is loaded from $S4_PACKAGES like the code, so the driver runs from any directory.
+ */
+/**
  * S4-U09 quint-connect driver: S4-U05's driver moved to the RA' code model (spec/model.qnt = S2-U17's code model,
  * spec/props.qnt, instance spec/rap_min.qnt). It replays ITF traces against the real nirvanad code: claim, renew,
  * cancel, sweep (packages/nirvanad/src/tasks.ts), openSession, ingestEvents (packages/nirvanad/src/sessions.ts) on a
@@ -31,9 +40,10 @@ import type { Database } from "bun:sqlite";
 import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { defineDriver, stateCheck } from "@firfi/quint-connect";
-import { z } from "../../../../packages/protocol/node_modules/zod";
+import type * as ZodMod from "../../../../packages/protocol/node_modules/zod";
 import type * as DbMod from "../../../../packages/db/src/index.ts";
 import type * as FramesMod from "../../../../packages/protocol/src/frames.ts";
+import type { Json } from "../../../../packages/protocol/src/json.ts";
 import type * as IdsMod from "../../../../packages/protocol/src/ids.ts";
 import type * as TasksMod from "../../../../packages/nirvanad/src/tasks.ts";
 import type * as SessionsMod from "../../../../packages/nirvanad/src/sessions.ts";
@@ -46,7 +56,8 @@ const { openControlDb }: typeof DbMod = await import(join(PKG, "db/src/index.ts"
 const { AdminFrame, WorkerFrame }: typeof FramesMod = await import(join(PKG, "protocol/src/frames.ts"));
 const { newId }: typeof IdsMod = await import(join(PKG, "protocol/src/ids.ts"));
 const { cancel, claim, createTask, renew, sweep }: typeof TasksMod = await import(join(PKG, "nirvanad/src/tasks.ts"));
-const { ingestEvents, openSession }: typeof SessionsMod = await import(join(PKG, "nirvanad/src/sessions.ts"));
+const { ingestEvents, openSession, storedFor }: typeof SessionsMod = await import(join(PKG, "nirvanad/src/sessions.ts"));
+const { z }: typeof ZodMod = await import(join(PKG, "protocol/node_modules/zod"));
 const { createControlServer }: typeof ServerMod = await import(join(PKG, "nirvanad/src/server.ts"));
 const { AdminClient }: typeof ClientMod = await import(join(PKG, "nirvanad/src/client.ts"));
 
@@ -56,6 +67,7 @@ export const TASKS: number[] = [1];
 const WORKERS = [1, 2];
 const SESSION_IDS = [1, 2];
 const LEASE_IDS = [1, 2, 3];
+const EVENT_IDS = [1, 2, 3];
 const UNKNOWN_TASK = -1;
 const TTL = 2; // leaseTtlMs (server.ts claim/renew)
 const MAX_ATTEMPTS = 2; // opts.maxAttempts (server.ts)
@@ -75,7 +87,7 @@ export const VARS = [
   "prevEvents",
   "prevNow",
   "lastReq",
-  "lastSeqs",
+  "lastBatch",
   "outcome",
   "replyTask",
   "replySess",
@@ -157,7 +169,7 @@ const MODEL_LABEL: Record<Kind, Record<string, string>> = {
     ack_replay: "ok:none",
     "stale_lease:status": "fail:stale_lease+detail",
     bad_terminal: "fail:bad_terminal",
-    gap: "ok:none",
+    bad_frame: "fail:bad_frame",
     stored: "ok:stored",
     settled: "ok:settled",
   },
@@ -180,7 +192,7 @@ export function modelLabel(kind: string, outcome: string): string {
   return label;
 }
 type Fail = { ok: false; reason: string; detail?: string };
-type CodeResult = Fail | ({ ok: true; replay?: boolean } & Record<string, unknown>);
+type CodeResult = Fail | { ok: true; replay?: boolean };
 function failLabel(f: Fail): string {
   if (f.reason === "stale_lease") return f.detail === undefined ? "fail:stale_lease" : "fail:stale_lease+detail";
   if (f.reason === "conflict") {
@@ -205,7 +217,7 @@ const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1
 
 // ---------------------------------------------------------------- the database and server of the current trace
 type Srv = { stop: (closeActive?: boolean) => Promise<void>; url: string };
-type Admin = { request: (f: { t: string; [k: string]: string | number | undefined }) => Promise<Record<string, unknown>>; close: () => void };
+type Admin = { request: (f: { t: string; [k: string]: string | number | undefined }) => Promise<{ [k: string]: Json }>; close: () => void };
 let current: { sqlite: Database; path: string; srv?: Srv; admin?: Admin } | null = null;
 export async function closeCurrent(): Promise<void> {
   if (!current) return;
@@ -220,6 +232,7 @@ export async function closeCurrent(): Promise<void> {
 // ---------------------------------------------------------------- picks (decoded from transformITFValue output)
 const Int = z.bigint();
 const IntSet = z.set(z.bigint());
+const IntList = z.array(z.bigint());
 const Bool = z.boolean();
 const Pay = z.object({ tag: z.enum(["PCompleted", "PFailed", "PAborted", "PBad"]), value: z.tuple([]) });
 
@@ -256,10 +269,32 @@ const payloadOf = (json: string | null): string => {
 };
 
 type TaskRow = { id: string; status: string; attempts: number };
-type LeaseRow = { id: string; task_id: string; worker_id: string; expires_at: number; released_at: number | null; release_reason: string | null };
-type SessionRow = { id: string; task_id: string; lease_id: string; worker_id: string; status: string; last_event_seq: number; result: string | null };
-type EventRow = { session_id: string; seq: number; type: string; payload: string };
-type LeaseObs = { created: boolean; taskId: Plain; workerId: Plain; expiresAt: number; released: boolean; releaseReason: string; attempt: Plain };
+type LeaseRow = {
+  id: string;
+  task_id: string;
+  worker_id: string;
+  expires_at: number;
+  released_at: number | null;
+  release_reason: string | null;
+};
+type SessionRow = {
+  id: string;
+  task_id: string;
+  lease_id: string;
+  worker_id: string;
+  status: string;
+  result: string | null;
+};
+type EventRow = { id: string; session_id: string; type: string; payload: string };
+type LeaseObs = {
+  created: boolean;
+  taskId: Plain;
+  workerId: Plain;
+  expiresAt: number;
+  released: boolean;
+  releaseReason: string;
+  attempt: Plain;
+};
 type SessionObs = { opened: boolean; leaseId: Plain };
 
 export const driver = defineDriver(
@@ -268,7 +303,7 @@ export const driver = defineDriver(
     env_claim: { t: Int, w: Int, admit: Bool, id: Int },
     env_renew: { t: Int, w: Int, l: Int },
     env_sessionOpen: { x: Int, t: Int, w: Int, l: Int, runnerOk: Bool },
-    env_sessionEvents: { x: Int, w: Int, l: Int, seqs: IntSet, results: IntSet, pay: Pay },
+    env_sessionEvents: { x: Int, w: Int, l: Int, batch: IntList, results: IntSet, pay: Pay },
     env_adminCancel: { t: Int },
     env_read: { t: Int },
     env_sweepTick: {},
@@ -292,6 +327,7 @@ export const driver = defineDriver(
     const workerUuid = new Map<number, string>(WORKERS.map((w) => [w, newId()]));
     const sessionUuid = new Map<number, string>(SESSION_IDS.map((x) => [x, newId()]));
     const leaseUuid = new Map<number, string>(LEASE_IDS.map((l) => [l, newId()]));
+    const eventUuid = new Map<number, string>(EVENT_IDS.map((e) => [e, newId()]));
     const attemptOf = new Map<string, number>(); // lease uuid -> tasks.attempts read right after its claim committed
     const back = (m: Map<number, string>) => new Map([...m].map(([k, v]) => [v, k]));
     const id = (m: Map<number, string>, k: bigint): string => {
@@ -304,6 +340,7 @@ export const driver = defineDriver(
     type Tables = { tasks: Map<Plain, Plain>; leases: Map<Plain, Plain>; sessions: Map<Plain, Plain>; events: Plain };
     const observe = (): Tables => {
       const tBack = back(taskUuid);
+      const eBack = back(eventUuid);
       const wBack = back(workerUuid);
       const sBack = back(sessionUuid);
       const lBack = back(leaseUuid);
@@ -339,9 +376,7 @@ export const driver = defineDriver(
       }
       for (const r of leaseRows) if (!lBack.has(r.id)) leases.set(`UNMAPPED(${r.id})`, r.task_id);
 
-      const sessionRows = sqlite
-        .query<SessionRow, []>("SELECT id, task_id, lease_id, worker_id, status, last_event_seq, result FROM sessions")
-        .all();
+      const sessionRows = sqlite.query<SessionRow, []>("SELECT id, task_id, lease_id, worker_id, status, result FROM sessions").all();
       const bySession = new Map(sessionRows.map((r) => [r.id, r]));
       const sessions = new Map<Plain, Plain>();
       for (const x of SESSION_IDS) {
@@ -349,29 +384,27 @@ export const driver = defineDriver(
         sessions.set(
           x,
           r === undefined
-            ? { opened: false, taskId: 0, leaseId: 0, workerId: 0, status: "SRunning", lastEventSeq: 0, result: "PNone" }
+            ? { opened: false, taskId: 0, leaseId: 0, workerId: 0, status: "SRunning", result: "PNone" }
             : {
                 opened: true,
                 taskId: ref(tBack, r.task_id),
                 leaseId: ref(lBack, r.lease_id),
                 workerId: ref(wBack, r.worker_id),
                 status: enumOf(SESSION_STATUS, r.status, "NULL"),
-                lastEventSeq: r.last_event_seq,
                 result: payloadOf(r.result),
               },
         );
       }
       for (const r of sessionRows) if (!sBack.has(r.id)) sessions.set(`UNMAPPED(${r.id})`, r.task_id);
 
-      const eventRows = sqlite.query<EventRow, []>("SELECT session_id, seq, type, payload FROM events").all();
-      const events = new Set<Plain>(
-        eventRows.map((r) => ({
-          sessionId: ref(sBack, r.session_id),
-          seq: r.seq,
-          isResult: r.type === "result",
-          payload: r.type === "result" ? payloadOf(r.payload) : "PNone",
-        })),
-      );
+      // storage order: rowid (readTranscript, sessions.ts, orders a session's events by rowid)
+      const eventRows = sqlite.query<EventRow, []>("SELECT id, session_id, type, payload FROM events ORDER BY rowid").all();
+      const events: Plain = eventRows.map((r) => ({
+        id: ref(eBack, r.id),
+        sessionId: ref(sBack, r.session_id),
+        isResult: r.type === "result",
+        payload: r.type === "result" ? payloadOf(r.payload) : "PNone",
+      }));
       return { tasks, leases, sessions, events };
     };
     const leaseObs = (t: Tables, l: number) => t.leases.get(l) as LeaseObs;
@@ -395,7 +428,7 @@ export const driver = defineDriver(
     let prev: Tables = observe();
     let prevNow = 0;
     let lastReq = req("KInit", 0, 0, 0, 0);
-    let lastSeqs: Plain = new Set<Plain>();
+    let lastBatch: Plain = [];
     let outcome = "init";
     let replyTask = new Set<Plain>();
     let replySess = new Set<Plain>();
@@ -411,35 +444,36 @@ export const driver = defineDriver(
       const r = lastReq;
       if (r.kind === "KClock") return; // env_clock keeps the history unchanged
       const ended = new Set(shownExp);
-      if (outcome === "fail:lease_expired" && ["KRenew", "KOpen", "KIngest"].includes(r.kind) && LEASE_IDS.includes(r.lease)) ended.add(r.lease);
+      if (outcome === "fail:lease_expired" && ["KRenew", "KOpen", "KIngest"].includes(r.kind) && LEASE_IDS.includes(r.lease))
+        ended.add(r.lease);
       const shows =
         (r.kind === "KClaim" && (outcome === "fail:lease_expired" || outcome === "ok")) ||
         (replyTask.size > 0 && !replyTask.has("TLeased") && !replyTask.has("TRunning"));
-      if (shows && TASKS.includes(r.task) && ["KClaim", "KCancel", "KRead"].includes(r.kind)) for (const l of activeOf(prev, r.task)) ended.add(l);
+      if (shows && TASKS.includes(r.task) && ["KClaim", "KCancel", "KRead"].includes(r.kind))
+        for (const l of activeOf(prev, r.task)) ended.add(l);
       shownExp = ended;
       const failed = new Set(shownFail);
       if (TASKS.includes(r.task) && replyTask.size === 1 && replyTask.has("TFailed")) failed.add(r.task);
       shownFail = failed;
     };
-    const begin = (name: string, r: ReturnType<typeof req>, seqs: Plain) => {
+    const begin = (name: string, r: ReturnType<typeof req>, batch: Plain) => {
       counters.steps++;
       bump(counters.actions, name);
       prev = observe();
       prevNow = clock;
       lastReq = r;
-      lastSeqs = seqs;
+      lastBatch = batch;
       replyTask = new Set();
       replySess = new Set();
     };
-    // a thrown transaction rolled back (server.ts handler catch); no model outcome has this label
-    const thrown = (e: unknown) => `throw:${e instanceof Error ? e.message : String(e)}`;
+    // a thrown transaction rolled back (server.ts handler catch); no model outcome has this label: `throw:<message>`
     // every action: snapshot the tables and the clock first (prev*), then dispatch
-    const step = (name: string, r: ReturnType<typeof req>, seqs: Plain, run: () => string) => {
-      begin(name, r, seqs);
+    const step = (name: string, r: ReturnType<typeof req>, batch: Plain, run: () => string) => {
+      begin(name, r, batch);
       try {
         outcome = run();
       } catch (e) {
-        outcome = thrown(e);
+        outcome = `throw:${e instanceof Error ? e.message : String(e)}`;
       }
       record();
     };
@@ -450,7 +484,9 @@ export const driver = defineDriver(
     // worker hello (server.ts hello) or socket close: the environment's admission choice
     const hello = (w: string, admit: boolean) =>
       sqlite
-        .query("UPDATE workers SET tags = '[]', runners = '[\"claude\"]', capacity = '{\"slots\":1024}', status = ?, last_seen_at = ? WHERE id = ?")
+        .query(
+          "UPDATE workers SET tags = '[]', runners = '[\"claude\"]', capacity = '{\"slots\":1024}', status = ?, last_seen_at = ? WHERE id = ?",
+        )
         .run(admit ? "online" : "offline", clock, w);
     // the real control server on this trace's database, started at the trace's first read. Its constructor marks
     // every worker offline (server.ts, after the bind); every claim sets its worker's presence first (hello), so that
@@ -468,7 +504,7 @@ export const driver = defineDriver(
         log: () => {},
       });
       mine.srv = srv;
-      const admin = (await AdminClient.connect(srv.url, ADMIN_TOKEN)) as unknown as Admin;
+      const admin = (await AdminClient.connect(srv.url, ADMIN_TOKEN)) as object as Admin;
       mine.admin = admin;
       return admin;
     };
@@ -480,7 +516,9 @@ export const driver = defineDriver(
         // worker.add for each worker of the instance, then createTask (the model's init)
         for (const w of workerUuid.values()) {
           sqlite
-            .query("INSERT INTO workers (id, host, tags, runners, capacity, token_hash, status) VALUES (?, 'localhost', '[]', '[\"claude\"]', '{\"slots\":1024}', ?, 'offline')")
+            .query(
+              "INSERT INTO workers (id, host, tags, runners, capacity, token_hash, status) VALUES (?, 'localhost', '[]', '[\"claude\"]', '{\"slots\":1024}', ?, 'offline')",
+            )
             .run(w, newId());
         }
         for (const t of TASKS) {
@@ -490,12 +528,12 @@ export const driver = defineDriver(
         prev = observe();
         prevNow = clock;
         lastReq = req("KInit", 0, 0, 0, 0);
-        lastSeqs = new Set<Plain>();
+        lastBatch = [];
         outcome = "init";
       },
 
       env_claim: ({ t, w, admit, id: newLease }) =>
-        step("env_claim", req("KClaim", w, t, 0, 0), new Set<Plain>(), () => {
+        step("env_claim", req("KClaim", w, t, 0, 0), [], () => {
           const f = WorkerFrame.parse({ t: "claim", rid: newId(), task_id: id(taskUuid, t) });
           if (f.t !== "claim") throw new Error("frame");
           const workerId = id(workerUuid, w);
@@ -511,7 +549,9 @@ export const driver = defineDriver(
           } else bump(counters.reach, "claim replay");
           // lease_id / expires_at: the task's one unreleased lease and its expiresAt after the step
           const live = sqlite
-            .query<{ id: string; expires_at: number }, [string]>("SELECT id, expires_at FROM leases WHERE task_id = ? AND released_at IS NULL")
+            .query<{ id: string; expires_at: number }, [string]>(
+              "SELECT id, expires_at FROM leases WHERE task_id = ? AND released_at IS NULL",
+            )
             .all(f.task_id);
           const bad: string[] = [];
           if (live.length !== 1 || live[0]?.id !== r.leaseId) bad.push("lease_id");
@@ -520,14 +560,22 @@ export const driver = defineDriver(
         }),
 
       env_renew: ({ t, w, l }) =>
-        step("env_renew", req("KRenew", w, t, l, 0), new Set<Plain>(), () => {
+        step("env_renew", req("KRenew", w, t, l, 0), [], () => {
           const f = WorkerFrame.parse({ t: "lease_renew", rid: newId(), task_id: id(taskUuid, t), lease_id: id(leaseUuid, l) });
           if (f.t !== "lease_renew") throw new Error("frame");
           const afterBack = outcome === "clock:back";
-          const r = renew(db, { taskId: f.task_id, workerId: id(workerUuid, w), leaseId: f.lease_id, ttlMs: TTL, now, maxAttempts: MAX_ATTEMPTS });
+          const r = renew(db, {
+            taskId: f.task_id,
+            workerId: id(workerUuid, w),
+            leaseId: f.lease_id,
+            ttlMs: TTL,
+            now,
+            maxAttempts: MAX_ATTEMPTS,
+          });
           if (!r.ok) {
             if (r.reason === "lease_expired") bump(counters.reach, "renew lease_expired");
-            if (afterBack && r.reason === "stale_lease" && r.detail === "expired") bump(counters.reach, "renew after clock back stays refused");
+            if (afterBack && r.reason === "stale_lease" && r.detail === "expired")
+              bump(counters.reach, "renew after clock back stays refused");
             return failLabel(r);
           }
           // expires_at: leases[l].expiresAt after the step
@@ -537,7 +585,7 @@ export const driver = defineDriver(
         }),
 
       env_sessionOpen: ({ x, t, w, l, runnerOk }) =>
-        step("env_sessionOpen", req("KOpen", w, t, l, x), new Set<Plain>(), () => {
+        step("env_sessionOpen", req("KOpen", w, t, l, x), [], () => {
           // the task's runner is `any` and the worker advertises claude only: claude passes, pi fails the runner check
           const f = WorkerFrame.parse({
             t: "session_open",
@@ -563,44 +611,58 @@ export const driver = defineDriver(
           );
         }),
 
-      env_sessionEvents: ({ x, w, l, seqs, results, pay }) =>
-        step("env_sessionEvents", req("KIngest", w, 0, l, x), new Set<Plain>([...seqs].map(Number)), () => {
-          const items = [...seqs]
+      env_sessionEvents: ({ x, w, l, batch, results, pay }) =>
+        step("env_sessionEvents", req("KIngest", w, 0, l, x), batch.map(Number), () => {
+          const items = batch
             .map(Number)
-            .sort((a, b) => a - b)
-            .map((seq) =>
-              results.has(BigInt(seq))
-                ? { seq, ts: `t${seq}`, type: "result", payload: { status: PAY_STATUS[pay.tag] ?? "bogus" } }
-                : { seq, ts: `t${seq}`, type: "message", payload: { n: seq } },
+            .map((e) =>
+              results.has(BigInt(e))
+                ? { id: id(eventUuid, BigInt(e)), ts: `t${e}`, type: "result", payload: { status: PAY_STATUS[pay.tag] ?? "bogus" } }
+                : { id: id(eventUuid, BigInt(e)), ts: `t${e}`, type: "message", payload: { n: e } },
             );
           const f = WorkerFrame.parse({ t: "session_events", session_id: id(sessionUuid, x), lease_id: id(leaseUuid, l), events: items });
           if (f.t !== "session_events") throw new Error("frame");
-          const count = sqlite.query<{ n: number }, [string]>("SELECT count(*) AS n FROM events WHERE session_id = ?");
-          const before = count.get(f.session_id)?.n ?? 0;
+          const workerId = id(workerUuid, w);
+          const batchIds = [...new Set(f.events.map((e) => e.id))];
+          const storedQ = sqlite.query<{ id: string }, [string]>("SELECT id FROM events WHERE session_id = ?");
+          const before = new Set(storedQ.all(f.session_id).map((r) => r.id));
           const r = ingestEvents(db, {
             sessionId: f.session_id,
-            workerId: id(workerUuid, w),
+            workerId,
             leaseId: f.lease_id,
             events: f.events,
             now,
             maxAttempts: MAX_ATTEMPTS,
           });
-          if (!r.ok) return failLabel(r);
+          if (!r.ok) {
+            if (r.reason === "bad_frame") bump(counters.reach, "ingest refuses a foreign id (bad_frame)");
+            return failLabel(r);
+          }
           const label = r.settled !== undefined ? "ok:settled" : r.inserted > 0 ? "ok:stored" : "ok:none";
           bump(counters.reach, `ack ${label}`);
-          // ack = sessions[x].lastEventSeq, inserted = x's new events, settled = sessions[x].status, after the step
+          if (r.inserted > 0 && batchIds.some((i) => before.has(i))) bump(counters.reach, "ingest skips a stored id");
+          // ack = the batch's ids stored for the session after the step (batch order), inserted = the session's new
+          // rows, settled = sessions[x].status, after the step
+          const after = new Set(storedQ.all(f.session_id).map((r) => r.id));
           const s = sqlite
-            .query<{ last_event_seq: number; status: string }, [string]>("SELECT last_event_seq, status FROM sessions WHERE id = ?")
+            .query<{ status: string; worker_id: string }, [string]>("SELECT status, worker_id FROM sessions WHERE id = ?")
             .get(f.session_id);
+          const stored = batchIds.filter((i) => after.has(i));
           const bad: string[] = [];
-          if (s?.last_event_seq !== r.ack) bad.push("ack");
-          if ((count.get(f.session_id)?.n ?? 0) - before !== r.inserted) bad.push("inserted");
+          if (stable(r.ack) !== stable(stored)) bad.push("ack");
+          if (after.size - before.size !== r.inserted) bad.push("inserted");
           if (r.settled !== undefined && r.settled !== s?.status) bad.push("settled");
+          // hello_ok.stored (server.ts hello -> storedFor) for this worker, the batch's ids as its unacked ids
+          const hs = storedFor(db, { workerId, sessions: [{ session_id: f.session_id, unacked: batchIds }] });
+          const got = Object.fromEntries(Object.entries(hs).map(([k, v]) => [k, [...v].sort()]));
+          const want = s?.worker_id === workerId ? { [f.session_id]: [...stored].sort() } : {};
+          if (stable(got) !== stable(want)) bad.push("hello_ok.stored");
+          else if (stored.length > 0 && s?.worker_id === workerId) bump(counters.reach, "hello_ok.stored names a stored id");
           return label + bad.map((b) => `!reply:${b}`).join("");
         }),
 
       env_adminCancel: ({ t }) =>
-        step("env_adminCancel", req("KCancel", 0, t, 0, 0), new Set<Plain>(), () => {
+        step("env_adminCancel", req("KCancel", 0, t, 0, 0), [], () => {
           const f = AdminFrame.parse({ t: "task.cancel", rid: newId(), task_id: id(taskUuid, t) });
           if (f.t !== "task.cancel") throw new Error("frame");
           const r = cancel(db, { taskId: f.task_id, now, maxAttempts: MAX_ATTEMPTS });
@@ -611,7 +673,7 @@ export const driver = defineDriver(
       // admin task.get through the real server: its reply's task status, and its session's status when that session
       // is the one of the task's active lease before the read (the model's replySess); OBSERVED.tsv
       env_read: async ({ t }) => {
-        begin("env_read", req("KRead", 0, t, 0, 0), new Set<Plain>());
+        begin("env_read", req("KRead", 0, t, 0, 0), []);
         try {
           if (TASKS.includes(Number(t)) && deadOf(prev, Number(t)).length) bump(counters.reach, "read sees a dead lease");
           const f = AdminFrame.parse({ t: "task.get", rid: newId(), task_id: id(taskUuid, t) });
@@ -632,13 +694,13 @@ export const driver = defineDriver(
             outcome = "ok";
           }
         } catch (e) {
-          outcome = thrown(e);
+          outcome = `throw:${e instanceof Error ? e.message : String(e)}`;
         }
         record();
       },
 
       env_sweepTick: () =>
-        step("env_sweepTick", req("KSweep", 0, 0, 0, 0), new Set<Plain>(), () => {
+        step("env_sweepTick", req("KSweep", 0, 0, 0, 0), [], () => {
           // the tasks of the leases this sweep may expire, read before it runs
           const due = sqlite
             .query<{ task_id: string }, [number]>("SELECT DISTINCT task_id FROM leases WHERE released_at IS NULL AND expires_at <= ?")
@@ -657,14 +719,14 @@ export const driver = defineDriver(
         }),
 
       env_clock: ({ c }) =>
-        step("env_clock", req("KClock", 0, 0, 0, 0), new Set<Plain>(), () => {
+        step("env_clock", req("KClock", 0, 0, 0, 0), [], () => {
           const next = Number(c);
           const label = next < clock ? "clock:back" : next > clock ? "clock:forward" : "clock:same";
           clock = next; // Date.now as the code reads it (types.ts readClock); no code runs
           return label;
         }),
 
-      idle: () => step("idle", req("KIdle", 0, 0, 0, 0), new Set<Plain>(), () => "idle"),
+      idle: () => step("idle", req("KIdle", 0, 0, 0, 0), [], () => "idle"),
 
       getState: (): State => {
         const cur = observe();
@@ -680,7 +742,7 @@ export const driver = defineDriver(
           prevEvents: prev.events,
           prevNow,
           lastReq,
-          lastSeqs,
+          lastBatch,
           outcome,
           replyTask,
           replySess,

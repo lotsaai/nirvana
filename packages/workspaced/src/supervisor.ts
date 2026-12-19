@@ -115,7 +115,7 @@ export function createSupervisor(o: SupervisorOptions) {
   /** The row if the session can still change: not final and no result queued. */
   const open = (id: string): SessionRow | null => {
     const r = store.get(id);
-    return r && !isFinal(r.state) && r.terminalSeq === null ? r : null;
+    return r && !isFinal(r.state) && !r.resultQueued ? r : null;
   };
 
   // ---- the process group
@@ -356,7 +356,7 @@ export function createSupervisor(o: SupervisorOptions) {
   /**
    * The plan's order. 1. drain every complete log line; 2. read result.json (absent: failed); 3. quiesce the group,
    * not quiescent: failed and the workspace is left alone; 4. a completed result with a workspace is checkpointed first
-   * (an error makes it failed); 5. enqueue the result with `terminal_seq`, the state and the cleared pgid in one
+   * (an error makes it failed); 5. enqueue the result with `result_queued`, the state and the cleared pgid in one
    * transaction. `given` replaces step 2 (nothing ran, or the child never published).
    */
   async function settle(start: SessionRow, given?: Failed): Promise<void> {
@@ -423,7 +423,7 @@ export function createSupervisor(o: SupervisorOptions) {
     /**
      * Daemon start: every non-final session goes through its row of the recovery table; a final session that still
      * has a recorded group (the daemon died between interrupting it and killing it) gets its group ended.
-     * `claimed`, `preparing`, `spawning` and `running` are driven on; `settled` is the transport's (drain, cursor).
+     * `claimed`, `preparing`, `spawning` and `running` are driven on; `settled` is the transport's (drain, acks).
      */
     async recover(): Promise<void> {
       const marked = markedProcesses(); // one scan: what a dead session left behind, whatever group or session it is in

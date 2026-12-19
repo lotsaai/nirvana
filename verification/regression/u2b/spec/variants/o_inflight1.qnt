@@ -5,59 +5,77 @@
 // lease-loss interrupt deleted and whether the lease had been lost by then (C13 read-back); the observable cpStatus
 // is gone (C17's stored-result branch dropped). No transition of the code changed.
 //
+// R2-U03 (rollback ticket ROLLBACK-S8-S2-seq.md; design docs/design/v0.md sections 3-5, `[D]` Ivan, 2026-12-20):
+// there is no integer sequence number. Every item carries a UUID v7 event id made where the event is made; the
+// model draws event ids from the abstract finite set EVENT_IDS and compares them only with `==` and set or list
+// membership. The worker's outbox is a list in emit order; control.db's events a list in arrival order. The worker
+// sends unacknowledged items in outbox order on its one connection and, after a reconnect, resends every
+// unacknowledged item in that order; the control plane skips ids it already has, appends the rest in batch order,
+// cuts the batch after its result and stores nothing after a stored result; the ack names the stored ids and the
+// worker deletes exactly those. `hello` lists each session's unacknowledged ids and `hello_ok.stored` returns which
+// of them are stored; the worker deletes exactly those, and a queued result among them closes the session (owner's
+// option 2). The terminal item is identified by type `result`. Removed: lastSeq, terminalSeq, ackedSeq, the
+// control plane's cursor and hello_ok's cursors, the ghost lostAckMax (now the ids of lost acks), MAX_SEQ.
+// Two environment changes, each forced by dropping the cursor and each an owner question (QUESTIONS.md): a lost
+// worker frame ends its connection (env_lose no longer drops one frame from a live connection), and the control
+// plane's lease_expired refusal of session_events records the expiry (U1 C7c), so that lease cannot come back.
+//
 // Actors: the worker daemon (engine_* actions: its own steps), the control plane (cp_* actions: the code's
 // handlers, the environment this unit's promises must survive; their fairness is the named control
-// `deliveryFair`), and faults (env_* actions: disconnects, lost or repeated frames and replies, daemon crashes,
-// lease loss and clock steps; no fairness, finite budget).
+// `deliveryFair`), and faults (env_* actions: disconnects, lost or repeated replies, repeated frames, daemon
+// crashes, lease loss and clock steps; no fairness, finite budget).
 // Atomicity: one SQLite transaction is one action; sending a frame, the control plane's handling of it and the
 // worker's handling of the reply are separate actions. Frames on one connection are delivered in order
 // (W-S010, C-S009); a disconnect drops every frame of the connection still in flight.
 module model {
   // ---- constants, fixed by the instance modules
   const SESSIONS: Set[int]      // sessions this worker holds; each opened at the control plane (see NOTES)
-  const MAX_SEQ: int            // registered bound: items a session enqueues (U2a's enqueues)
+  const EVENT_IDS: Set[int]     // event ids (UUID v7, made where the event is made); compared with == only
   const PAYLOADS: Set[int]      // abstract payload values
   const BATCH: int              // maxBatchEvents (transport.ts:38)
   const MAX_INFLIGHT: int       // maxInFlight (transport.ts:40)
   const CHAN_CAP: int           // registered bound: frames in flight on one connection, both directions
   const DISCONNECTS: int        // environment budget: socket closes (either side, nirvanad restart included)
   const CRASHES: int            // environment budget: daemon crashes
-  const LOSSES: int             // environment budget: lost or repeated frames and replies
+  const LOSSES: int             // environment budget: lost or repeated replies, repeated frames
   const LEASE_EVENTS: int       // environment budget: expiry, backward clock step, sweep, cancel
 
   // ---- types
-  type Item = { seq: int, typ: str, pay: int }
-  // worker.db sessions row: state running (claimed..running), settled, closed, interrupted; terminalSeq 0 is null
-  type WSess = { state: str, lastSeq: int, terminalSeq: int, ackedSeq: int }
-  type Pump = { sent: int, acked: int }
-  // worker -> control plane: "hello" | "events"
-  type Frame = { tag: str, s: int, items: List[Item] }
-  // control plane -> worker: "hello_ok" | "ack" | "nack" | "cancel"
-  type Reply = { tag: str, s: int, seq: int, reason: str, cursors: int -> int, live: Set[int] }
+  type Item = { id: int, typ: str, pay: int }
+  // worker.db sessions row: state running (claimed..running, no result queued), settled (result queued), closed,
+  // interrupted
+  type WSess = { state: str }
+  // the pump of a session on the current connection: ids sent and not acknowledged since
+  type Pump = { sent: Set[int] }
+  // worker -> control plane: "hello" (unacked: each session's unacknowledged ids) | "events"
+  type Frame = { tag: str, s: int, items: List[Item], unacked: int -> Set[int] }
+  // control plane -> worker: "hello_ok" (stored, live) | "ack" (ids) | "nack" | "cancel"
+  type Reply = { tag: str, s: int, ids: Set[int], reason: str, stored: int -> Set[int], live: Set[int] }
   // connection phase: down | hello (hello sent) | sync (hello_ok being applied) | ready
-  type Conn = { phase: str, cursors: int -> int, live: Set[int], todo: Set[int] }
+  type Conn = { phase: str, stored: int -> Set[int], live: Set[int], todo: Set[int] }
   type WorkerDb = { sess: int -> WSess, outbox: int -> List[Item] }
   type Daemon = { up: bool, conn: Conn, pumps: int -> Pump, blocked: Set[int], reconciled: Set[int] }
   type Net = { toCp: List[Frame], toW: List[Reply] }
-  // control.db: sessions.lastEventSeq, events rows, sessions.status, lease of the session
-  // lease: live | expired (unreleased, past expiresAt) | swept | cancelled | settled (released by the result)
-  type ControlDb = { cursor: int -> int, events: int -> List[Item], status: int -> str, lease: int -> str }
+  // control.db: events rows (arrival order), sessions.status, lease of the session
+  // lease: live | expired (unreleased, past expiresAt) | swept (released expired) | cancelled | settled (released
+  // by the result)
+  type ControlDb = { events: int -> List[Item], status: int -> str, lease: int -> str }
   type Budget = { disc: int, crash: int, loss: int, lease: int }
   // ghosts: no code state holds them
   type Ghost = {
     enqueued: int -> List[Item],     // every item ever inserted into the outbox (outbox.ts:133), in order
     leaseLostEver: int -> bool,      // the control plane's lease was once not live (expired or released, not by the result)
-    lostAckMax: int -> int,          // highest seq of an ack reply lost in transit
+    lostAcked: int -> Set[int],      // ids named by an ack reply lost in transit
     resentAfterLostAck: int -> bool, // the control plane received an already stored item after its ack was lost
     connections: int,                // connections opened
     cancelRecv: int -> bool,         // the worker handled a cancel frame for the session (transport.ts:471-474)
     sentAfterCancel: int -> bool,    // a session_events frame of the session was sent after that
     // the worker processed a control-plane message saying the lease is gone while the session's result was not
-    // stored: a hello_ok without the lease and with its cursor below terminalSeq, or any lease-loss message
+    // stored: a hello_ok without the lease whose stored ids leave the session unclosed, or any lease-loss message
     // (cancel, nack, failed renew, hello_ok without the lease) for a session with no result queued
     notStoredConfirmed: int -> bool,
     // the lease-loss interrupt (leaseLost, transport.ts:164-178 with 180-183; hello_ok without the lease,
-    // transport.ts:282-291): seqs of the outbox rows it deleted, and whether the control plane's lease had been
+    // transport.ts:282-291): ids of the outbox rows it deleted, and whether the control plane's lease had been
     // lost (leaseLostEver) when it ran
     interruptDropped: int -> Set[int],
     interruptAfterLoss: int -> bool,
@@ -89,58 +107,59 @@ module model {
 
   // ---- functional layer
   pure val FINAL: Set[str] = Set("closed", "interrupted")
-  pure val DOWN: Conn = { phase: "down", cursors: Map(), live: Set(), todo: Set() }
+  pure val DOWN: Conn = { phase: "down", stored: Map(), live: Set(), todo: Set() }
   pure val NO_NET: Net = { toCp: List(), toW: List() }
   pure def isFinal(ws: WSess): bool = FINAL.contains(ws.state)
-  pure def max(a: int, b: int): int = if (a > b) a else b
   pure def min(a: int, b: int): int = if (a < b) a else b
-  pure def ackReply(s: int, seq: int): Reply = { tag: "ack", s: s, seq: seq, reason: "", cursors: Map(), live: Set() }
-  pure def nackReply(s: int, reason: str): Reply = { tag: "nack", s: s, seq: 0, reason: reason, cursors: Map(), live: Set() }
-  pure def cancelReply(s: int): Reply = { tag: "cancel", s: s, seq: 0, reason: "", cursors: Map(), live: Set() }
+  pure def ackReply(s: int, ids: Set[int]): Reply =
+    { tag: "ack", s: s, ids: ids, reason: "", stored: Map(), live: Set() }
+  pure def nackReply(s: int, reason: str): Reply =
+    { tag: "nack", s: s, ids: Set(), reason: reason, stored: Map(), live: Set() }
+  pure def cancelReply(s: int): Reply = { tag: "cancel", s: s, ids: Set(), reason: "", stored: Map(), live: Set() }
 
-  // highest seq of an ack for `s` among replies dropped from `replies`
-  pure def droppedAckMax(replies: List[Reply], s: int, old: int): int =
-    replies.foldl(old, (m, r) => if (r.tag == "ack" and r.s == s and r.seq > m) r.seq else m)
+  // the ids of a list of items
+  pure def idsOf(l: List[Item]): Set[int] = l.foldl(Set(), (acc, i) => acc.union(Set(i.id)))
+  // some item of `l` carries id `x`
+  pure def hasId(l: List[Item], x: int): bool = l.select(i => i.id == x).length() > 0
+  pure def hasResult(items: List[Item]): bool = items.select(i => i.typ == "result").length() > 0
+
+  // the ids named by the ack replies for `s` among `replies`
+  pure def droppedAckIds(replies: List[Reply], s: int, old: Set[int]): Set[int] =
+    replies.foldl(old, (m, r) => if (r.tag == "ack" and r.s == s) m.union(r.ids) else m)
   pure def recordLostAcks(gh: Ghost, replies: List[Reply]): Ghost =
-    { ...gh, lostAckMax: gh.lostAckMax.keys().mapBy(s => droppedAckMax(replies, s, gh.lostAckMax.get(s))) }
+    { ...gh, lostAcked: gh.lostAcked.keys().mapBy(s => droppedAckIds(replies, s, gh.lostAcked.get(s))) }
   pure def confirmIf(gh: Ghost, s: int, c: bool): Ghost =
     if (c) { ...gh, notStoredConfirmed: gh.notStoredConfirmed.set(s, true) } else gh
   // the lease-loss interrupt of `s` deletes the rows `ob`
   pure def recordLossInterrupt(gh: Ghost, s: int, ob: List[Item]): Ghost =
-    { ...gh, interruptDropped: gh.interruptDropped.set(s, ob.foldl(Set(), (acc, i) => acc.union(Set(i.seq)))),
+    { ...gh, interruptDropped: gh.interruptDropped.set(s, idsOf(ob)),
              interruptAfterLoss: gh.interruptAfterLoss.set(s, gh.leaseLostEver.get(s)) }
 
-  // outbox.ack (outbox.ts:166-185): rows <= seq deleted and ackedSeq set; covering terminalSeq closes the row
-  pure def ackSess(ws: WSess, seq: int): WSess =
-    if (seq <= ws.ackedSeq) ws
-    else {
-      ...ws,
-      ackedSeq: seq,
-      state: if (ws.terminalSeq != 0 and seq >= ws.terminalSeq and not(isFinal(ws))) "closed" else ws.state,
-    }
-  pure def ackOutbox(ob: List[Item], ws: WSess, seq: int): List[Item] =
-    if (seq <= ws.ackedSeq) ob else ob.select(i => i.seq > seq)
+  // the worker deletes exactly the outbox rows whose ids are in `ids`; a queued result among them closes the row
+  pure def ackSess(ws: WSess, ob: List[Item], ids: Set[int]): WSess =
+    if (not(isFinal(ws)) and ob.select(i => ids.contains(i.id) and i.typ == "result").length() > 0)
+      { ...ws, state: "closed" }
+    else ws
+  pure def ackOutbox(ob: List[Item], ids: Set[int]): List[Item] = ob.select(i => not(ids.contains(i.id)))
 
-  // ingestEvents (sessions.ts:87-95): the contiguous prefix after the cursor, cut after the first result
-  pure def takeContig(items: List[Item], cur: int): List[Item] =
-    items.foldl({ out: List(), want: cur + 1, stop: false }, (acc, e) =>
-      if (acc.stop or e.seq < acc.want) acc
-      else if (e.seq > acc.want) { ...acc, stop: true }
-      else { out: acc.out.append(e), want: acc.want + 1, stop: e.typ == "result" }
+  // session_events: the batch's items, in batch order, whose id is not stored yet and not taken earlier in the
+  // frame, cut after the first result item taken
+  pure def newItems(items: List[Item], stored: List[Item]): List[Item] =
+    items.foldl({ out: List(), stop: false }, (acc, e) =>
+      if (acc.stop or hasId(stored, e.id) or hasId(acc.out, e.id)) acc
+      else { out: acc.out.append(e), stop: e.typ == "result" }
     ).out
-  pure def hasResult(items: List[Item]): bool = items.select(i => i.typ == "result").length() > 0
 
   // ---- init
   action init = all {
-    w' = { sess: SESSIONS.mapBy(_ => { state: "running", lastSeq: 0, terminalSeq: 0, ackedSeq: 0 }),
-           outbox: SESSIONS.mapBy(_ => List()) },
-    d' = { up: true, conn: DOWN, pumps: SESSIONS.mapBy(_ => { sent: 0, acked: 0 }), blocked: Set(), reconciled: Set() },
+    w' = { sess: SESSIONS.mapBy(_ => { state: "running" }), outbox: SESSIONS.mapBy(_ => List()) },
+    d' = { up: true, conn: DOWN, pumps: SESSIONS.mapBy(_ => { sent: Set() }), blocked: Set(), reconciled: Set() },
     net' = NO_NET,
-    cp' = { cursor: SESSIONS.mapBy(_ => 0), events: SESSIONS.mapBy(_ => List()),
-            status: SESSIONS.mapBy(_ => "running"), lease: SESSIONS.mapBy(_ => "live") },
+    cp' = { events: SESSIONS.mapBy(_ => List()), status: SESSIONS.mapBy(_ => "running"),
+            lease: SESSIONS.mapBy(_ => "live") },
     env' = { disc: DISCONNECTS, crash: CRASHES, loss: LOSSES, lease: LEASE_EVENTS },
     g' = { enqueued: SESSIONS.mapBy(_ => List()), leaseLostEver: SESSIONS.mapBy(_ => false),
-           lostAckMax: SESSIONS.mapBy(_ => 0), resentAfterLostAck: SESSIONS.mapBy(_ => false), connections: 0,
+           lostAcked: SESSIONS.mapBy(_ => Set()), resentAfterLostAck: SESSIONS.mapBy(_ => false), connections: 0,
            cancelRecv: SESSIONS.mapBy(_ => false), sentAfterCancel: SESSIONS.mapBy(_ => false),
            notStoredConfirmed: SESSIONS.mapBy(_ => false), interruptDropped: SESSIONS.mapBy(_ => Set()),
            interruptAfterLoss: SESSIONS.mapBy(_ => false) },
@@ -168,10 +187,10 @@ module model {
   // updates. Without a queued result the lease-loss message is the confirmation (nothing to store).
   action leaseLost(s: int, rest: List[Reply], gg: Ghost): bool = {
     val ws = w.sess.get(s)
-    val gc = confirmIf(gg, s, not(isFinal(ws)) and ws.terminalSeq == 0)
+    val gc = confirmIf(gg, s, not(isFinal(ws)) and ws.state == "running")
     if (isFinal(ws)) {
       all { w' = w, d' = d, net' = { ...net, toW: rest }, g' = gc }
-    } else if (ws.terminalSeq == 0) {
+    } else if (ws.state == "running") {
       interruptWith(s, rest, recordLossInterrupt(gc, s, w.outbox.get(s)))
     } else if (d.reconciled.contains(s)) {
       all { w' = w, d' = { ...d, blocked: d.blocked.union(Set(s)) }, net' = { ...net, toW: rest }, g' = gc }
@@ -182,42 +201,47 @@ module model {
 
   // ---- worker engine actions
 
-  // enqueueIn (outbox.ts:97-139), called by the tail (U2a): one item, seq lastSeq + 1
+  // enqueueIn (outbox.ts:97-139), called by the tail (U2a): one item with a new event id
   action engine_enqueue(s: int): bool = {
     val ws = w.sess.get(s)
+    val free = EVENT_IDS.filter(x => not(hasId(g.enqueued.get(s), x)))
     all {
-      d.up, not(isFinal(ws)), ws.terminalSeq == 0, ws.lastSeq < MAX_SEQ,
+      d.up, ws.state == "running", free != Set(),
+      nondet id = free.oneOf()
       nondet pay = PAYLOADS.oneOf()
-      val it = { seq: ws.lastSeq + 1, typ: "event", pay: pay }
+      val it = { id: id, typ: "event", pay: pay }
       all {
-        w' = { sess: w.sess.set(s, { ...ws, lastSeq: it.seq }), outbox: w.outbox.setBy(s, ob => ob.append(it)) },
+        w' = { sess: w.sess, outbox: w.outbox.setBy(s, ob => ob.append(it)) },
         g' = { ...g, enqueued: g.enqueued.setBy(s, l => l.append(it)) },
       },
       d' = d, net' = net, cp' = cp, env' = env,
     }
   }
 
-  // enqueueResult (outbox.ts:153-161): the result item, terminalSeq and state settled in one transaction
+  // enqueueResult (outbox.ts:153-161): the result item and state settled in one transaction
   action engine_enqueueResult(s: int): bool = {
     val ws = w.sess.get(s)
+    val free = EVENT_IDS.filter(x => not(hasId(g.enqueued.get(s), x)))
     all {
-      d.up, not(isFinal(ws)), ws.terminalSeq == 0, ws.lastSeq < MAX_SEQ,
+      d.up, ws.state == "running", free != Set(),
+      nondet id = free.oneOf()
       nondet pay = PAYLOADS.oneOf()
-      val it = { seq: ws.lastSeq + 1, typ: "result", pay: pay }
+      val it = { id: id, typ: "result", pay: pay }
       all {
-        w' = { sess: w.sess.set(s, { ...ws, lastSeq: it.seq, terminalSeq: it.seq, state: "settled" }),
-               outbox: w.outbox.setBy(s, ob => ob.append(it)) },
+        w' = { sess: w.sess.set(s, { state: "settled" }), outbox: w.outbox.setBy(s, ob => ob.append(it)) },
         g' = { ...g, enqueued: g.enqueued.setBy(s, l => l.append(it)) },
       },
       d' = d, net' = net, cp' = cp, env' = env,
     }
   }
 
-  // connectOnce + onopen (transport.ts:483-550): a new socket and its hello
+  // connectOnce + onopen (transport.ts:483-550): a new socket and its hello, listing each session's
+  // unacknowledged ids
   action engine_connect: bool = all {
     d.up, d.conn.phase == "down",
     d' = { ...d, conn: { ...DOWN, phase: "hello" } },
-    net' = { toCp: List({ tag: "hello", s: 0, items: List() }), toW: List() },
+    net' = { toCp: List({ tag: "hello", s: 0, items: List(), unacked: SESSIONS.mapBy(s => idsOf(w.outbox.get(s))) }),
+             toW: List() },
     g' = { ...g, connections: g.connections + 1 },
     w' = w, cp' = cp, env' = env,
   }
@@ -238,29 +262,29 @@ module model {
     w' = w, d' = d, cp' = cp, env' = env, g' = g,
   }
 
-  // onHelloOk (transport.ts:259-265): the reply's cursors and live leases, applied per live session below
+  // onHelloOk (transport.ts:259-265): the reply's stored ids and live leases, applied per live session below
   action engine_helloOk: bool = all {
     d.up, d.conn.phase == "hello", net.toW.length() > 0, net.toW.head().tag == "hello_ok",
     val r = net.toW.head()
     all {
-      d' = { ...d, conn: { phase: "sync", cursors: r.cursors, live: r.live,
+      d' = { ...d, conn: { phase: "sync", stored: r.stored, live: r.live,
                            todo: SESSIONS.filter(s => not(isFinal(w.sess.get(s)))) } },
       net' = { ...net, toW: net.toW.tail() },
     },
     w' = w, cp' = cp, env' = env, g' = g,
   }
 
-  // onHelloOk per live session (transport.ts:282-291): ack the server cursor (one transaction), then interrupt
-  // the session if its lease is not live (another transaction). The ghost records the confirmation the reply
-  // carries: lease not live and the cursor below terminalSeq (or no result queued).
+  // onHelloOk per live session (transport.ts:282-291): delete exactly the stored ids (a queued result among them
+  // closes the session; one transaction), then interrupt the session if its lease is not live (another
+  // transaction). The ghost records the confirmation the reply carries: lease not live and the session left
+  // unclosed by the stored ids (or no result queued).
   action engine_syncSession(s: int): bool = all {
     d.up, d.conn.phase == "sync", d.conn.todo.contains(s),
     val ws = w.sess.get(s)
-    val cur = d.conn.cursors.get(s)
-    val acked = ackSess(ws, cur)
-    val ob = ackOutbox(w.outbox.get(s), ws, cur)
-    val saysNotStored =
-      not(isFinal(ws)) and not(d.conn.live.contains(s)) and (ws.terminalSeq == 0 or cur < ws.terminalSeq)
+    val st = d.conn.stored.get(s)
+    val acked = ackSess(ws, w.outbox.get(s), st)
+    val ob = ackOutbox(w.outbox.get(s), st)
+    val saysNotStored = not(isFinal(ws)) and not(d.conn.live.contains(s)) and acked.state != "closed"
     val lost = not(isFinal(acked)) and not(d.conn.live.contains(s))
     all {
       w' = { sess: w.sess.set(s, if (lost) { ...acked, state: "interrupted" } else acked),
@@ -271,58 +295,56 @@ module model {
     net' = net, cp' = cp, env' = env,
   }
 
-  // onHelloOk end (transport.ts:297-306): ready; each pump starts at ackedSeq (transport.ts:359)
+  // onHelloOk end (transport.ts:297-306): ready; each pump starts with nothing sent, so every unacknowledged item
+  // is sent again in outbox order
   action engine_syncDone: bool = all {
     d.up, d.conn.phase == "sync", d.conn.todo == Set(),
-    d' = { ...d, conn: { ...d.conn, phase: "ready" },
-                 pumps: SESSIONS.mapBy(s => { sent: w.sess.get(s).ackedSeq, acked: w.sess.get(s).ackedSeq }),
-                 blocked: Set() },
+    d' = { ...d, conn: { ...d.conn, phase: "ready" }, pumps: SESSIONS.mapBy(_ => { sent: Set() }), blocked: Set() },
     w' = w, net' = net, cp' = cp, env' = env, g' = g,
   }
 
-  // pumpSession (transport.ts:352-387): one session_events batch of the next outbox rows after `sent`
+  // pumpSession (transport.ts:352-387): one session_events batch of the next outbox rows not sent on this
+  // connection, in outbox order. A closed session still sends rows left unacknowledged (a lost ack).
   action engine_send(s: int): bool = {
     val ws = w.sess.get(s)
     val p = d.pumps.get(s)
-    val room = MAX_INFLIGHT - (p.sent - p.acked)
-    val page = w.outbox.get(s).select(i => i.seq > p.sent)
+    val ob = w.outbox.get(s)
+    val room = MAX_INFLIGHT - ob.select(i => p.sent.contains(i.id)).length()
+    val page = ob.select(i => not(p.sent.contains(i.id)))
     all {
-      d.up, d.conn.phase == "ready", not(d.blocked.contains(s)), not(isFinal(ws)),
+      d.up, d.conn.phase == "ready", not(d.blocked.contains(s)), ws.state != "interrupted",
       room > 0, page.length() > 0, net.toCp.select(f => f.tag == "events" and f.s == s).length() == 0,
       net.toCp.length() + net.toW.length() < CHAN_CAP,
       nondet k = 1.to(min(BATCH, min(room, page.length()))).oneOf()
       val items = page.slice(0, k)
       all {
-        net' = { ...net, toCp: net.toCp.append({ tag: "events", s: s, items: items }) },
-        d' = { ...d, pumps: d.pumps.set(s, { ...p, sent: items[k - 1].seq }) },
+        net' = { ...net, toCp: net.toCp.append({ tag: "events", s: s, items: items, unacked: Map() }) },
+        d' = { ...d, pumps: d.pumps.set(s, { sent: p.sent.union(idsOf(items)) }) },
         g' = { ...g, sentAfterCancel: g.sentAfterCancel.set(s, g.sentAfterCancel.get(s) or g.cancelRecv.get(s)) },
       },
       w' = w, cp' = cp, env' = env,
     }
   }
 
-  // housekeeping stall rule (transport.ts:396-407): no ack progress, rewind `sent` to `acked`. Its guard reads the
-  // wall clock (stallMs); without a steady clock it may fire whenever batches are outstanding.
+  // housekeeping stall rule (transport.ts:396-407): no ack progress, send every unacknowledged row again. Its guard
+  // reads the wall clock (stallMs); without a steady clock it may fire whenever sent rows are unacknowledged.
   action engine_stall(s: int): bool = {
     val p = d.pumps.get(s)
     all {
-      d.up, d.conn.phase == "ready", p.sent > p.acked,
-      d' = { ...d, pumps: d.pumps.set(s, { ...p, sent: p.acked }) },
+      d.up, d.conn.phase == "ready", w.outbox.get(s).select(i => p.sent.contains(i.id)).length() > 0,
+      d' = { ...d, pumps: d.pumps.set(s, { sent: Set() }) },
       w' = w, net' = net, cp' = cp, env' = env, g' = g,
     }
   }
 
-  // onAck (transport.ts:411-421): outbox.ack, then the pump's acked cursor
+  // onAck (transport.ts:411-421): delete exactly the acknowledged ids, then the pump forgets them
   action engine_ack: bool = all {
     d.up, d.conn.phase == "ready", net.toW.length() > 0, net.toW.head().tag == "ack",
     val r = net.toW.head()
-    val ws = w.sess.get(r.s)
-    val after = ackSess(ws, r.seq)
-    val p = d.pumps.get(r.s)
+    val ob = w.outbox.get(r.s)
     all {
-      w' = { sess: w.sess.set(r.s, after), outbox: w.outbox.set(r.s, ackOutbox(w.outbox.get(r.s), ws, r.seq)) },
-      d' = { ...d, pumps: d.pumps.set(r.s,
-               if (after.ackedSeq > p.acked) { acked: after.ackedSeq, sent: max(p.sent, after.ackedSeq) } else p) },
+      w' = { sess: w.sess.set(r.s, ackSess(w.sess.get(r.s), ob, r.ids)), outbox: w.outbox.set(r.s, ackOutbox(ob, r.ids)) },
+      d' = { ...d, pumps: d.pumps.setBy(r.s, p => { sent: p.sent.exclude(r.ids) }) },
       net' = { ...net, toW: net.toW.tail() },
     },
     cp' = cp, env' = env, g' = g,
@@ -341,15 +363,15 @@ module model {
     val ws = w.sess.get(s)
     all {
       d.up, d.conn.phase == "ready", not(isFinal(ws)), not(d.blocked.contains(s)),
-      ws.terminalSeq == 0, cp.lease.get(s) != "live",
+      ws.state == "running", cp.lease.get(s) != "live",
       leaseLost(s, net.toW, g),
       cp' = cp, env' = env,
     }
   }
 
   // a cancel frame on a ready connection (transport.ts:471-474): leaseLost. Without a queued result the session is
-  // interrupted at once; with one it is blocked and the worker reconnects once, so that the next hello_ok's cursor
-  // settles it: closed if the result is stored, interrupted if not (transport.ts:167-175, 282-291).
+  // interrupted at once; with one it is blocked and the worker reconnects once, so that the next hello_ok's stored
+  // ids settle it: closed if the result is stored, interrupted if not (transport.ts:167-175, 282-291).
   action engine_cancel: bool = all {
     d.up, d.conn.phase == "ready", net.toW.length() > 0, net.toW.head().tag == "cancel",
     val s = net.toW.head().s
@@ -373,51 +395,58 @@ module model {
 
   // ---- control plane (environment, code behaviour)
 
-  // hello (server.ts:230-273): cursors of the worker's sessions and its live leases
+  // hello (server.ts:230-273): for each listed session, which of its unacknowledged ids are stored; live leases
   action cp_hello: bool = all {
     net.toCp.length() > 0, net.toCp.head().tag == "hello",
+    val f = net.toCp.head()
     net' = { toCp: net.toCp.tail(),
-             toW: net.toW.append({ tag: "hello_ok", s: 0, seq: 0, reason: "", cursors: cp.cursor,
+             toW: net.toW.append({ tag: "hello_ok", s: 0, ids: Set(), reason: "",
+                                   stored: SESSIONS.mapBy(s => f.unacked.get(s).filter(x => hasId(cp.events.get(s), x))),
                                    live: SESSIONS.filter(s => cp.lease.get(s) == "live") }) },
     w' = w, d' = d, cp' = cp, env' = env, g' = g,
   }
 
-  // session_events (server.ts:337-343, ingestEvents sessions.ts:71-119): one IMMEDIATE transaction, then the reply
+  // session_events (server.ts:337-343, ingestEvents sessions.ts:71-119): one IMMEDIATE transaction, then the reply.
+  // The ack names the frame's ids that are stored. A lease_expired refusal records the expiry (U1 C7c): the lease
+  // is released expired, as the sweep would.
   action cp_ingest: bool = all {
     net.toCp.length() > 0, net.toCp.head().tag == "events",
     val f = net.toCp.head()
     val s = f.s
-    val cur = cp.cursor.get(s)
-    val fresh = f.items.select(i => i.seq > cur)
+    val stored = cp.events.get(s)
+    val fresh = newItems(f.items, stored)
     val lease = cp.lease.get(s)
-    val todo = takeContig(fresh, cur)
-    val cur2 = cur + todo.length()
-    val replayed = f.items.select(i => i.seq <= cur and i.seq <= g.lostAckMax.get(s)).length() > 0
+    val replayed = f.items.select(i => hasId(stored, i.id) and g.lostAcked.get(s).contains(i.id)).length() > 0
     val g2 = { ...g, resentAfterLostAck: g.resentAfterLostAck.set(s, g.resentAfterLostAck.get(s) or replayed) }
     if (fresh.length() == 0) all {
-      net' = { toCp: net.toCp.tail(), toW: net.toW.append(ackReply(s, cur)) },
+      net' = { toCp: net.toCp.tail(), toW: net.toW.append(ackReply(s, idsOf(f.items.select(i => hasId(stored, i.id))))) },
       cp' = cp, g' = g2,
     }
     else if (lease != "live" or cp.status.get(s) != "running") all {
       net' = { toCp: net.toCp.tail(),
                toW: net.toW.append(nackReply(s, if (lease == "expired") "lease_expired" else "stale_lease")) },
-      cp' = cp, g' = g2,
-    }
-    else all {
-      net' = { toCp: net.toCp.tail(), toW: net.toW.append(ackReply(s, cur2)) },
-      cp' = { ...cp,
-              cursor: cp.cursor.set(s, cur2),
-              events: cp.events.setBy(s, l => l.concat(todo)),
-              status: if (hasResult(todo)) cp.status.set(s, "completed") else cp.status,
-              lease: if (hasResult(todo)) cp.lease.set(s, "settled") else cp.lease },
+      cp' = if (lease == "expired") { ...cp, lease: cp.lease.set(s, "swept"), status: cp.status.set(s, "interrupted") }
+            else cp,
       g' = g2,
+    }
+    else {
+      val stored2 = stored.concat(fresh)
+      all {
+        net' = { toCp: net.toCp.tail(),
+                 toW: net.toW.append(ackReply(s, idsOf(f.items.select(i => hasId(stored2, i.id))))) },
+        cp' = { events: cp.events.set(s, stored2),
+                status: if (hasResult(fresh)) cp.status.set(s, "completed") else cp.status,
+                lease: if (hasResult(fresh)) cp.lease.set(s, "settled") else cp.lease },
+        g' = g2,
+      }
     },
     w' = w, d' = d, env' = env,
   }
 
   // ---- environment: faults with a finite budget and no fairness
 
-  // the socket closes (network, idle timeout, superseded, nirvanad restart): in-flight frames and replies are lost
+  // the socket closes (network, idle timeout, superseded, nirvanad restart): in-flight frames and replies are lost.
+  // A worker frame lost in transit is this action: one connection delivers its frames in order or closes.
   action env_disconnect: bool = all {
     env.disc > 0, d.conn.phase != "down",
     closeConn(d, w, g),
@@ -431,13 +460,11 @@ module model {
     cp' = cp, env' = { ...env, crash: env.crash - 1 },
   }
 
-  // the next frame or reply in flight is lost
+  // the next reply in flight is lost
   action env_lose: bool = all {
-    env.loss > 0,
-    any {
-      all { net.toCp.length() > 0, net' = { ...net, toCp: net.toCp.tail() }, g' = g },
-      all { net.toW.length() > 0, net' = { ...net, toW: net.toW.tail() }, g' = recordLostAcks(g, List(net.toW.head())) },
-    },
+    env.loss > 0, net.toW.length() > 0,
+    net' = { ...net, toW: net.toW.tail() },
+    g' = recordLostAcks(g, List(net.toW.head())),
     env' = { ...env, loss: env.loss - 1 },
     w' = w, d' = d, cp' = cp,
   }

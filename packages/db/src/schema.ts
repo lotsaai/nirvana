@@ -104,7 +104,6 @@ export const sessions = sqliteTable(
     runner: text({ enum: ["claude", "pi"] }).notNull(),
     // `waiting` is in the enum only; nothing produces it before M4.
     status: text({ enum: SESSION_STATUS }).notNull().default("running"),
-    lastEventSeq: integer().notNull().default(0),
     lastActivityAt: integer().notNull(),
     /** {driver, path, branch, repoPath, baseSha, baseRef}; null when preparation failed permanently. */
     workspace: text({ mode: "json" }).$type<Json>(),
@@ -118,6 +117,10 @@ export const sessions = sqliteTable(
   ],
 );
 
+/**
+ * One row per event, unique by its id (UUID v7, made where the event is made). A session's events are read in storage
+ * (insertion, SQLite rowid) order; ids are compared for equality only, never ordered.
+ */
 export const events = sqliteTable(
   "events",
   {
@@ -125,11 +128,9 @@ export const events = sqliteTable(
     sessionId: text()
       .notNull()
       .references(() => sessions.id),
-    /** Per-session sequence. Order by `seq`, never by `id`. */
-    seq: integer().notNull(),
     type: text().notNull(),
     ts: text().notNull(),
     payload: text({ mode: "json" }).notNull().$type<Json>(),
   },
-  (t) => [uniqueIndex("events_session_seq").on(t.sessionId, t.seq)],
+  (t) => [index("events_session").on(t.sessionId)],
 );

@@ -13,7 +13,7 @@
 // (instance1 with LEASE_EVENTS 3: the blocked-only branch needs a loss, a revive and a second loss).
 module campaign {
   import props(
-    SESSIONS = Set(1), MAX_SEQ = 2, PAYLOADS = Set(0, 1), BATCH = 2, MAX_INFLIGHT = 2, CHAN_CAP = 3,
+    SESSIONS = Set(1), EVENT_IDS = Set(1, 2), PAYLOADS = Set(0, 1), BATCH = 2, MAX_INFLIGHT = 2, CHAN_CAP = 3,
     DISCONNECTS = 1, CRASHES = 1, LOSSES = 1, LEASE_EVENTS = 2
   ).* from "./props"
 
@@ -77,7 +77,7 @@ module campaign {
 
 module campaignLease3 {
   import props(
-    SESSIONS = Set(1), MAX_SEQ = 2, PAYLOADS = Set(0, 1), BATCH = 2, MAX_INFLIGHT = 2, CHAN_CAP = 3,
+    SESSIONS = Set(1), EVENT_IDS = Set(1, 2), PAYLOADS = Set(0, 1), BATCH = 2, MAX_INFLIGHT = 2, CHAN_CAP = 3,
     DISCONNECTS = 1, CRASHES = 1, LOSSES = 1, LEASE_EVENTS = 3
   ).* from "./props"
 
@@ -93,7 +93,7 @@ module campaignLease3 {
     all { net.toCp.length() > 0, net.toCp.head().tag == "events",
           not(hasResult(net.toCp.head().items)) or cp.lease.get(net.toCp.head().s) != "live", cp_ingest },
     { nondet s = SESSIONS.oneOf()
-      all { w.sess.get(s).terminalSeq != 0, net.toCp.select(f => f.tag == "events").length() > 0, env_expire(s) } },
+      all { w.sess.get(s).resultQueued, net.toCp.select(f => f.tag == "events").length() > 0, env_expire(s) } },
     { nondet s = SESSIONS.oneOf() all { d.conn.phase == "down", env_revive(s) } },
   }
 }

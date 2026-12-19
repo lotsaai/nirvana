@@ -222,14 +222,15 @@ describe("acceptance: CLI -> offer -> claim -> open -> events -> result -> trans
     expect(c).toMatchObject({ ok: true, task: { prompt: "go" } });
     const sid = newId();
     expect(await worker.open({ task_id: taskId, lease_id: c.lease_id as string, session_id: sid })).toMatchObject({ ok: true });
-    expect(await worker.events(sid, c.lease_id as string, [{ seq: 1 }, { seq: 2 }, { seq: 3 }])).toMatchObject({ t: "ack", seq: 3 });
+    const ids = (a: number, b: number) => worker.ids(sid, a, b);
+    expect(await worker.events(sid, c.lease_id as string, [{ n: 1 }, { n: 2 }, { n: 3 }])).toMatchObject({ t: "ack", ids: ids(1, 3) });
 
     // mid-run: by task id, and by session id
     const mid = await cli(m, ["transcript", taskId]);
     expect(mid.code).toBe(0);
     expect(mid.first).toMatchObject({ ok: true, session_id: sid, status: "running" });
-    expect(pluck(mid.first.events, "seq")).toEqual([1, 2, 3]);
-    expect(pluck((await cli(m, ["transcript", "--session", sid, "--after", "2"])).first.events, "seq")).toEqual([3]);
+    expect(pluck(mid.first.events, "id")).toEqual(ids(1, 3));
+    expect(pluck((await cli(m, ["transcript", "--session", sid, "--after", worker.idOf(sid, 2)])).first.events, "id")).toEqual(ids(3, 3));
 
     // follow from the start in a separate process; it prints the three events, then the rest as they commit
     const follower = Bun.spawn(["bun", CLI, "transcript", taskId, "--follow"], {
@@ -259,26 +260,23 @@ describe("acceptance: CLI -> offer -> claim -> open -> events -> result -> trans
     const until = (n: number) => (seen.length >= n ? Promise.resolve() : new Promise<void>((resolve) => waiters.push({ n, resolve })));
     // the first line is the `res` of the follow request? No: follow prints only events; wait for the 3 stored ones first
     await until(3);
-    expect(seen.map((s) => s.seq)).toEqual([1, 2, 3]);
+    expect(seen.map((s) => s.id)).toEqual(ids(1, 3));
     expect(
-      await worker.events(sid, c.lease_id as string, [
-        { seq: 4 },
-        { seq: 5, type: "result", payload: { status: "completed", summary: "ok" } },
-      ]),
-    ).toMatchObject({ t: "ack", seq: 5 });
+      await worker.events(sid, c.lease_id as string, [{ n: 4 }, { n: 5, type: "result", payload: { status: "completed", summary: "ok" } }]),
+    ).toMatchObject({ t: "ack", ids: ids(4, 5) });
     expect(await follower.exited).toBe(0);
     await pumping;
-    expect(seen.map((s) => s.seq ?? s.end)).toEqual([1, 2, 3, 4, 5, "completed"]);
+    expect(seen.map((s) => s.id ?? s.end)).toEqual([...ids(1, 5), "completed"]);
 
     const after = await cli(m, ["transcript", taskId]);
-    expect(after.first).toMatchObject({ status: "completed", last_seq: 5 });
+    expect(after.first).toMatchObject({ status: "completed" });
     expect(pluck(after.first.events, "type")).toEqual(["msg", "msg", "msg", "msg", "result"]);
     const g = (await cli(m, ["task", "get", taskId])).first;
     expect(g).toMatchObject({ task: { status: "done" }, session: { status: "completed", result: { status: "completed", summary: "ok" } } });
     // following a finished session ends at once
-    const done = await cli(m, ["transcript", "--session", sid, "--follow", "--after", "4"]);
+    const done = await cli(m, ["transcript", "--session", sid, "--follow", "--after", worker.idOf(sid, 4)]);
     expect(done.code).toBe(0);
-    expect(done.lines.map((l) => l.seq ?? l.end)).toEqual([5, "completed"]);
+    expect(done.lines.map((l) => l.id ?? l.end)).toEqual([...ids(5, 5), "completed"]);
   });
 
   test("stale and expired writes are nacked and never stored (real timers, small TTL; waits are on observed state)", async () => {
@@ -291,7 +289,7 @@ describe("acceptance: CLI -> offer -> claim -> open -> events -> result -> trans
     const lease = c.lease_id as string;
     const sid = newId();
     await worker.open({ task_id: taskId, lease_id: lease, session_id: sid });
-    expect(await worker.events(sid, lease, [{ seq: 1 }])).toMatchObject({ t: "ack" });
+    expect(await worker.events(sid, lease, [{ n: 1 }])).toMatchObject({ t: "ack" });
     // never renew: wait until the server has requeued the task
     const end = Date.now() + 15_000;
     for (;;) {
@@ -299,10 +297,10 @@ describe("acceptance: CLI -> offer -> claim -> open -> events -> result -> trans
       if (stringField(g.session, "status") === "interrupted") break;
       if (Date.now() > end) throw new Error("task never swept");
     }
-    const late = await worker.events(sid, lease, [{ seq: 2 }, { seq: 3, type: "result", payload: { status: "completed" } }]);
+    const late = await worker.events(sid, lease, [{ n: 2 }, { n: 3, type: "result", payload: { status: "completed" } }]);
     expect(late).toMatchObject({ t: "nack", reason: "stale_lease" });
     const t = (await cli(m, ["transcript", "--session", sid])).first;
-    expect(pluck(t.events, "seq")).toEqual([1]);
+    expect(pluck(t.events, "id")).toEqual(worker.ids(sid, 1, 1));
     expect(t.status).toBe("interrupted");
     expect(stringField((await cli(m, ["task", "get", taskId])).first.task, "status")).not.toBe("done");
   });

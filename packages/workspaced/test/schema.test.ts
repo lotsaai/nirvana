@@ -17,9 +17,9 @@ const ins = (id = newId(), lease = newId(), state = "claimed") =>
 test("migrating an empty file creates sessions and outbox with their indexes; migrating twice is a no-op", () => {
   const { sqlite, db } = mem();
   expect(names(sqlite, "table")).toEqual(["__drizzle_migrations", "outbox", "sessions"]);
-  expect(names(sqlite, "index")).toEqual(["outbox_session_seq", "sessions_lease", "sessions_task"]);
+  expect(names(sqlite, "index")).toEqual(["outbox_session", "sessions_lease", "sessions_task"]);
   migrateWorkerDb(db);
-  expect((sqlite.query("select count(*) n from __drizzle_migrations").get() as { n: number }).n).toBe(1);
+  expect((sqlite.query("select count(*) n from __drizzle_migrations").get() as { n: number }).n).toBe(2);
   void createWorkerDb;
 });
 
@@ -34,20 +34,21 @@ test("every nirvana table has a single text `id` primary key", () => {
   }
 });
 
-test("sessions: the state CHECK and UNIQUE(lease_id); outbox: UNIQUE(session_id, seq) and the session foreign key", () => {
+test("sessions: the state CHECK and UNIQUE(lease_id); outbox: unique by event id, and the session foreign key", () => {
   const { sqlite } = mem();
   const lease = newId();
   const sid = newId();
   sqlite.run(ins(sid, lease));
   expect(() => sqlite.run(ins(newId(), lease))).toThrow(/UNIQUE/u);
   expect(() => sqlite.run(ins(newId(), newId(), "bogus"))).toThrow(/CHECK constraint failed/u);
-  const row = (seq: number) => `insert into outbox (id,session_id,seq,type,ts,payload) values ('${newId()}','${sid}',${seq},'x','t','{}')`;
-  sqlite.run(row(1));
-  expect(() => sqlite.run(row(1))).toThrow(/UNIQUE/u);
-  sqlite.run(row(2));
-  expect(() =>
-    sqlite.run(`insert into outbox (id,session_id,seq,type,ts,payload) values ('${newId()}','${newId()}',1,'x','t','{}')`),
-  ).toThrow(/FOREIGN KEY/u);
+  const row = (id: string) => `insert into outbox (id,session_id,type,ts,payload) values ('${id}','${sid}','x','t','{}')`;
+  const id = newId();
+  sqlite.run(row(id));
+  expect(() => sqlite.run(row(id))).toThrow(/UNIQUE/u);
+  sqlite.run(row(newId()));
+  expect(() => sqlite.run(`insert into outbox (id,session_id,type,ts,payload) values ('${newId()}','${newId()}','x','t','{}')`)).toThrow(
+    /FOREIGN KEY/u,
+  );
 });
 
 test("no fencing number anywhere: lease ids are compared for equality", () => {

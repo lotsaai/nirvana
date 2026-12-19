@@ -86,10 +86,11 @@ const OPENABLE: readonly SessionState[] = ["spawning", "running", "settled"];
 const LOST = new Set(["stale_lease", "lease_expired"]);
 
 /**
- * `gen` counts reopens of the session. `fifo` holds the generation each unanswered batch was sent in: the server answers
- * every batch in order, so the head belongs to the next ack or nack. A nack from an earlier generation is stale.
+ * `sent`: ids sent on this connection and not acknowledged since. `gen` counts reopens of the session. `fifo` holds
+ * the generation each unanswered batch was sent in: the server answers every batch in order, so the head belongs to
+ * the next ack or nack. A nack from an earlier generation is stale.
  */
-type Pump = { sent: number; acked: number; progressAt: number; gen: number; fifo: number[] };
+type Pump = { sent: Set<string>; progressAt: number; gen: number; fifo: number[] };
 type Pending = { resolve: (f: Frame) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
 type Conn = {
   ws: SocketLike;
@@ -107,7 +108,7 @@ type Conn = {
 };
 
 /**
- * The daemon's side of the WebSocket: reconnect loop, hello/hello_ok with the server's cursors as truth, offer ->
+ * The daemon's side of the WebSocket: reconnect loop, hello/hello_ok with the server's stored ids as truth, offer ->
  * claim -> journal, lease renewal, session_open before pumping, the outbox pump with batching, an in-flight cap and
  * the stall rule, and terminal reconciliation. Everything it learns is written to worker.db before it acts on it.
  */
@@ -160,13 +161,13 @@ export function createTransport(opts: TransportOptions) {
 
   // ---- session decisions
 
-  /** The lease is gone. Without a queued result the session is interrupted; with one, the hello cursor decides. */
+  /** The lease is gone. Without a queued result the session is interrupted; with one, the next hello_ok decides. */
   function leaseLost(sessionId: string, reason: string): void {
     const row = store.get(sessionId);
     if (!row || FINAL_STATES.includes(row.state)) return;
-    if (row.terminalSeq !== null) {
+    if (row.resultQueued) {
       // A stale reply could just mean the result was committed and its ack lost (the lease is released by it). Do not
-      // act on it: stop sending, and reconnect once so the server's cursor settles it (closed, or interrupted).
+      // act on it: stop sending, and reconnect once so hello_ok's stored ids settle it (closed, or interrupted).
       conn?.blocked.add(sessionId);
       if (!reconciled.has(sessionId)) {
         reconciled.add(sessionId);
@@ -261,13 +262,12 @@ export function createTransport(opts: TransportOptions) {
     if (!parsed.success || parsed.data.t !== "hello_ok") return void c.ws.close();
     const ok = parsed.data;
     const leases = ok.leases ?? [];
-    const cursors = ok.cursors ?? {};
+    const stored = ok.stored ?? {};
     c.leaseTtlMs = ok.lease_ttl_ms ?? 30_000;
     // 1. adopt every live lease with no local row (a claim reply that never reached us). A lease whose session the
     //    control plane already has is NOT adopted: only this daemon generates session ids and it journals a row before
-    //    it ever sends session_open, so this can only happen if worker.db was lost. The server's cursor for that
-    //    session is unknown here (hello listed only local sessions), so a new row would number events from 1 and the
-    //    server would drop them as replays while we acked and deleted them. The lease is left to expire instead.
+    //    it ever sends session_open, so this can only happen if worker.db was lost. Its events were never in this
+    //    outbox, so this worker cannot tell which ones the server holds. The lease is left to expire instead.
     for (const l of leases) {
       if (store.byLease(l.lease_id)) continue;
       if (l.session_id !== null) {
@@ -276,16 +276,16 @@ export function createTransport(opts: TransportOptions) {
       }
       journal({ leaseId: l.lease_id, taskId: l.task_id, task: l.task });
     }
-    // 2. the server's cursor is the truth: drop acked rows with acked_seq in one transaction; a queued result it
-    //    already holds closes the session. 3. a session whose lease is no longer live and whose result is not in is lost.
+    // 2. the server's stored ids are the truth: delete exactly those rows in one transaction; a queued result among
+    //    them closes the session. 3. a session whose lease is no longer live and whose result is not in is lost.
     const live = new Set(leases.map((l) => l.lease_id));
-    for (const s of store.live()) {
-      const cur = cursors[s.id];
-      if (cur !== undefined) {
-        if (!s.opened) store.update(s.id, { opened: true });
-        outbox.ack(s.id, cur);
+    for (const id of reported()) {
+      const ids = stored[id];
+      if (ids !== undefined) {
+        if (!must(store.get(id), "the session").opened) store.update(id, { opened: true });
+        outbox.ack(id, ids);
       }
-      const after = must(store.get(s.id), "the session");
+      const after = must(store.get(id), "the session");
       if (FINAL_STATES.includes(after.state)) continue;
       if (!live.has(after.leaseId)) interrupt(after.id, "lease is no longer held");
     }
@@ -312,7 +312,7 @@ export function createTransport(opts: TransportOptions) {
     if (conn !== c || !c.ready) return;
     // A session with a queued result no longer renews: the result's own commit releases the lease.
     for (const s of store.live()) {
-      if (s.terminalSeq !== null) continue;
+      if (s.resultQueued) continue;
       request(c, { t: "lease_renew", task_id: s.taskId, lease_id: s.leaseId })
         .then((r) => {
           const reason = typeof r.reason === "string" ? r.reason : "";
@@ -360,14 +360,17 @@ export function createTransport(opts: TransportOptions) {
     const c = conn;
     if (!c?.ready || c.blocked.has(sessionId)) return;
     const s = store.get(sessionId);
-    if (!s || FINAL_STATES.includes(s.state)) return;
+    // A closed session still sends the rows left unacknowledged (its ack was lost).
+    if (!s || s.state === "interrupted") return;
     if (!s.opened) return void maybeOpen(c, s);
     let p = c.pumps.get(sessionId);
-    if (!p) c.pumps.set(sessionId, (p = { sent: s.ackedSeq, acked: s.ackedSeq, progressAt: now(), gen: 0, fifo: [] }));
+    if (!p) c.pumps.set(sessionId, (p = { sent: new Set(), progressAt: now(), gen: 0, fifo: [] }));
     for (;;) {
-      const room = t.maxInFlight - (p.sent - p.acked);
+      const room = t.maxInFlight - p.sent.size;
       if (room <= 0 || c.ws.bufferedAmount > t.maxBufferedBytes) return;
-      const page = outbox.page(sessionId, p.sent, Math.min(t.maxBatchEvents, room));
+      const sent = p.sent;
+      // Rows in emit order; the ones already sent on this connection are skipped.
+      const page = outbox.page(sessionId, sent.size + Math.min(t.maxBatchEvents, room)).filter((e) => !sent.has(e.id));
       if (page.length === 0) return;
       // The limit is on the frame as sent: UTF-8 bytes of the whole text (envelope and commas included).
       const head = `{"t":"session_events","session_id":"${sessionId}","lease_id":"${s.leaseId}","events":[`;
@@ -383,29 +386,32 @@ export function createTransport(opts: TransportOptions) {
       }
       const frame = head + encoded.join(",") + tailText;
       if (!rawSend(c, frame)) {
-        p.sent = p.acked; // a send that throws rewinds: whatever was lost is sent again
+        p.sent.clear(); // a send that throws rewinds: whatever was lost is sent again
         p.fifo = [];
         return;
       }
-      if (p.sent === p.acked) p.progressAt = now();
+      if (p.sent.size === 0) p.progressAt = now();
       p.fifo.push(p.gen);
-      p.sent = must(page[encoded.length - 1], "the last encoded event").seq;
+      for (const e of page.slice(0, encoded.length)) p.sent.add(e.id);
     }
   }
+
+  /** Every session the control plane must hear about: the live ones and any with rows left unacknowledged. */
+  const reported = (): string[] => [...new Set([...store.live().map((s) => s.id), ...outbox.pending()])];
 
   const kickAll = () => {
     const c = conn;
     if (!c?.ready) return;
-    for (const s of store.live()) pumpSession(s.id);
+    for (const id of reported()) pumpSession(id);
   };
 
   /** Periodic: the stall rule, and a pump of everything (picks up what a full socket buffer held back). */
   function housekeeping(c: Conn): void {
     if (conn !== c || !c.ready) return;
     for (const [id, p] of c.pumps) {
-      if (p.sent > p.acked && now() - p.progressAt >= t.stallMs) {
-        log(`stall: no ack progress for ${t.stallMs} ms on ${id}, rewind ${p.sent} -> ${p.acked}`);
-        p.sent = p.acked;
+      if (p.sent.size > 0 && now() - p.progressAt >= t.stallMs) {
+        log(`stall: no ack progress for ${t.stallMs} ms on ${id}, sending ${p.sent.size} unacknowledged events again`);
+        p.sent.clear();
         p.fifo = []; // whatever was in flight is written off
         p.progressAt = now();
       }
@@ -415,15 +421,13 @@ export function createTransport(opts: TransportOptions) {
 
   // ---- frames
 
-  function onAck(c: Conn, sessionId: string, seq: number): void {
-    const row = outbox.ack(sessionId, seq);
+  function onAck(c: Conn, sessionId: string, ids: string[]): void {
+    outbox.ack(sessionId, ids);
     const p = c.pumps.get(sessionId);
     p?.fifo.shift();
-    if (row && p && row.ackedSeq > p.acked) {
-      p.acked = row.ackedSeq;
-      p.progressAt = now();
-      if (p.sent < p.acked) p.sent = p.acked;
-    }
+    // Delete every acked id: `some` would stop at the first one and leave the rest counted as in flight.
+    const moved = p ? ids.filter((id) => p.sent.delete(id)).length > 0 : false;
+    if (p && moved) p.progressAt = now();
     pumpSession(sessionId);
   }
 
@@ -432,7 +436,7 @@ export function createTransport(opts: TransportOptions) {
     const p = c.pumps.get(sessionId);
     // A nack answering a batch sent before the last reopen says nothing about the reopened session.
     if (p && (p.fifo.shift() ?? p.gen) < p.gen) return;
-    if (p) p.sent = p.acked;
+    if (p) p.sent.clear();
     if (reason === "no_such_session" && !c.reopened.has(sessionId)) {
       c.reopened.add(sessionId); // the server lost the session: open it again (once per connection)
       if (p) p.gen++;
@@ -467,7 +471,12 @@ export function createTransport(opts: TransportOptions) {
         return;
       }
       case "ack":
-        if (typeof f.session_id === "string" && typeof f.seq === "number" && Number.isInteger(f.seq)) onAck(c, f.session_id, f.seq);
+        if (typeof f.session_id === "string" && Array.isArray(f.ids) && f.ids.every((id) => typeof id === "string"))
+          onAck(
+            c,
+            f.session_id,
+            f.ids.filter((id) => typeof id === "string"),
+          );
         return;
       case "nack":
         if (typeof f.session_id === "string") onNack(c, f.session_id, String(f.reason));
@@ -552,7 +561,7 @@ export function createTransport(opts: TransportOptions) {
           runners: config.runners,
           capacity: { slots: config.slots },
           version: config.version,
-          sessions: store.live().map((s) => s.id),
+          sessions: reported().map((id) => ({ session_id: id, unacked: outbox.unacked(id) })),
         });
       };
       c.ws.onmessage = (ev) => {

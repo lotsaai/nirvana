@@ -2,8 +2,10 @@ variants/c9_split_commit.qnt	model.qnt	violates	C9EveryLineOnce
 variants/c9_offset_to_eof.qnt	model.qnt	violates	C9EveryLineOnce
 variants/c9_empty_as_item.qnt	model.qnt	violates	C9EveryLineOnce
 variants/c9_settle_no_drain.qnt	model.qnt	violates	C9EveryLineOnce
+variants/c9_id_reused.qnt	model.qnt	violates	C9EveryLineOnce
+variants/c9_double_enqueue.qnt	model.qnt	violates	C9EveryLineOnce
 variants/c10_double_result.qnt	model.qnt	violates	C10NothingAfterResult
-variants/c10_result_skips_lastseq.qnt	model.qnt	violates	C10NothingAfterResult
+variants/c10_result_skips_flag.qnt	model.qnt	violates	C10NothingAfterResult
 variants/c11_no_resume.qnt	model.qnt	loses	wPendingAtCrashEnqueued
 variants/or_no_append_during_read.qnt	model.qnt	loses	wAppendDuringRead
 variants/or_crash_quiet.qnt	model.qnt	loses	wCrashMidDrain
