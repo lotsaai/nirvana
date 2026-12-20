@@ -1,17 +1,24 @@
-import { join, resolve } from "node:path";
+import { homedir, hostname } from "node:os";
+import { join } from "node:path";
+import envPaths from "env-paths";
 import { MAX_TOKEN_CHARS } from "@nirvana/protocol";
 
 export type Runner = "claude" | "pi";
 
 /** The daemon's configuration. Environment only (see `loadConfig`); the token is never logged or written anywhere. */
 export type WorkspacedConfig = {
-  /** Names the data directory `<dataDir>/worker-<name>`. */
+  /** Names the state directory `<dataDir>/worker-<name>`. */
   name: string;
   /** The worker's token (hello). A secret: the redactor removes it from every event. */
   token: string;
   /** `ws://` or `wss://` URL of the control plane's `/ws`. */
   cpUrl: string;
+  /** Persistent state (worker.db, session logs): the OS data dir (`$XDG_DATA_HOME/nirvana` on Linux). */
   dataDir: string;
+  /** Bare mirrors of the task repositories (they hold the `agent/<task-id>` branches): `~/nirvana/checkouts/<name>`. */
+  checkoutsDir: string;
+  /** One workspace per task (and the jj hubs): `~/nirvana/worktrees`. */
+  worktreesDir: string;
   slots: number;
   tags: string[];
   /** Runners this worker offers; the first one runs tasks whose runner is `any`. */
@@ -34,24 +41,35 @@ const csv = (s: string | undefined): string[] =>
     .filter((x) => x !== "");
 
 /** Where a worker's data lives: all that the commands that never connect (`workspaced cleanup`) need. */
-export type WorkerLocation = Pick<WorkspacedConfig, "name" | "dataDir">;
+export type WorkerLocation = Pick<WorkspacedConfig, "name" | "dataDir" | "checkoutsDir" | "worktreesDir">;
 
-/** NIRVANA_WORKER_NAME (required) and NIRVANA_DATA_DIR (default ./.data), validated as the daemon does. */
+/**
+ * NIRVANA_WORKER_NAME (default: the host name), validated as the daemon does. State goes to the OS data directory
+ * (`$XDG_DATA_HOME/nirvana` on Linux); code goes under `~/nirvana`.
+ */
 export function loadLocation(env: Record<string, string | undefined> = process.env): WorkerLocation {
-  const name = env.NIRVANA_WORKER_NAME ?? "";
-  if (!NAME.test(name)) throw new Error("NIRVANA_WORKER_NAME is required: 1-64 characters of A-Z a-z 0-9 . _ -");
-  return { name, dataDir: resolve(env.NIRVANA_DATA_DIR || ".data") };
+  const name = env.NIRVANA_WORKER_NAME || hostname();
+  if (!NAME.test(name))
+    throw new Error(`worker name ${JSON.stringify(name)} is invalid: set NIRVANA_WORKER_NAME to 1-64 characters of A-Z a-z 0-9 . _ -`);
+  const home = join(homedir(), "nirvana");
+  return {
+    name,
+    dataDir: envPaths("nirvana", { suffix: "" }).data,
+    // per worker: one daemon process owns a mirror (its fetch lock is in-process)
+    checkoutsDir: join(home, "checkouts", name),
+    worktreesDir: join(home, "worktrees"),
+  };
 }
 
 /**
  * Parse and validate the configuration from an environment:
- *   NIRVANA_WORKER_NAME (required), NIRVANA_WORKER_TOKEN (required), NIRVANA_CP_URL, NIRVANA_DATA_DIR (default ./.data),
+ *   NIRVANA_WORKER_NAME (default: the host name), NIRVANA_WORKER_TOKEN (required), NIRVANA_CP_URL,
  *   NIRVANA_WORKER_SLOTS (1), NIRVANA_WORKER_TAGS (comma list), NIRVANA_WORKER_RUNNERS (claude,pi),
  *   NIRVANA_CREDENTIAL_ENV (comma list of variable names).
  * Throws a plain Error naming the variable (never its value).
  */
 export function loadConfig(env: Record<string, string | undefined> = process.env): WorkspacedConfig {
-  const { name, dataDir } = loadLocation(env);
+  const location = loadLocation(env);
   const token = env.NIRVANA_WORKER_TOKEN ?? "";
   if (!token) throw new Error("NIRVANA_WORKER_TOKEN is required");
   if (token.length > MAX_TOKEN_CHARS) throw new Error(`NIRVANA_WORKER_TOKEN must be at most ${MAX_TOKEN_CHARS} characters`);
@@ -70,10 +88,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const tags = csv(env.NIRVANA_WORKER_TAGS);
   if (tags.length > 32 || tags.some((t) => t.length > 64)) throw new Error("NIRVANA_WORKER_TAGS: at most 32 tags of 64 characters");
   return {
-    name,
+    ...location,
     token,
     cpUrl,
-    dataDir,
     slots,
     tags,
     runners: [...new Set(runners)] as Runner[],
@@ -82,7 +99,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   };
 }
 
-/** `<dataDir>/worker-<name>`: worker.db, mirrors/, ws/, sessions/<session-id>/. */
+/** `<dataDir>/worker-<name>`: worker.db, sessions/<session-id>/. */
 export const workerDir = (c: Pick<WorkspacedConfig, "dataDir" | "name">) => join(c.dataDir, `worker-${c.name}`);
 export const workerDbPath = (c: Pick<WorkspacedConfig, "dataDir" | "name">) => join(workerDir(c), "worker.db");
 export const sessionDir = (c: Pick<WorkspacedConfig, "dataDir" | "name">, sessionId: string) => join(workerDir(c), "sessions", sessionId);

@@ -38,7 +38,7 @@ try {
     const summary = typeof e.payload === "object" && e.payload && "summary" in e.payload ? ` ${String(e.payload.summary)}` : "";
     console.log(`  ${String(n + 1).padStart(2)} ${e.type}${text}${summary}`);
   }
-  const mirror = mirrorPath(join(stack.dataDir, `worker-${WORKER_NAME}`), upstream.bare);
+  const mirror = mirrorPath(stack.checkoutsDir, upstream.bare);
   const branch = `agent/${taskId}`;
   console.log(`branch ${branch} in the daemon's mirror: ${(await git(mirror, "log", "-1", "--format=%h %s", branch)).trim()}`);
   console.log(`  hello.txt: ${(await git(mirror, "show", `${branch}:hello.txt`)).trim()}`);

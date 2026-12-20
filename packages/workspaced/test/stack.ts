@@ -79,6 +79,9 @@ export async function startStack(o: StackOptions) {
   const adminToken = crypto.randomUUID() + crypto.randomUUID();
   const dataDir = join(o.dir, "data");
   mkdirSync(dataDir, { recursive: true });
+  // workspaced's state: $XDG_DATA_HOME/nirvana
+  const xdgData = join(o.dir, "xdg");
+  const workerData = join(xdgData, "nirvana");
 
   // the control plane: port 0, its URL is the one line it prints
   const cp = Bun.spawn([process.execPath, o.controlPlaneMain ?? CP_MAIN], {
@@ -96,7 +99,7 @@ export async function startStack(o: StackOptions) {
       await p.exited;
       clearTimeout(t);
     }
-    await reapAndRemove(dataDir); // session children still running are killed with their groups
+    await reapAndRemove(workerData); // session children still running are killed with their groups
     rmSync(o.dir, { recursive: true, force: true });
   };
   try {
@@ -114,7 +117,7 @@ export async function startStack(o: StackOptions) {
     const workerEnv = {
       ...base,
       NIRVANA_WORKER_NAME: WORKER_NAME,
-      NIRVANA_DATA_DIR: dataDir,
+      XDG_DATA_HOME: xdgData,
     };
     daemon = Bun.spawn([process.execPath, WORKSPACED], {
       env: {
@@ -188,15 +191,16 @@ export async function startStack(o: StackOptions) {
       },
       /** The daemon's local state of the task's session (read-only look at worker.db), or null before it exists. */
       sessionState(taskId: string): string | null {
-        const db = new Database(join(dataDir, `worker-${WORKER_NAME}`, "worker.db"), { readonly: true });
+        const db = new Database(join(workerData, `worker-${WORKER_NAME}`, "worker.db"), { readonly: true });
         try {
           return (db.query("select state from sessions where task_id = ?").get(taskId) as { state: string } | null)?.state ?? null;
         } finally {
           db.close();
         }
       },
-      /** The daemon's mirror directory root: `agent/<task-id>` lives in the bare repository below it. */
-      mirrorsDir: join(dataDir, `worker-${WORKER_NAME}`, "mirrors"),
+      /** The daemon's bare mirrors (`agent/<task-id>` lives there) and per-task workspaces, under `$HOME/nirvana`. */
+      checkoutsDir: join(base.HOME, "nirvana", "checkouts", WORKER_NAME),
+      worktreesDir: join(base.HOME, "nirvana", "worktrees"),
       /** `workspaced cleanup <task-id>` against this daemon's data directory. */
       cleanup: (taskId: string): Promise<Run> => exec([process.execPath, WORKSPACED, "cleanup", taskId], workerEnv),
       daemonLog,

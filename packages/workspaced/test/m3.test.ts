@@ -1,6 +1,7 @@
 import { must } from "../src/must.ts";
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Json } from "@nirvana/protocol";
@@ -49,7 +50,8 @@ test.skipIf(noGit !== undefined)(
       await proc?.exited;
       await server.stop();
       sqlite.close();
-      await reapAndRemove(dir);
+      await reapAndRemove(join(dir, "nirvana"));
+      await rm(dir, { recursive: true, force: true });
     });
 
     let admin = await AdminClient.connect(server.url, adminToken);
@@ -68,7 +70,7 @@ test.skipIf(noGit !== undefined)(
           NIRVANA_WORKER_NAME: "w1",
           NIRVANA_WORKER_TOKEN: w.token as string,
           NIRVANA_CP_URL: server.url,
-          NIRVANA_DATA_DIR: dir,
+          XDG_DATA_HOME: dir,
           NIRVANA_TEST_ADAPTER: ADAPTER,
         },
       });
@@ -128,7 +130,7 @@ test.skipIf(noGit !== undefined)(
     const events = sqlite
       .query("select id, type, payload from events where session_id = (select id from sessions where task_id = ?) order by rowid")
       .all(taskId) as { id: string; type: string; payload: string }[];
-    const [dirOf] = sessionDirs(dir);
+    const [dirOf] = sessionDirs(join(dir, "nirvana"));
     const lines = readFileSync(join(must(dirOf, "dirOf"), "events.jsonl"), "utf8")
       .trim()
       .split("\n")

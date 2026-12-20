@@ -861,9 +861,10 @@ describe("a workspace made while the session was interrupted", () => {
     expect(existsSync(join(s.dir, "ws", taskId))).toBe(true); // the daemon never deleted it
     rmSync(join(s.dir, "ws", taskId), { recursive: true }); // the fake directory is no git checkout: let cleanup skip the checkpoint
     const destroyed: string[] = [];
-    const real = createWorkspaceManager({ dataDir: s.dir, prefer: "worktree" });
+    const dirs = { checkoutsDir: join(s.dir, "checkouts"), worktreesDir: join(s.dir, "ws") };
+    const real = createWorkspaceManager({ ...dirs, prefer: "worktree" });
     const manager = createWorkspaceManager({
-      dataDir: s.dir,
+      ...dirs,
       prefer: "worktree",
       driver: {
         ...real.driver,

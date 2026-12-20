@@ -28,10 +28,11 @@ const suites: Array<[Prefer, string | undefined]> = [
 function fresh(prefer: Prefer) {
   const id = `${prefer[0]}${++counter}`;
   const dataDir = join(home.dir, "data", id);
-  const manager = createWorkspaceManager({ dataDir, prefer });
-  const wsRoot = join(dataDir, "ws");
+  const dirs = { checkoutsDir: join(dataDir, "checkouts"), worktreesDir: join(dataDir, "worktrees") };
+  const manager = createWorkspaceManager({ ...dirs, prefer });
+  const wsRoot = dirs.worktreesDir;
   const input = (taskId = id, baseRef = "main", extra: { recover?: boolean } = {}) => ({ taskId, repo: up.bare, baseRef, ...extra });
-  return { id, dataDir, wsRoot, manager, input, mirror: mirrorPath(dataDir, up.bare) };
+  return { id, dataDir, dirs, wsRoot, manager, input, mirror: mirrorPath(dirs.checkoutsDir, up.bare) };
 }
 
 const commit = async (ws: Workspace, file: string, text: string) => {
@@ -249,7 +250,7 @@ for (const [prefer, skip] of suites) {
       const calls: string[] = [];
       const real = f.manager.driver;
       const spy = createWorkspaceManager({
-        dataDir: f.dataDir,
+        ...f.dirs,
         prefer,
         driver: {
           ...real,
@@ -332,7 +333,9 @@ for (const [prefer, skip] of suites) {
 describe.skipIf(!!noGit)("manager options", () => {
   test("cleanup names must be plain directory names", () => {
     for (const bad of ["", "a/b", "..", ".git", ".jj", "*", "a b", ":(glob)x"]) {
-      expect(() => createWorkspaceManager({ dataDir: "/tmp/x", cleanNames: [bad] }), bad).toThrow(/invalid cleanup name/u);
+      expect(() => createWorkspaceManager({ checkoutsDir: "/tmp/x", worktreesDir: "/tmp/y", cleanNames: [bad] }), bad).toThrow(
+        /invalid cleanup name/u,
+      );
     }
   });
 });

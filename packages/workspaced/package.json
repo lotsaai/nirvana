@@ -14,7 +14,8 @@
     "@nirvana/db": "workspace:*",
     "@nirvana/protocol": "workspace:*",
     "@nirvana/workspace": "workspace:*",
-    "drizzle-orm": "0.45.4"
+    "drizzle-orm": "0.45.4",
+    "env-paths": "4.0.0"
   },
   "devDependencies": {
     "@nirvana/nirvanad": "workspace:*",

@@ -25,7 +25,7 @@ export function normalizeRepo(repo: string): string {
 }
 
 export const mirrorPath = (root: string, repo: string): string =>
-  join(resolve(root), "mirrors", `${createHash("sha256").update(normalizeRepo(repo)).digest("hex").slice(0, 16)}.git`);
+  join(resolve(root), `${createHash("sha256").update(normalizeRepo(repo)).digest("hex").slice(0, 16)}.git`);
 
 function assertRepo(repo: string): void {
   if (repo === "" || repo.startsWith("-") || /[\0\n]/u.test(repo)) throw new Error(`invalid repository: ${JSON.stringify(repo)}`);
@@ -33,7 +33,7 @@ function assertRepo(repo: string): void {
 
 const initializing = new Map<string, Promise<void>>();
 
-/** Create (or re-configure) the bare mirror of `repo` under `<root>/mirrors`. Idempotent; returns its path. */
+/** Create (or re-configure) the bare mirror of `repo` under `root`. Idempotent; returns its path. */
 export async function ensureMirror(root: string, rawRepo: string): Promise<string> {
   assertRepo(rawRepo);
   const repo = normalizeRepo(rawRepo);

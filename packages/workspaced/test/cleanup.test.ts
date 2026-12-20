@@ -1,8 +1,8 @@
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupTask, mirrorPath, readProcStat, workerDir } from "../src/index.ts";
+import { cleanupTask, mirrorPath, readProcStat } from "../src/index.ts";
 import { newId } from "@nirvana/protocol";
 import { waitForExec } from "./escapees.ts";
 import { killIfRunning, makeDaemon, waitFor } from "./utils.ts";
@@ -37,8 +37,8 @@ test.skipIf(noJj !== undefined)(
       home: process.env.HOME,
     });
     cleanup.push(() => stack.stop());
-    const mirror = mirrorPath(join(stack.dataDir, "worker-w1"), up.bare);
-    const wsOf = (id: string) => join(stack.dataDir, "worker-w1", "ws", id);
+    const mirror = mirrorPath(stack.checkoutsDir, up.bare);
+    const wsOf = (id: string) => join(stack.worktreesDir, id);
 
     const a = await stack.createTask({ title: "a", repo: up.bare, baseRef: "main", prompt: prompt({ events: 1, commit: "a.txt" }) });
     expect(await stack.finished(a, 20_000)).toBe("done");
@@ -80,7 +80,7 @@ test("cleanup with a missing task id or an unknown command is a usage error", as
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const run = async (...args: string[]) => {
     const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/main.ts"), ...args], {
-      env: { PATH: process.env.PATH ?? "", NIRVANA_WORKER_NAME: "w1", NIRVANA_DATA_DIR: dir },
+      env: { PATH: process.env.PATH ?? "", NIRVANA_WORKER_NAME: "w1", HOME: dir, XDG_DATA_HOME: dir },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -101,7 +101,7 @@ function finalSession(over: { workspace?: boolean; pgid?: number | null; state?:
   cleanup.push(() => d.stop().then(() => rmSync(d.dir, { recursive: true, force: true })));
   const taskId = newId();
   const row = d.seed({ state: "running", taskId });
-  const path = join(workerDir(d.config), "ws", taskId);
+  const path = join(d.config.worktreesDir, taskId);
   if (over.workspace !== false) {
     d.store.recordWorkspace(row.id, {
       driver: "worktree",
@@ -167,12 +167,12 @@ test("a final session that never had a workspace (and no directory) has nothing 
   expect(await cleanupTask(s.d.config, s.taskId)).toBeNull();
 });
 
-test("cleanup needs only the worker name and the data directory: bad daemon-only settings do not block it", async () => {
+test("cleanup needs only the worker name (default: the host name) and the data directory: bad daemon-only settings do not block it", async () => {
   const dir = mkdtempSync(join(tmpdir(), "nirvana-cleanup-env-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const run = async (env: Record<string, string>) => {
     const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/main.ts"), "cleanup", "t"], {
-      env: { PATH: process.env.PATH ?? "", NIRVANA_DATA_DIR: dir, ...env },
+      env: { PATH: process.env.PATH ?? "", HOME: dir, XDG_DATA_HOME: dir, ...env },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -187,5 +187,5 @@ test("cleanup needs only the worker name and the data directory: bad daemon-only
   expect(bad.stderr).toContain("no worker database"); // got past configuration to the actual work
   const noName = await run({});
   expect(noName).toMatchObject({ code: 1 });
-  expect(noName.stderr).toContain("NIRVANA_WORKER_NAME");
+  expect(noName.stderr).toContain(`worker-${hostname()}`); // the host name names the worker
 });

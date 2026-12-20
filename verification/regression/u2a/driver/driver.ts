@@ -562,6 +562,8 @@ export function makeDriver(o: DriverOptions) {
         token: `mbt-token-${newId()}`,
         cpUrl: "ws://127.0.0.1:9/ws",
         dataDir: root,
+        checkoutsDir: join(root, "checkouts"),
+        worktreesDir: join(root, "ws"),
         slots: 1,
         tags: [],
         runners: ["claude"],

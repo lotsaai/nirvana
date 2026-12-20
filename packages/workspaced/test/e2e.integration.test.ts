@@ -78,12 +78,12 @@ async function runFlow(runner: "claude" | "pi", extra: Partial<StackOptions>) {
   expect(must(events.at(-1), "the last event")).toMatchObject({ type: "result", payload: { status: "completed" } });
 
   // the output: only hello.txt differs from the base, and it is committed on agent/<task-id> in the mirror
-  const mirror = mirrorPath(join(stack.dataDir, "worker-w1"), up.bare);
+  const mirror = mirrorPath(stack.checkoutsDir, up.bare);
   const branch = `agent/${taskId}`;
   expect((await git(mirror, "diff", "--name-only", `${up.c2}..${branch}`)).split("\n")).toEqual(["hello.txt"]);
   expect(await git(mirror, "show", `${branch}:hello.txt`)).toContain("hello from nirvana");
   expect(Number(await git(mirror, "rev-list", "--count", `${up.c2}..${branch}`))).toBeGreaterThanOrEqual(1);
-  const workspace = join(stack.dataDir, "worker-w1", "ws", taskId);
+  const workspace = join(stack.worktreesDir, taskId);
   expect(existsSync(workspace)).toBe(true);
   await waitFor(() => stack.sessionState(taskId) === "closed", "the session to be closed");
   expect(await stack.cleanup(taskId)).toMatchObject({ code: 0 });

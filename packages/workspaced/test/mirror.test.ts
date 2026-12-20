@@ -22,9 +22,9 @@ beforeAll(async () => {
 afterAll(async () => home?.restore());
 
 describe.skipIf(!!noGit)("mirror and fetch", () => {
-  test("the mirror lives at <root>/mirrors/<sha256(repo)[:16]>.git and ensureMirror is idempotent", async () => {
+  test("the mirror lives at <root>/<sha256(repo)[:16]>.git and ensureMirror is idempotent", async () => {
     expect(mirror).toBe(mirrorPath(data, up.bare));
-    expect(mirror).toMatch(/\/mirrors\/[0-9a-f]{16}\.git$/u);
+    expect(mirror).toMatch(new RegExp(`^${data}/[0-9a-f]{16}\\.git$`, "u"));
     expect(await ensureMirror(data, up.bare)).toBe(mirror);
     const specs = (await git(mirror, "config", "--get-all", "remote.origin.fetch")).split("\n");
     expect(specs).toEqual(["+refs/heads/*:refs/heads/*", "^refs/heads/agent", "^refs/heads/agent/*", "+refs/tags/*:refs/tags/*"]);

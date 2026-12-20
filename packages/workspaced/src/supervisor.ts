@@ -1,4 +1,4 @@
-import { closeSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { ResultPayload, type Json } from "@nirvana/protocol";
 import { safeEnv, type Workspace } from "@nirvana/workspace";
@@ -335,10 +335,10 @@ export function createSupervisor(o: SupervisorOptions) {
 
   // ---- the settle path
 
-  function readResult(dir: string): { [key: string]: Json } {
+  async function readResult(dir: string): Promise<{ [key: string]: Json }> {
     let text: string;
     try {
-      text = readFileSync(join(dir, RESULT_FILE), "utf8");
+      text = await Bun.file(join(dir, RESULT_FILE)).text();
     } catch {
       return failed("session child exited without a result");
     }
@@ -380,7 +380,7 @@ export function createSupervisor(o: SupervisorOptions) {
     await fault("settle:start", id);
     await tail.drainAll(id); // bounded passes with a yield between them: a large backlog must not stall the event loop
     await fault("settle:drained", id);
-    let result: { [key: string]: Json } = given ?? readResult(first.dir);
+    let result: { [key: string]: Json } = given ?? (await readResult(first.dir));
     const row = open(id); // fresh: the identity may have been recorded since
     if (!row) return;
     const alive = await endGroup(row);

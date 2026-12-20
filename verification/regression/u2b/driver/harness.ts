@@ -425,6 +425,8 @@ export class Harness {
       token,
       cpUrl: server.url,
       dataDir: this.dir,
+      checkoutsDir: join(this.dir, "checkouts"),
+      worktreesDir: join(this.dir, "worktrees"),
       slots: 1,
       tags: [],
       runners: ["claude"],

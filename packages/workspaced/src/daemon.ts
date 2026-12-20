@@ -40,7 +40,7 @@ export function createDaemon(o: DaemonOptions) {
   const store = createSessionStore(db);
   const outbox = createOutbox(db, { redact: createRedactor(secretsOf(config, env)) });
   const tail = createTail({ db, outbox, store, log, ...o.tail });
-  const workspaces = o.workspaces ?? createWorkspaceManager({ dataDir: workerDir(config) });
+  const workspaces = o.workspaces ?? createWorkspaceManager(config);
   // the transport and the supervisor need each other: the supervisor only calls `kick` after start
   let kick: (id?: string) => void = () => {};
   const supervisor = createSupervisor({

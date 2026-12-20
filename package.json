@@ -6,7 +6,7 @@
   ],
   "type": "module",
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json",
+    "typecheck": "bun check",
     "test": "bun test",
     "test:integration": "NIRVANA_INTEGRATION=1 bun test packages/agents/test/integration packages/workspaced/test/e2e.integration.test.ts",
     "db:generate": "bun run --cwd packages/db generate && bun run --cwd packages/workspaced generate",
@@ -24,7 +24,6 @@
     "@firfi/quint-connect": "^4.0.0",
     "@types/bun": "latest",
     "oxfmt": "^0.83.0",
-    "oxlint": "^1.98.0",
-    "typescript": "^7.0.2"
+    "oxlint": "^1.98.0"
   }
 }

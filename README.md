@@ -20,8 +20,10 @@ NIRVANA_ADMIN_TOKEN=<secret> bun run nirvanad
 export NIRVANA_ADMIN_TOKEN=<secret>            # NIRVANA_URL defaults to ws://127.0.0.1:7878/ws
 bun run nirvana worker add --runner claude --runner pi
 
-# 3. the worker daemon, `workspaced` (one per data directory; its data lives in $NIRVANA_DATA_DIR/worker-<name>)
-NIRVANA_WORKER_NAME=w1 NIRVANA_WORKER_TOKEN=<token from step 2> NIRVANA_WORKER_RUNNERS=claude,pi \
+# 3. the worker daemon, `workspaced` (its name defaults to the host name; set NIRVANA_WORKER_NAME to run several on one
+#    host. State in $XDG_DATA_HOME/nirvana/worker-<name>, default ~/.local/share/nirvana/worker-<name>; mirrors in
+#    ~/nirvana/checkouts/<name>, workspaces in ~/nirvana/worktrees)
+NIRVANA_WORKER_TOKEN=<token from step 2> NIRVANA_WORKER_RUNNERS=claude,pi \
   NIRVANA_CREDENTIAL_ENV=CLAUDE_CODE_OAUTH_TOKEN bun run workspaced
 
 # 4. a task, and its transcript
@@ -31,11 +33,11 @@ bun run nirvana task get <task-id>
 ```
 
 The agent's output is the branch `agent/<task-id>` in the daemon's mirror of the repository
-(`$NIRVANA_DATA_DIR/worker-<name>/mirrors/`). Nothing is pushed anywhere. Workspaces are kept after every outcome; once a
+(`~/nirvana/checkouts/<name>/`). Nothing is pushed anywhere. Workspaces are kept after every outcome; once a
 task's session is finished, remove its workspace (the branch stays) with
 
 ```sh
-NIRVANA_WORKER_NAME=w1 bun run workspaced cleanup <task-id>    # same NIRVANA_DATA_DIR as the daemon
+bun run workspaced cleanup <task-id>    # same HOME, XDG_DATA_HOME and NIRVANA_WORKER_NAME as the daemon
 ```
 
 It refuses a task whose session is still running or not yet settled, and an unknown task. See

@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { assertTaskId } from "@nirvana/workspace";
-import { workerDbPath, workerDir, type WorkerLocation } from "./config.ts";
+import { workerDbPath, type WorkerLocation } from "./config.ts";
 import { openWorkerDb } from "./db.ts";
 import { leaderStatus, readChildIdentity } from "./identity.ts";
 import { liveGroupMembers, markedMembers } from "./quiesce.ts";
@@ -38,10 +38,11 @@ function liveSessionProcesses(row: SessionRow): number[] {
 export async function cleanupTask(
   config: WorkerLocation,
   taskId: string,
-  workspaces: Pick<WorkspaceManager, "cleanup"> = createWorkspaceManager({ dataDir: workerDir(config) }),
+  workspaces: Pick<WorkspaceManager, "cleanup"> = createWorkspaceManager(config),
 ): Promise<string | null> {
   const dbPath = workerDbPath(config);
-  if (!existsSync(dbPath)) throw new Error(`no worker database at ${dbPath}: check NIRVANA_DATA_DIR and NIRVANA_WORKER_NAME`);
+  if (!(await Bun.file(dbPath).exists()))
+    throw new Error(`no worker database at ${dbPath}: check NIRVANA_WORKER_NAME (default: the host name) and XDG_DATA_HOME`);
   const { sqlite, db } = openWorkerDb(dbPath, { migrate: false });
   try {
     const rows = createSessionStore(db).forTask(taskId);
@@ -65,8 +66,13 @@ export async function cleanupTask(
       const workspace = workspaceOf(row.workspace);
       if (!workspace) {
         assertTaskId(taskId);
-        const path = join(workerDir(config), "ws", taskId);
-        if (existsSync(path)) {
+        const path = join(config.worktreesDir, taskId);
+        if (
+          await stat(path).then(
+            () => true,
+            () => false,
+          )
+        ) {
           throw new Error(
             `task ${taskId}: ${path} exists without a saved handle (the daemon stopped between creating the workspace and recording it); it needs recovery, left alone`,
           );

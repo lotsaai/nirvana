@@ -1,5 +1,4 @@
-import { existsSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   assertTaskId,
@@ -21,8 +20,10 @@ export const DEFAULT_CLEAN_NAMES = ["node_modules", "dist", ".next", "target", "
 export const CLEANABLE_STATES = ["closed", "interrupted"] as const;
 
 export interface WorkspaceManagerOptions {
-  /** The worker's data directory. Mirrors live in `<dataDir>/mirrors`, workspaces (and jj hubs) in `<dataDir>/ws`. */
-  dataDir: string;
+  /** Bare mirrors live here. */
+  checkoutsDir: string;
+  /** Workspaces (and jj hubs) live here, one per task id. */
+  worktreesDir: string;
   /** Default "auto": jj when the tools allow it, else git worktree (see `createWorkspaceDriver`). */
   prefer?: "auto" | "jj" | "worktree";
   /** Plain directory names (no slashes or glob characters) of ignored output `cleanup` may delete, at any depth. */
@@ -108,8 +109,8 @@ async function unlockRegistration(mirror: string, path: string): Promise<void> {
 const SAFE_NAME = /^[A-Za-z0-9._-]+$/u;
 
 export function createWorkspaceManager(opts: WorkspaceManagerOptions): WorkspaceManager {
-  const dataDir = resolve(opts.dataDir);
-  const wsRoot = join(dataDir, "ws");
+  const checkoutsDir = resolve(opts.checkoutsDir);
+  const wsRoot = resolve(opts.worktreesDir);
   const driver = opts.driver ?? createWorkspaceDriver({ root: wsRoot, prefer: opts.prefer ?? "auto" });
   const cleanNames = opts.cleanNames ?? DEFAULT_CLEAN_NAMES;
   for (const n of cleanNames) {
@@ -149,7 +150,13 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
     } catch {
       destroyFailed = true;
     }
-    if (destroyFailed || existsSync(path)) {
+    if (
+      destroyFailed ||
+      (await stat(path).then(
+        () => true,
+        () => false,
+      ))
+    ) {
       await rm(path, { recursive: true, force: true });
       await destroy();
     }
@@ -160,7 +167,7 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
 
     async create({ taskId, repo, baseRef, recover }) {
       ownedPath(taskId);
-      const mirror = await ensureMirror(dataDir, repo);
+      const mirror = await ensureMirror(checkoutsDir, repo);
       await fetchMirror(mirror);
       const base = await resolveBase(mirror, baseRef);
       if (recover) await recoverPartial(taskId, mirror);
@@ -190,7 +197,12 @@ export function createWorkspaceManager(opts: WorkspaceManagerOptions): Workspace
           );
         }
       }
-      if (existsSync(workspace.path)) {
+      if (
+        await stat(workspace.path).then(
+          () => true,
+          () => false,
+        )
+      ) {
         await driver.checkpoint(workspace);
         await removeBuildOutput(workspace.path, cleanNames);
       }

@@ -2,7 +2,7 @@
 
 The worker daemon, `workspaced` (design `docs/design/v0.md`, sections 3 and 7). So far it holds the workspace side only:
 
-- `createWorkspaceManager({ dataDir })`: `create` (mirror, fetch, resolve the base to a commit id, driver `create`;
+- `createWorkspaceManager({ checkoutsDir, worktreesDir })`: `create` (mirror, fetch, resolve the base to a commit id, driver `create`;
   `recover: true` first removes what a create that died before saving its handle left), `checkpoint`, and `cleanup`
   (the only way a workspace is removed; state must be `closed` or `interrupted`, and the session's process group must have
   no live member: cleanup never sends a signal).
@@ -13,8 +13,10 @@ The worker daemon, `workspaced` (design `docs/design/v0.md`, sections 3 and 7). 
 
 The transport side (worker.db, `src/schema.ts`; migrations generated with `bun run db:generate`):
 
-- `loadConfig`: environment-only configuration (worker name, token, control plane URL, data dir, slots, tags, runners,
-  credential variable names for redaction).
+- `loadConfig`: environment-only configuration (worker name, token, control plane URL, slots, tags, runners,
+  credential variable names for redaction). Directories: state (worker.db, session logs) in the OS data directory from
+  `env-paths` (`$XDG_DATA_HOME/nirvana` on Linux); bare mirrors in `~/nirvana/checkouts/<name>`; workspaces in
+  `~/nirvana/worktrees`.
 - `createSessionStore`: the `sessions` table; `journalClaim` writes a claim reply (or an adopted lease) as `claimed`
   under UNIQUE(lease_id), so a duplicate reply reuses the row.
 - `createOutbox`: `enqueue` is the only way a row enters the outbox: redact, bound (128 KiB per string leaf, 256 KiB per
@@ -39,8 +41,8 @@ The daemon (`bun run workspaced`; environment as in `loadConfig`; add the variab
   writes `result.json`; its environment is PATH, HOME and the credential variables, never the worker token. An adapter
   run that settles `waiting` becomes a `failed` result (answers are M4).
 - `workspaced cleanup <task-id>` (`bun run workspaced cleanup <task-id>`): removes one finished task's workspace through
-  `WorkspaceManager.cleanup` (checkpoint, allowlisted build output, strict destroy). It reads `NIRVANA_WORKER_NAME` and
-  `NIRVANA_DATA_DIR` (the token is not needed) and exits 0 when the workspace is gone (also when it already was), 1 when
+  `WorkspaceManager.cleanup` (checkpoint, allowlisted build output, strict destroy). It reads `NIRVANA_WORKER_NAME`
+  (default: the host name), `HOME` and the state directory (the token is not needed) and exits 0 when the workspace is gone (also when it already was), 1 when
   it refuses (session not `closed`/`interrupted`, live process group, unknown task, uncommitted work or an ignored
   `.env` in the workspace), 2 on bad usage. Only that task's workspace is touched; the `agent/<task-id>` branch stays in
   the mirror.

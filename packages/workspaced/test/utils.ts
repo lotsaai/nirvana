@@ -40,6 +40,8 @@ export function testConfig(over: Partial<WorkspacedConfig> & { dataDir: string; 
     runners: ["claude"],
     credentialEnv: [],
     version: "test",
+    checkoutsDir: join(over.dataDir, "checkouts"),
+    worktreesDir: join(over.dataDir, "worktrees"),
     ...over,
   };
 }

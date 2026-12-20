@@ -54,7 +54,7 @@ test.skipIf(noJj !== undefined)(
     expect(Date.now() - t0).toBeLessThan(20_000); // create -> claim -> workspace -> agent -> transcript
 
     // the output is the branch in the daemon's mirror: one commit on the base, with the file
-    const mirror = mirrorPath(join(stack.dataDir, "worker-w1"), up.bare);
+    const mirror = mirrorPath(stack.checkoutsDir, up.bare);
     const branch = `agent/${taskId}`;
     const commit = await git(mirror, "rev-parse", branch);
     expect(await git(mirror, "rev-parse", `${branch}~1`)).toBe(up.c2);
@@ -62,7 +62,7 @@ test.skipIf(noJj !== undefined)(
     expect(await git(mirror, "show", `${branch}:agent.txt`)).toBe(`written by ${taskId}`);
 
     // nothing cleans up: the workspace is still there once the session is closed
-    const workspace = join(stack.dataDir, "worker-w1", "ws", taskId);
+    const workspace = join(stack.worktreesDir, taskId);
     await waitFor(() => stack.sessionState(taskId) === "closed", "the session to be closed");
     expect(existsSync(workspace)).toBe(true);
 

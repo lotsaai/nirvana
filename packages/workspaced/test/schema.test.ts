@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { newId } from "@nirvana/protocol";
 import { createWorkerDb, migrateWorkerDb, openWorkerDb, workerDbPath, workerDir, sessionDir, loadConfig, secretsOf } from "../src/index.ts";
@@ -59,7 +61,9 @@ test("no fencing number anywhere: lease ids are compared for equality", () => {
 
 test("config: required values, validation, paths and the redaction secrets", () => {
   const token = canary("tok");
-  const base = { NIRVANA_WORKER_NAME: "w1", NIRVANA_WORKER_TOKEN: token, NIRVANA_DATA_DIR: "/tmp/nv" };
+  const base = { NIRVANA_WORKER_NAME: "w1", NIRVANA_WORKER_TOKEN: token };
+  const xdg = process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME = "/tmp/nv"; // env-paths reads the process environment
   const c = loadConfig({
     ...base,
     NIRVANA_WORKER_SLOTS: "3",
@@ -67,6 +71,8 @@ test("config: required values, validation, paths and the redaction secrets", () 
     NIRVANA_WORKER_RUNNERS: "pi",
     NIRVANA_CREDENTIAL_ENV: "API_KEY,OTHER",
   });
+  if (xdg === undefined) delete process.env.XDG_DATA_HOME;
+  else process.env.XDG_DATA_HOME = xdg;
   expect(c).toMatchObject({
     name: "w1",
     slots: 3,
@@ -74,11 +80,13 @@ test("config: required values, validation, paths and the redaction secrets", () 
     runners: ["pi"],
     credentialEnv: ["API_KEY", "OTHER"],
     cpUrl: "ws://127.0.0.1:7878/ws",
-    dataDir: "/tmp/nv",
+    dataDir: "/tmp/nv/nirvana",
+    checkoutsDir: join(homedir(), "nirvana", "checkouts", "w1"),
+    worktreesDir: join(homedir(), "nirvana", "worktrees"),
   });
-  expect(workerDir(c)).toBe("/tmp/nv/worker-w1");
-  expect(workerDbPath(c)).toBe("/tmp/nv/worker-w1/worker.db");
-  expect(sessionDir(c, "abc")).toBe("/tmp/nv/worker-w1/sessions/abc");
+  expect(workerDir(c)).toBe("/tmp/nv/nirvana/worker-w1");
+  expect(workerDbPath(c)).toBe("/tmp/nv/nirvana/worker-w1/worker.db");
+  expect(sessionDir(c, "abc")).toBe("/tmp/nv/nirvana/worker-w1/sessions/abc");
   const key = canary("key");
   expect(secretsOf(c, { API_KEY: key })).toEqual([token, key]);
   for (const bad of [

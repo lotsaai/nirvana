@@ -5,7 +5,7 @@ import { acquireDataLock, createDaemon } from "./daemon.ts";
 // The worker daemon process. Configuration is environment only (see `loadConfig`), plus for tests:
 //   NIRVANA_TEST_ADAPTER  `<module path>#<export>`: run that fake adapter in every session child instead of Claude or Pi.
 //   workspaced cleanup <task-id>  remove one finished task's workspace (the agent/<task-id> branch stays); needs only
-//                              NIRVANA_WORKER_NAME and NIRVANA_DATA_DIR. Exit 0 done, 1 refused, 2 bad usage.
+//                              NIRVANA_WORKER_NAME (and the same HOME, XDG_DATA_HOME). Exit 0 done, 1 refused, 2 bad usage.
 // Children keep running when this process stops: a restart reattaches to them through their logs.
 
 const [command, ...rest] = process.argv.slice(2);

@@ -4,10 +4,10 @@ import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startHarness, type Harness } from "@nirvana/nirvanad/test-utils";
-import { createWorkspaceManager, mirrorPath, workerDir } from "../src/index.ts";
+import { createWorkspaceManager, mirrorPath } from "../src/index.ts";
 import { boot, prompt, reapAndRemove, type Booted, type BootOptions } from "./daemon-utils.ts";
 import { git, isolateHome, makeUpstream, noGit, noJj, type Upstream } from "./helpers.ts";
-import { alive, canary, gone, waitFor } from "./utils.ts";
+import { alive, canary, gone, testConfig, waitFor } from "./utils.ts";
 
 // The whole daemon (supervisor, child, transport) against the real control plane from PR2: real WebSocket on
 // loopback, real control.db, real git and jj where a workspace matters. Offline.
@@ -71,13 +71,13 @@ for (const [prefer, skip] of [
   describe.skipIf(!!skip)(`#7 checkpoint before the result (${prefer} driver)`, () => {
     test("agent/<id> is at the agent's finished commit when the control plane first sees the task done; the workspace is kept", async () => {
       const s = await setup();
-      const config = { dataDir: s.dir, name: "w1" };
-      const d = s.boot({ workspaces: createWorkspaceManager({ dataDir: workerDir(config), prefer }) });
+      const config = testConfig({ dataDir: s.dir, cpUrl: "" });
+      const d = s.boot({ workspaces: createWorkspaceManager({ ...config, prefer }) });
       await d.start();
       const taskId = await s.h.createTask({ repo: up.bare, base_ref: "main", prompt: prompt({ events: 2, commit: "agent.txt" }) });
       await waitFor(() => cpTask(s.h, taskId) === "done", "the task to be done");
       // the moment `done` is visible the output branch must already be there
-      const mirror = mirrorPath(workerDir(config), up.bare);
+      const mirror = mirrorPath(config.checkoutsDir, up.bare);
       const ws = must(d.store.forTask(taskId)[0], "d.store.forTask(taskId)[0]").workspace as { path: string; branch: string };
       const head = await git(ws.path, "rev-parse", "HEAD");
       expect(await git(mirror, "rev-parse", `refs/heads/${ws.branch}`)).toBe(head);

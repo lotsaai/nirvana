@@ -1,4 +1,4 @@
-import { closeSync, linkSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, linkSync, openSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentAdapter, ResultEnvelope, SessionSpec } from "@nirvana/agents";
 import type { Json } from "@nirvana/protocol";
@@ -70,7 +70,7 @@ export async function runChild(dir: string): Promise<number> {
   let log = -1;
   const fail = (summary: string) => writeFileAtomic(join(dir, RESULT_FILE), JSON.stringify({ status: "failed", summary }));
   try {
-    const c = JSON.parse(readFileSync(join(dir, SPEC_FILE), "utf8")) as ChildSpec;
+    const c = (await Bun.file(join(dir, SPEC_FILE)).json()) as ChildSpec;
     log = openSync(join(dir, "events.jsonl"), "a", 0o600);
     const adapter = await loadAdapter(c);
     const run = adapter.start(c.spec, c.workspace);

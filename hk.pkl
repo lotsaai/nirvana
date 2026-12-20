@@ -22,8 +22,8 @@ local linters = new Mapping<String, Step> {
   ["typecheck"] = new Step {
     glob = List("**/*.ts", "**/*.tsx", "tsconfig*.json", "package.json")
     exclude = List("**/.agents/skills/**")
-    check = "node_modules/.bin/tsc -p tsconfig.json"
-    fix = "node_modules/.bin/tsc -p tsconfig.json"
+    check = "bun check"
+    fix = "bun check"
     check_first = true
     depends = List("oxfmt", "oxlint")
   }
