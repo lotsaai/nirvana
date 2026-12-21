@@ -3,20 +3,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run, runChecked, safeEnv } from "../src/index.ts";
 
+/** The jj config of the isolated home: a test identity. */
+export const JJ_TEST_CONFIG = '[user]\nname = "t"\nemail = "t@t"\n';
+
 /**
- * Isolate the process from the developer's git/jj configuration: HOME points at an empty directory (the drivers'
- * allowlisted env inherits HOME, so global git config is not found) and helper commands get their own identity.
+ * Isolate the process from the developer's git/jj configuration: HOME points at a fresh directory (the drivers'
+ * allowlisted env inherits HOME, so the developer's global git and jj config are not found). That home holds a jj
+ * config with a test identity; git helper commands pass theirs with `-c`.
  * Call from beforeAll, and the returned function from afterAll.
  */
 export async function isolateHome(): Promise<{ dir: string; restore: () => Promise<void> }> {
   const dir = await mkdtemp(join(tmpdir(), "nirvana-ws-test-"));
   const home = join(dir, "home");
-  await mkdir(home, { recursive: true });
+  await mkdir(join(home, ".config", "jj"), { recursive: true });
+  await writeFile(join(home, ".config", "jj", "config.toml"), JJ_TEST_CONFIG);
   const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
   process.env.HOME = home;
   delete process.env.XDG_CONFIG_HOME;
-  await writeFile(join(dir, "jj-config.toml"), "");
-  jjConfigPath = join(dir, "jj-config.toml");
   return {
     dir,
     restore: async () => {
@@ -28,8 +31,6 @@ export async function isolateHome(): Promise<{ dir: string; restore: () => Promi
     },
   };
 }
-
-let jjConfigPath = "/dev/null";
 
 export const git = async (cwd: string, ...args: string[]) =>
   (
@@ -43,15 +44,9 @@ export const git = async (cwd: string, ...args: string[]) =>
 export const gitRun = (cwd: string, ...args: string[]) =>
   run(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], cwd, safeEnv({ GIT_TERMINAL_PROMPT: "0" }));
 
-/** jj with the same isolation the driver applies, for tests that act as the agent. */
+/** jj as the agent runs it: with the isolated home's config. */
 export const jj = async (cwd: string, ...args: string[]) =>
-  (
-    await runChecked(
-      ["jj", "--no-pager", "--color=never", ...args],
-      cwd,
-      safeEnv({ JJ_CONFIG: jjConfigPath, JJ_USER: "t", JJ_EMAIL: "t@t" }),
-    )
-  ).trim();
+  (await runChecked(["jj", "--no-pager", "--color=never", ...args], cwd, safeEnv())).trim();
 
 /** A seed repo with one commit on main, and a bare mirror clone of it. Returns both paths. */
 export async function makeRepos(dir: string): Promise<{ seed: string; mirror: string }> {

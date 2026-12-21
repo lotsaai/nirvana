@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, rename, rm } from "node:fs/promises";
+import { mkdir, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { run, runChecked, safeEnv, type RunOptions } from "./exec.ts";
 import {
@@ -33,9 +33,6 @@ export interface JjDriverOptions {
   lockStaleMs?: number;
 }
 
-const JJ_USER = "nirvana";
-const JJ_EMAIL = "nirvana@localhost";
-
 const lines = (s: string) =>
   s
     .split("\n")
@@ -50,21 +47,15 @@ const lines = (s: string) =>
  */
 export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
   const root = resolve(opts.root);
-  const configPath = join(root, ".jj-config.toml");
 
-  /** jj config comes only from a driver-owned empty file, never the user's; identity is fixed so jj never warns. */
-  const jjEnv = () => safeEnv({ JJ_CONFIG: configPath, JJ_USER, JJ_EMAIL, GIT_TERMINAL_PROMPT: "0" });
+  /** jj runs with the worker user's own config and identity, as git does. */
+  const jjEnv = () => safeEnv({ GIT_TERMINAL_PROMPT: "0" });
   const jjArgs = (args: string[]) => ["jj", "--no-pager", "--color=never", ...args];
   const jj = (args: string[], cwd: string) => run(jjArgs(args), cwd, jjEnv());
   const jjChecked = (args: string[], cwd: string, o?: RunOptions) => runChecked(jjArgs(args), cwd, jjEnv(), o);
   /** Parsed jj output feeds safety decisions: never accept truncated output, and no graph decoration. */
   const jjLines = async (revset: string, cwd: string, template = 'commit_id ++ "\\n"') =>
     lines(await jjChecked(["log", "--no-graph", "-r", revset, "-T", template], cwd, LISTING));
-
-  async function ensureConfig(): Promise<void> {
-    await mkdir(root, { recursive: true });
-    await appendFile(configPath, ""); // creates it empty if absent
-  }
 
   const hubPathFor = (repo: string) => jjHubPath(root, repo);
   const worktreeLocked = <T>(repo: string, fn: () => Promise<T>) => withWorktreeLock(root, repo, fn, opts.lockStaleMs ?? LOCK_STALE_MS);
@@ -175,7 +166,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         throw new Error(`branch ${branch} already exists in ${repo}; refusing to reuse it`);
       }
 
-      await ensureConfig();
+      await mkdir(root, { recursive: true });
       const hub = await ensureHub(repo);
       // The hub only sees refs it has imported. A base fetched into the mirror with plain git is invisible to
       // revsets (and resolves to nothing) until imported, so import before resolving it.
@@ -317,7 +308,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
     },
 
     exec(ws: Workspace, argv: string[], env?: Record<string, string>, eopts?: ExecOptions) {
-      return run(argv, ws.path, safeEnv({ JJ_USER, JJ_EMAIL, ...env }), eopts);
+      return run(argv, ws.path, safeEnv(env), eopts);
     },
   };
 }

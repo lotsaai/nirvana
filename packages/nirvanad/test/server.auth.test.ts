@@ -1,7 +1,7 @@
 import { must } from "./helpers.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { tasks, workers } from "@nirvana/db";
-import { newId, type Json } from "@nirvana/protocol";
+import { MAX_EVENT_BYTES, newId, type Json } from "@nirvana/protocol";
 import { AdminClient } from "../src/index.ts";
 import { FakeWorker, startHarness, type Harness } from "./utils/index.ts";
 
@@ -96,7 +96,7 @@ describe("auth", () => {
   test("a frame over maxPayloadLength drops the connection", async () => {
     h = await startHarness();
     const a = await h.track(await AdminClient.connect(h.url, h.adminToken));
-    a["ws"].send(JSON.stringify({ t: "task.list", rid: newId(), pad: "x".repeat(5 * 1024 * 1024) }));
+    a["ws"].send(JSON.stringify({ t: "task.list", rid: newId(), pad: "x".repeat(33 * 1024 * 1024) }));
     await a.whenClosed();
     expect(must(a.closed, "a.closed").code).toBe(1009);
   });
@@ -127,7 +127,7 @@ describe("bad frames", () => {
     const c = await worker.claim(taskId);
     const sid = newId();
     await worker.open({ task_id: taskId, lease_id: c.lease_id as string, session_id: sid });
-    const nack = await worker.events(sid, c.lease_id as string, [{ n: 1, payload: { s: "x".repeat(128 * 1024 + 1) } }]);
+    const nack = await worker.events(sid, c.lease_id as string, [{ n: 1, payload: { s: "x".repeat(MAX_EVENT_BYTES) } }]);
     expect(nack).toMatchObject({ t: "nack", reason: "bad_frame" });
     const r = await h.admin.request({ t: "transcript.read", session_id: sid });
     expect(r.events).toEqual([]);

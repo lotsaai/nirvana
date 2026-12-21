@@ -1,4 +1,13 @@
 {
   "printWidth": 140,
-  "ignorePatterns": [".nsh/**", "target/**", "app/assets/**", ".agents/**", ".omp/**"]
+  "ignorePatterns": [
+    ".nsh/**",
+    "target/**",
+    "app/assets/**",
+    ".agents/**",
+    ".omp/**",
+    "verification/v0/briefs/**",
+    "verification/v0/units/**",
+    "verification/v0/replies/**"
+  ]
 }

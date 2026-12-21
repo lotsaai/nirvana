@@ -1,9 +1,9 @@
 import { must } from "../src/must.ts";
 import { afterEach, describe, setDefaultTimeout, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { newId, type Json } from "@nirvana/protocol";
+import { MAX_EVENT_BYTES, newId, type Json } from "@nirvana/protocol";
 import type { Workspace } from "@nirvana/workspace";
 import {
   RESULT_FILE,
@@ -577,6 +577,26 @@ describe("recovery table", () => {
       status: "completed",
       summary: "done",
     });
+  });
+
+  test("a result over the event size limit settles the session as failed", async () => {
+    const s = setup();
+    const f = freezeAt("running");
+    const d1 = s.boot({ workspaces: s.workspaces, faults: f.faults });
+    await d1.start();
+    const { id } = await s.offer(d1, { events: 3 });
+    await f.reached;
+    const row = must(d1.store.get(id), "d1.store.get(id)");
+    await d1.crash();
+    await waitFor(() => existsSync(join(row.dir, RESULT_FILE)), "the child to finish");
+    await gone(must(row.pid, "row.pid"));
+    writeFileSync(join(row.dir, RESULT_FILE), JSON.stringify({ status: "completed", summary: "x".repeat(MAX_EVENT_BYTES) }));
+    const d2 = s.boot({ workspaces: s.workspaces });
+    await d2.start();
+    await waitFor(() => must(d2.store.get(id), "d2.store.get(id)").state === "closed", "closed");
+    const last = must(must(s.cp.events.get(id), "s.cp.events.get(id)").at(-1), "value").payload;
+    expect(last).toMatchObject({ status: "failed" });
+    expect(JSON.stringify(last)).toContain("exceeds the limit");
   });
 
   test("interrupted with a recorded group: the next daemon kills it and forgets the pgid; the outbox stays empty", async () => {

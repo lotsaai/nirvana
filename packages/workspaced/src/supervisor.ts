@@ -402,10 +402,17 @@ export function createSupervisor(o: SupervisorOptions) {
     }
     await fault("settle:checkpointed", id);
     const settled = row;
-    outbox.enqueueResult(id, result, (tx) => {
-      if (quiescent) forgetGroup(settled, tx); // the group is known empty: nothing may ever signal this number again
-      o.faults?.inSettleTx?.(tx, id);
-    });
+    const queue = (r: { [key: string]: Json }) =>
+      outbox.enqueueResult(id, r, (tx) => {
+        if (quiescent) forgetGroup(settled, tx); // the group is known empty: nothing may ever signal this number again
+        o.faults?.inSettleTx?.(tx, id);
+      });
+    try {
+      queue(result);
+    } catch (e) {
+      if (!(e instanceof EnqueueError) || e.code !== "bad_event") throw e;
+      queue(failed(`the result was rejected: ${e.message}`)); // e.g. over the event size limit; retrying it would never end
+    }
     kick(id);
   }
 

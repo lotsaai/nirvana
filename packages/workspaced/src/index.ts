@@ -14,7 +14,7 @@ export { createWorkerDb, migrateWorkerDb, openWorkerDb, IMMEDIATE, WORKER_MIGRAT
 export * as workerSchema from "./schema.ts";
 export { FINAL_STATES, SESSION_STATE, type SessionState } from "./schema.ts";
 export { createSessionStore, isFinal, type JournalInput, type SessionRow, type SessionStore } from "./store.ts";
-export { EnqueueError, boundPayload, createOutbox, type Outbox, type OutboxEvent } from "./outbox.ts";
+export { EnqueueError, createOutbox, type Outbox, type OutboxEvent } from "./outbox.ts";
 export { EVENTS_FILE, createTail, type Tail, type TailOptions } from "./tail.ts";
 export {
   DEFAULT_TIMING,

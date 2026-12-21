@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { startHarness, type Harness } from "@nirvana/nirvanad/test-utils";
-import { MAX_STRING_BYTES, type Json } from "@nirvana/protocol";
+import { MAX_EVENT_BYTES, type Json } from "@nirvana/protocol";
 import { canary, logLine, makeDaemon, waitFor, type Daemon } from "./utils.ts";
 import { must } from "../src/must.ts";
 
@@ -94,23 +94,18 @@ test("#9 a canary credential in a tailed event and in the terminal payload reach
   expect(cpDump).toContain("[redacted]");
 });
 
-test("#6 an event of 3 x 128 KiB strings is bounded to {truncated, bytes} and accepted by the control plane; a 200 KiB string is cut", async () => {
+test("#6 an event over the limit is rejected on the worker and recorded as invalid_line; a 200,000-byte string is stored whole", async () => {
   const { h, d } = await setup();
   const { row } = await claimed(h, d);
   d.setRunning(row.id);
-  const big = "x".repeat(MAX_STRING_BYTES);
-  logLine(row.dir, "tool_result", { a: big, b: big, c: big });
+  logLine(row.dir, "tool_result", { big: "x".repeat(MAX_EVENT_BYTES) });
   logLine(row.dir, "tool_result", { one: "y".repeat(200_000) });
   d.tail.drain(row.id);
   await waitFor(() => d.outbox.count(row.id) === 0, "both events acked");
   const [first, second] = await transcript(h, row.id);
-  expect(must(first, "first").payload).toMatchObject({ truncated: true });
-  expect(must(first, "first").payload.bytes).toBeGreaterThan(3 * MAX_STRING_BYTES);
-  expect(must(second, "second").payload.one).toHaveLength(MAX_STRING_BYTES);
-  // a result that is too big still settles the task: it keeps its status
-  d.outbox.enqueueResult(row.id, { status: "failed", a: big, b: big, c: big });
-  await waitFor(() => must(d.store.get(row.id), "the session").state === "closed", "the oversized result to be accepted");
-  expect(cpTask(h, row.taskId)).toBe("failed");
+  expect(must(first, "first").type).toBe("invalid_line");
+  expect(must(first, "first").payload.error).toContain("exceeds the limit");
+  expect(must(second, "second").payload.one).toHaveLength(200_000);
 });
 
 test("#1 a claim reply the control plane never delivered is adopted from hello_ok.leases: one session row", async () => {

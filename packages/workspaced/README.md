@@ -19,8 +19,8 @@ The transport side (worker.db, `src/schema.ts`; migrations generated with `bun r
   `~/nirvana/worktrees`.
 - `createSessionStore`: the `sessions` table; `journalClaim` writes a claim reply (or an adopted lease) as `claimed`
   under UNIQUE(lease_id), so a duplicate reply reuses the row.
-- `createOutbox`: `enqueue` is the only way a row enters the outbox: redact, bound (128 KiB per string leaf, 256 KiB per
-  event, else `{truncated, bytes}`), insert under the event's UUID v7 id, in one transaction; rows keep emit order by
+- `createOutbox`: `enqueue` is the only way a row enters the outbox: redact, reject an event over 7 MiB (`bad_event`),
+  insert under the event's UUID v7 id, in one transaction; rows keep emit order by
   insertion. `enqueueResult` also sets `result_queued` and the state `settled`; `ack` deletes exactly the named ids (the
   queued result among them closes the session); `interrupt` drops the outbox.
 - `createTail`: reads `events.jsonl` (one JSON object `{id, ts?, type, payload?}` per line) from `log_offset`, enqueues
@@ -55,3 +55,38 @@ The daemon (`bun run workspaced`; environment as in `loadConfig`; add the variab
 
 Tests need real git (and jj for the jj driver) and skip with a warning without them. They are offline: upstreams are
 local bare repositories and nothing is pushed anywhere.
+
+## Mirror, base ref, recovery and cleanup
+
+**Owned by the worker daemon (`@nirvana/workspaced`).** The drivers never fetch; the daemon does, and keeps the
+mirror and everything around it:
+
+- _Mirror._ One bare mirror per source repository, `~/nirvana/checkouts/<worker>/<sha256(repo)[:16]>.git`, fetched with
+  `git fetch --prune --no-tags origin` and the refspecs `+refs/heads/*:refs/heads/*`, `^refs/heads/agent`,
+  `^refs/heads/agent/*`, `+refs/tags/*:refs/tags/*`. `agent` and `agent/*` are the daemon's own namespace and are never
+  mirrored (an upstream branch named `agent` would make every `agent/<execution-id>` uncreatable, and prune must not touch
+  the agents' branches); `refs/jj/*` is not matched either. The fetch holds the same per-repository in-process mutex as
+  `destroy({ deleteBranch: true })`, so the two never interleave; one daemon process owns a mirror. Re-writing the refspecs (only when they differ) takes the
+  same lock. A relative local repository path is made absolute before it is hashed and stored.
+- _Base ref._ A task's base is resolved in the mirror to a commit id, and that id (not the name) is passed to the driver
+  and stored as `baseSha`. A short name is looked up as `refs/heads/<n>` and `refs/tags/<n>` (two different commits is an
+  error), a full `refs/heads/*` or `refs/tags/*` ref exactly, annotated tags are peeled to their commit, and a raw commit
+  id must be full length, lowercase, a commit, and reachable from a branch or tag that is not an `agent` ref. Revision
+  syntax (`main~1`, `@{u}`), `HEAD`, `FETCH_HEAD`, `refs/pull/*`, `refs/jj/*` and `agent` refs are rejected (shape check
+  in `@nirvana/protocol`, then again on the expanded ref); the drivers would otherwise evaluate such expressions.
+- _Partial create._ The daemon owns `~/nirvana/worktrees/<execution-id>`. A create that died before its handle was saved is recovered by
+  unlocking a registration of that exact path that an interrupted `git worktree add` left locked, then destroying a handle
+  rebuilt from the execution id (`reconstructWorkspace`, `jjHubPath`) with `discardChanges` and
+  `deleteBranch`, deleting the directory if that destroy fails or leaves it, destroying again, then creating. Only valid
+  before an agent has run in the workspace.
+- _Quiescence._ Before a checkpoint, a destroy or a terminal result, the execution's process group is sent SIGKILL and
+  polled until no live (non-zombie) process has that group id (Linux `/proc`); an unkillable group fails the execution and
+  leaves the workspace alone. This is done by the execution runner when the child ends, where the process identity is
+  known, not by cleanup.
+- _Cleanup._ Workspaces are kept. Only a cancel deletes one (Task lifecycle). An explicit cleanup (`workspaced cleanup <execution-id>`), allowed only for executions that
+  ended with a result or are `interrupted` and whose process group has no live member (cleanup never signals: it can run long after
+  the execution ended, when a stored pgid may have been reused, so a live group just blocks it), runs `checkpoint`, deletes the ignored files under allowlisted
+  directory names (`node_modules`, `dist`, `.next`, `target`, `.turbo`, `.cache`, at any depth) with `git clean -fdX` on
+  literal paths (a glob pathspec would also delete the ignored `.jj/`), then runs the strict `destroy`. Any other ignored
+  file (`.env`) or uncommitted work still blocks it, and the `agent/<execution-id>` branch stays in the mirror: it is the
+  execution's output. A completed execution is published as a PR (Task lifecycle).

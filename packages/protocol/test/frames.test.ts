@@ -5,7 +5,7 @@ import {
   AdminFrame,
   HelloFrame,
   MAX_BATCH_EVENTS,
-  MAX_STRING_BYTES,
+  MAX_EVENT_BYTES,
   ServerFrame,
   WORKER_FRAME_TYPES,
   WorkerFrame,
@@ -106,18 +106,15 @@ describe("worker frames", () => {
     bad(WorkerFrame, { t: "lease_renew", rid: newId(), task_id: T, lease_id: "1" });
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: 7, events: [ev(1)] });
   });
-  test("oversized: batch count, one string over 128 KiB, event over 256 KiB", () => {
+  test("oversized: batch count, event over the limit", () => {
     const many = Array.from({ length: MAX_BATCH_EVENTS + 1 }, (_, i) => ev(i + 1));
     bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: many });
     ok(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: many.slice(0, MAX_BATCH_EVENTS) });
-    const atCap = "x".repeat(MAX_STRING_BYTES);
-    ok(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: atCap })] });
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: `${atCap}x` })] });
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { deep: [{ s: `${atCap}x` }] })] });
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { a: atCap, b: atCap, c: "y" })] }); // 256 KiB+
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { [`${atCap}k`]: 1 })] }); // key too
-    // multi-byte: 128 KiB limit is in bytes, not code units
-    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: "é".repeat(MAX_STRING_BYTES / 2 + 1) })] });
+    const room = MAX_EVENT_BYTES - Buffer.byteLength(JSON.stringify(ev(1, { s: "" })));
+    ok(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: "x".repeat(room) })] });
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: "x".repeat(room + 1) })] });
+    // multi-byte: the limit is in bytes, not code units
+    bad(WorkerFrame, { t: "session_events", session_id: S, lease_id: L, events: [ev(1, { s: "é".repeat(Math.floor(room / 2) + 1) })] });
   });
 });
 

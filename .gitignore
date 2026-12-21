@@ -8,3 +8,5 @@ dist/
 !.env.example
 .tmp/
 verification/core/
+verification/v0/
+__pycache__/

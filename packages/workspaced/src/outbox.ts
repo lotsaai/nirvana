@@ -1,5 +1,5 @@
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
-import { MAX_EVENT_BYTES, MAX_STRING_BYTES, ResultPayload, isUuidV7, newId, type Json } from "@nirvana/protocol";
+import { MAX_EVENT_BYTES, ResultPayload, isUuidV7, newId, type Json } from "@nirvana/protocol";
 import { IMMEDIATE, type WorkerDb, type WorkerTx } from "./db.ts";
 import { must } from "./must.ts";
 import { outbox, sessions } from "./schema.ts";
@@ -23,65 +23,6 @@ export class EnqueueError extends Error {
 
 export type OutboxEvent = { id: string; ts: string; type: string; payload: Json };
 
-const encoder = new TextEncoder();
-const bytesOf = (s: string) => Buffer.byteLength(s);
-
-/** The longest prefix of `s` whose UTF-8 encoding is at most `max` bytes (never splits a code point). */
-function cutString(s: string, max: number): string {
-  if (s.length * 3 <= max || bytesOf(s) <= max) return s;
-  const { read } = encoder.encodeInto(s, new Uint8Array(max));
-  return s.slice(0, read);
-}
-
-class KeyTooLong extends Error {}
-
-/** Cut every string leaf at `max` bytes (a key that long cannot be cut without merging fields: `KeyTooLong`). */
-function cutLeaves(value: Json, max: number): Json {
-  if (typeof value === "string") return cutString(value, max);
-  if (value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((v) => cutLeaves(v, max));
-  const out: { [key: string]: Json } = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (k.length * 3 > max && bytesOf(k) > max) throw new KeyTooLong();
-    // defineProperty, not assignment: an own `__proto__` key must stay a plain field
-    Object.defineProperty(out, k, { value: cutLeaves(v, max), enumerable: true, writable: true, configurable: true });
-  }
-  return out;
-}
-
-const encodedBytes = (v: Json): number => {
-  const s = JSON.stringify(v);
-  if (s === undefined) throw new EnqueueError("bad_event", "payload is not JSON-encodable");
-  return bytesOf(s);
-};
-
-/**
- * Bound an already redacted payload: each string leaf is cut at 128 KiB; if the encoded event (with its envelope)
- * still exceeds 256 KiB, the payload is replaced by `{truncated:true, bytes:N}` (N = the encoded payload size). A
- * result keeps its `status` so the control plane still accepts it as the terminal item.
- */
-export function boundPayload(type: string, ts: string, payload: Json, opts: { maxString?: number; maxEvent?: number } = {}): Json {
-  const maxString = opts.maxString ?? MAX_STRING_BYTES;
-  const maxEvent = opts.maxEvent ?? MAX_EVENT_BYTES;
-  let cut: Json | undefined;
-  let originalBytes: number | null = null;
-  try {
-    cut = cutLeaves(payload, maxString);
-  } catch (e) {
-    if (!(e instanceof KeyTooLong)) throw e;
-    originalBytes = encodedBytes(payload);
-    cut = undefined;
-  }
-  if (cut !== undefined) {
-    // the envelope is measured as the control plane measures it, with a real (fixed-width) event id
-    const size = encodedBytes({ id: newId(), ts, type, payload: cut });
-    if (size <= maxEvent) return cut;
-    originalBytes = encodedBytes(cut);
-  }
-  const status = payload !== null && typeof payload === "object" && !Array.isArray(payload) ? payload.status : undefined;
-  return { ...(type === "result" && typeof status === "string" ? { status } : {}), truncated: true, bytes: originalBytes };
-}
-
 export type OutboxOptions = { redact: Redactor; now?: Clock };
 
 export function createOutbox(db: WorkerDb, o: OutboxOptions) {
@@ -90,7 +31,7 @@ export function createOutbox(db: WorkerDb, o: OutboxOptions) {
   const notify = (sessionId: string) => listeners.forEach((l) => l(sessionId));
 
   /**
-   * Redact -> bound -> insert with the event's id, inside the caller's transaction (so the tail can advance
+   * Redact -> size check -> insert with the event's id, inside the caller's transaction (so the tail can advance
    * `log_offset` in the same one). The only way a row enters the outbox. `opts.id` is the id the line carries (a UUID
    * v7, else `bad_event`); without it the worker makes one (an item it creates itself). `opts.terminal` also records
    * `result_queued` and the state `settled`. Returns the id. Throws `EnqueueError`; nothing is written when it throws.
@@ -126,7 +67,9 @@ export function createOutbox(db: WorkerDb, o: OutboxOptions) {
       // The control plane rejects a payload that arrives as JSON null (Infinity, NaN, a function, a toJSON returning null).
       const wire = JSON.stringify(safe);
       if (wire === undefined || wire === "null") throw new EnqueueError("bad_event", "payload is not JSON-encodable");
-      safe = boundPayload(safeType, ts, safe);
+      // The whole event as the control plane measures it: the payload plus an envelope with a real (fixed-width) id.
+      const size = Buffer.byteLength(wire) + Buffer.byteLength(JSON.stringify({ id: newId(), ts, type: safeType, payload: 0 })) - 1;
+      if (size > MAX_EVENT_BYTES) throw new EnqueueError("bad_event", `event of ${size} bytes exceeds the limit of ${MAX_EVENT_BYTES}`);
     } catch (e) {
       if (e instanceof EnqueueError) throw e;
       throw new EnqueueError("bad_event", (e as Error).message); // e.g. a payload nested too deeply to walk

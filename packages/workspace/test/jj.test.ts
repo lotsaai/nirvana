@@ -12,7 +12,7 @@ import {
   type JjWorkspace,
   type Workspace,
 } from "../src/index.ts";
-import { git, gitRun, isolateHome, jj, makeRepos, must } from "./helpers.ts";
+import { git, gitRun, isolateHome, jj, JJ_TEST_CONFIG, makeRepos, must } from "./helpers.ts";
 
 const unsupported = jjUnsupportedReason(await probeTools());
 if (unsupported) console.warn(`jj driver tests skipped: ${unsupported}`);
@@ -161,27 +161,16 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
     expect(existsSync(join(f.root, f.id))).toBe(false);
   });
 
-  test("ignores the user's jj config and works without a jj identity", async () => {
-    const cfgDir = join(home.dir, "home", ".config", "jj");
-    await mkdir(cfgDir, { recursive: true });
-    await writeFile(join(cfgDir, "config.toml"), 'ui.paginate = "always"\nui.pager = "false"\nui.default-command = ["bogus"]\n');
-    const saved = { u: process.env.JJ_USER, e: process.env.JJ_EMAIL, c: process.env.JJ_CONFIG };
-    delete process.env.JJ_USER;
-    delete process.env.JJ_EMAIL;
-    delete process.env.JJ_CONFIG;
+  test("works with a user jj config that colors output and sets a pager and a default command", async () => {
+    const cfg = join(home.dir, "home", ".config", "jj", "config.toml");
+    await writeFile(cfg, `${JJ_TEST_CONFIG}[ui]\ncolor = "always"\npager = "false"\ndefault-command = ["bogus"]\n`);
     try {
       const f = fresh();
       const ws = await f.create();
       await f.driver.destroy(ws, { deleteBranch: true });
       expect(existsSync(ws.path)).toBe(false);
     } finally {
-      await rm(join(cfgDir, "config.toml"), { force: true });
-      for (const [k, v] of [
-        ["JJ_USER", saved.u],
-        ["JJ_EMAIL", saved.e],
-        ["JJ_CONFIG", saved.c],
-      ] as const)
-        if (v !== undefined) process.env[k] = v;
+      await writeFile(cfg, JJ_TEST_CONFIG);
     }
   });
 });
@@ -512,17 +501,16 @@ describe.skipIf(!!unsupported)("jj driver: destroy", () => {
 });
 
 describe.skipIf(!!unsupported)("jj driver: exec", () => {
-  test("default jj identity, caller override wins, worker secrets do not leak", async () => {
+  test("jj uses the user's identity, caller env is passed, worker secrets do not leak", async () => {
     const f = fresh();
     const ws = await f.create();
     process.env.NIRVANA_TEST_SECRET = "do-not-leak";
     try {
+      const who = await f.driver.exec(ws, ["jj", "--no-pager", "log", "--no-graph", "-r", "@", "-T", "author.email()"]);
+      expect(who.stdout.trim()).toBe("t@t");
       const r = await f.driver.exec(ws, ["env"], { EXTRA_VAR: "ok" });
-      expect(r.stdout).toContain("JJ_USER=nirvana");
       expect(r.stdout).toContain("EXTRA_VAR=ok");
       expect(r.stdout).not.toContain("NIRVANA_TEST_SECRET");
-      const o = await f.driver.exec(ws, ["env"], { JJ_USER: "agent" });
-      expect(o.stdout).toContain("JJ_USER=agent");
       expect((await f.driver.exec(ws, ["git", "status", "--porcelain"])).code).toBe(0);
     } finally {
       delete process.env.NIRVANA_TEST_SECRET;

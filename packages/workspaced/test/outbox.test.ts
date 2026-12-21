@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { MAX_EVENT_BYTES, MAX_STRING_BYTES, WorkerFrame, newId, type Json } from "@nirvana/protocol";
-import { EnqueueError, boundPayload } from "../src/index.ts";
+import { MAX_EVENT_BYTES, WorkerFrame, newId, type Json } from "@nirvana/protocol";
+import { EnqueueError } from "../src/index.ts";
 import { canary, makeDaemon } from "./utils.ts";
 import { must } from "../src/must.ts";
 
@@ -54,37 +54,26 @@ test("redaction: the worker token, configured credentials and token patterns nev
   expect(all).toContain("[redacted]");
 });
 
-test("bound: a string leaf is cut at 128 KiB on a code point; the event stays whole", () => {
+test("bound: a 200,000-byte string is stored whole", () => {
   const { d, s } = setup();
   const text = "é".repeat(100_000); // 200,000 bytes
   d.outbox.enqueue(s.id, "msg", { text });
   const p = JSON.parse(must(rows(d, s.id)[0], "rows(d, s.id)[0]").payload) as { text: string };
-  expect(Buffer.byteLength(p.text)).toBeLessThanOrEqual(MAX_STRING_BYTES);
-  expect(Buffer.byteLength(p.text)).toBeGreaterThan(MAX_STRING_BYTES - 4);
-  expect(p.text).not.toContain("�");
+  expect(p.text === text).toBe(true);
 });
 
-test("bound: an event of 3 x 128 KiB strings becomes {truncated, bytes} and passes the protocol's event limits", () => {
+test("bound: an event at the limit is queued and passes the protocol's limit; one byte more, or a result over it, is rejected", () => {
   const { d, s } = setup();
-  const big = "x".repeat(MAX_STRING_BYTES);
-  d.outbox.enqueue(s.id, "msg", { a: big, b: big, c: big });
+  const ts = "2026-01-01T00:00:00.000Z";
+  const room = MAX_EVENT_BYTES - Buffer.byteLength(JSON.stringify({ id: newId(), ts, type: "msg", payload: { s: "" } }));
+  d.outbox.enqueue(s.id, "msg", { s: "x".repeat(room) }, { ts });
   const r = must(rows(d, s.id)[0], "rows(d, s.id)[0]");
-  const payload = JSON.parse(r.payload) as { truncated: boolean; bytes: number };
-  expect(payload.truncated).toBe(true);
-  expect(payload.bytes).toBeGreaterThan(3 * MAX_STRING_BYTES);
-  expect(Object.keys(payload).sort()).toEqual(["bytes", "truncated"]);
-  const item = { id: r.id, ts: r.ts, type: r.type, payload };
-  const frame = { t: "session_events", session_id: newId(), lease_id: newId(), events: [item] };
-  expect(WorkerFrame.safeParse(frame).success).toBe(true);
-  expect(Buffer.byteLength(JSON.stringify(item))).toBeLessThanOrEqual(MAX_EVENT_BYTES);
-});
-
-test("bound: a truncated result keeps its status (the control plane needs it); a field name over the limit truncates the payload", () => {
-  const { d, s } = setup();
-  const big = "x".repeat(MAX_STRING_BYTES);
-  d.outbox.enqueueResult(s.id, { status: "failed", a: big, b: big, c: big });
-  expect(JSON.parse(must(rows(d, s.id)[0], "rows(d, s.id)[0]").payload)).toMatchObject({ status: "failed", truncated: true });
-  expect(boundPayload("msg", "t", { ["k".repeat(MAX_STRING_BYTES + 1)]: 1 })).toMatchObject({ truncated: true });
+  const item = { id: r.id, ts: r.ts, type: r.type, payload: JSON.parse(r.payload) as Json };
+  expect(WorkerFrame.safeParse({ t: "session_events", session_id: newId(), lease_id: newId(), events: [item] }).success).toBe(true);
+  expect(() => d.outbox.enqueue(s.id, "msg", { s: "x".repeat(room + 1) }, { ts })).toThrow(/exceeds the limit/u);
+  expect(() => d.outbox.enqueueResult(s.id, { status: "failed", s: "x".repeat(MAX_EVENT_BYTES) })).toThrow(/exceeds the limit/u);
+  expect(rows(d, s.id)).toHaveLength(1);
+  expect(d.store.get(s.id)).toMatchObject({ resultQueued: false, state: "running" });
 });
 
 test("a payload that cannot be queued is rejected before anything is written", () => {

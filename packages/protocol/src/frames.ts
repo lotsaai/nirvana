@@ -6,11 +6,11 @@ import { validateBaseRef } from "./ref.ts";
 // Wire frames: JSON text over the WebSocket on /ws, discriminated on `t`. No version negotiation.
 // Requests carry a client-generated `rid` (UUID v7) and get exactly one `{t:"res", rid, ...}`.
 
-export const MAX_STRING_BYTES = 128 * 1024; // per string leaf of an event payload
-export const MAX_EVENT_BYTES = 256 * 1024; // whole encoded event
+// Under the 8 MB a row of the control object's SQLite storage can hold, with room for the row's other columns.
+export const MAX_EVENT_BYTES = 7 * 1024 * 1024; // whole encoded event
 export const MAX_BATCH_EVENTS = 100;
 export const MAX_TOKEN_CHARS = 256; // hello.token
-export const MAX_FRAME_BYTES = 4 * 1024 * 1024; // server maxPayloadLength
+export const MAX_FRAME_BYTES = 32 * 1024 * 1024; // server maxPayloadLength: the largest WebSocket message a Durable Object receives
 
 const id = z.string().refine(isUuidV7, "must be a lowercase UUID v7");
 const text = (max: number) => z.string().min(1).max(max);
@@ -41,19 +41,6 @@ function isJson(value: Json): boolean {
 // The input is untyped here; isJson is the check that makes the cast true.
 const jsonValue = z.custom<Json>((v) => isJson(v as Json), "must be JSON");
 
-/** True when no string leaf in the value is longer than `max` bytes (iterative, so a deep payload cannot overflow the stack). */
-function stringsFit(value: Json, max: number): boolean {
-  const stack: Json[] = [value];
-  while (stack.length) {
-    const v = stack.pop();
-    if (typeof v === "string") {
-      if (v.length > max || Buffer.byteLength(v) > max) return false;
-    } else if (Array.isArray(v)) stack.push(...v);
-    else if (v !== null && typeof v === "object") stack.push(...Object.values(v), ...Object.keys(v));
-  }
-  return true;
-}
-
 const Event = z
   .strictObject({
     id,
@@ -62,8 +49,7 @@ const Event = z
     // JSON null (or a missing payload) is not a payload: the column is NOT NULL, so one would wedge the session.
     payload: jsonValue.refine((v) => v !== null, "payload must not be null"),
   })
-  .refine((e) => stringsFit(e.payload, MAX_STRING_BYTES), "a string in the payload exceeds 128 KiB")
-  .refine((e) => Buffer.byteLength(JSON.stringify(e) ?? "") <= MAX_EVENT_BYTES, "event exceeds 256 KiB");
+  .refine((e) => Buffer.byteLength(JSON.stringify(e) ?? "") <= MAX_EVENT_BYTES, "event exceeds 7 MiB");
 export type EventItem = z.infer<typeof Event>;
 
 export const Workspace = z
