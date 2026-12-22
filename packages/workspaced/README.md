@@ -1,6 +1,6 @@
 # @nirvana/workspaced
 
-The worker daemon, `workspaced` (design `docs/design/v0.md`, sections 3 and 7). So far it holds the workspace side only:
+The worker daemon, `workspaced` (design `docs/design/v0.md`, sections 5.9 and 5.13). So far it holds the workspace side only:
 
 - `createWorkspaceManager({ checkoutsDir, worktreesDir })`: `create` (mirror, fetch, resolve the base to a commit id, driver `create`;
   `recover: true` first removes what a create that died before saving its handle left), `checkpoint`, and `cleanup`
@@ -83,10 +83,10 @@ mirror and everything around it:
   polled until no live (non-zombie) process has that group id (Linux `/proc`); an unkillable group fails the execution and
   leaves the workspace alone. This is done by the execution runner when the child ends, where the process identity is
   known, not by cleanup.
-- _Cleanup._ Workspaces are kept. Only a cancel deletes one (Task lifecycle). An explicit cleanup (`workspaced cleanup <execution-id>`), allowed only for executions that
+- _Cleanup._ Workspaces are kept. Only a cancel deletes one (section 5.11). An explicit cleanup (`workspaced cleanup <execution-id>`), allowed only for executions that
   ended with a result or are `interrupted` and whose process group has no live member (cleanup never signals: it can run long after
   the execution ended, when a stored pgid may have been reused, so a live group just blocks it), runs `checkpoint`, deletes the ignored files under allowlisted
   directory names (`node_modules`, `dist`, `.next`, `target`, `.turbo`, `.cache`, at any depth) with `git clean -fdX` on
   literal paths (a glob pathspec would also delete the ignored `.jj/`), then runs the strict `destroy`. Any other ignored
   file (`.env`) or uncommitted work still blocks it, and the `agent/<execution-id>` branch stays in the mirror: it is the
-  execution's output. A completed execution is published as a PR (Task lifecycle).
+  execution's output. A completed execution is published as a PR (section 5.10).

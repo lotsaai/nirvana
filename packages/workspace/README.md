@@ -1,6 +1,6 @@
 # @nirvana/workspace
 
-Workspace drivers. See `docs/design/v0.md` section 7.
+Workspace drivers. See `docs/design/v0.md` section 5.13.
 
 - `createWorkspaceDriver({ root, prefer? })`: the default. Uses the **jj driver** when jj >= 0.46 and git >= 2.42 are
   installed and `repoPath` is a bare mirror; otherwise the **git-worktree driver**. `prefer: "worktree"` forces the
@@ -77,7 +77,7 @@ the workspace's base, never a literal `main`), and re-attaches git HEAD only whe
 git ref has the expected value instead of trusting jj's exit code.
 
 **Precondition.** `destroy` and `checkpoint` require that no live execution process is running in the workspace;
-the daemon kills the execution's process group first (section 3). Not enforced by the driver.
+the daemon kills the execution's process group first (section 5.9). Not enforced by the driver.
 
 **Known limits (jj driver).** A base commit that no imported ref reaches (only in `FETCH_HEAD`, or only in refs jj
 does not import such as `refs/pull/*`) fails `create` with a clear error; the worker daemon resolves bases to real
