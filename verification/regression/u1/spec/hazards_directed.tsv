@@ -1,2 +1,0 @@
-# run on guided_cancel.qnt --step=gstep (S8-U02 D5 / S8-U03 G9): the cancel-at-max step needs a 30-step directed run
-variants/v_C8_cancelExpiredAtMax.qnt	model.qnt	violates	inv_C8

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+#MISE description="Check Nirvana v0 with Quint, Veil and real TypeScript replay"
+#MISE dir="{{config_root}}"
+#USAGE arg "[phase]" help="design, all, pins, quick, proofs, traces, conformance or guard" default="design"
+set -euo pipefail
+root=verification/design-v0
+phase=${usage_phase:-design}
+sha256sum --check --strict --quiet "$root/evidence/manifest.sha256"
+echo "PASS design and model pins"
+case "$phase" in
+  pins|design|all|traces|conformance|guard) sha256sum --check --strict --quiet "$root/evidence/traces.sha256" ;;
+esac
+case "$phase" in
+  pins|all|conformance|guard) sha256sum --check --strict --quiet "$root/evidence/integration.sha256" ;;
+esac
+case "$phase" in
+  pins) exit 0 ;;
+  design|all|quick|proofs|traces|conformance|guard) ;;
+  *) echo "Unknown phase: $phase" >&2; exit 2 ;;
+esac
+if [[ $phase == design || $phase == all || $phase == quick ]]; then "$root/model/check" quick; fi
+if [[ $phase == design || $phase == all || $phase == proofs ]]; then "$root/model/check" proofs; fi
+if [[ $phase == design || $phase == all || $phase == traces ]]; then
+  "$root/connect/check" export
+  "$root/connect/check" negative
+fi
+if [[ $phase == all || $phase == conformance || $phase == guard ]]; then
+  "$root/model/measure" bun check "$root/connect/application.ts"
+  "$root/model/measure" bun run "$root/connect/application.ts" "$phase"
+fi

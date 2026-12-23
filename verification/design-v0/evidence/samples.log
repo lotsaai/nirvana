@@ -1,0 +1,316 @@
+2026-12-23T15:51:42Z  838ms  exit=0  quint typecheck Race.qnt
+
+[ok] No violation found (101ms at 1584 traces/second).
+Checked invariants: safeApi
+Trace length statistics: max=25, min=25, average=25.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+granted was observed in 131 trace(s) out of 160 explored (81.88%)
+expired was observed in 44 trace(s) out of 160 explored (27.50%)
+stale was observed in 40 trace(s) out of 160 explored (25.00%)
+settled was observed in 20 trace(s) out of 160 explored (12.50%)
+malformed was observed in 117 trace(s) out of 160 explored (73.13%)
+denied was observed in 139 trace(s) out of 160 explored (86.88%)
+notConnected was observed in 131 trace(s) out of 160 explored (81.88%)
+badTerminal was observed in 4 trace(s) out of 160 explored (2.50%)
+lost was observed in 9 trace(s) out of 160 explored (5.63%)
+Use --seed=0x5267 --backend=rust to reproduce.
+2026-12-23T15:51:43Z  914ms  exit=0  quint run Pair.qnt --seed 0x1002 --max-samples 160 --max-steps 24 --verbosity 2 --invariant safeApi --witnesses granted expired stale settled malformed denied notConnected badTerminal lost
+
+Race
+    ok renewFirstTest passed 1 test(s)
+    ok claimFirstTest passed 1 test(s)
+    ok lostFinishTest passed 1 test(s)
+    ok guardsTest passed 1 test(s)
+    ok withoutSessionTest passed 1 test(s)
+    ok semanticTest passed 1 test(s)
+    ok implicitTest passed 1 test(s)
+    ok cancelRaceTest passed 1 test(s)
+    ok cancelTimeoutTest passed 1 test(s)
+    ok cancelConfirmTest passed 1 test(s)
+    ok cancelQueuedTest passed 1 test(s)
+    ok deleteTest passed 1 test(s)
+    ok cannotDeleteTest passed 1 test(s)
+    ok questionTest passed 1 test(s)
+
+  14 passing (424ms)
+2026-12-23T15:51:45Z  1312ms  exit=0  quint test Race.qnt --seed 0x103 --max-samples 1
+
+[ok] No violation found (168ms at 381 traces/second).
+Checked invariants: frame, fleetBounds, ordered, awards
+Trace length statistics: max=17, min=17, average=17.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+multi was observed in 64 trace(s) out of 64 explored (100.00%)
+missed was observed in 60 trace(s) out of 64 explored (93.75%)
+empty was observed in 42 trace(s) out of 64 explored (65.63%)
+Use --seed=0x22c4 --backend=rust to reproduce.
+2026-12-23T15:48:40Z  1325ms  exit=0  quint run Queue.qnt --seed 0xf14 --max-samples 64 --max-steps 16 --verbosity 2 --main SmallFleet --invariants frame fleetBounds ordered awards --witnesses multi missed empty
+
+SmallFleet
+    ok neutralTest passed 1 test(s)
+    ok heavyTest passed 1 test(s)
+    ok lightTest passed 1 test(s)
+    ok lostBatchTest passed 1 test(s)
+    ok heldTest passed 1 test(s)
+    ok invalidTagsTest passed 1 test(s)
+    ok invalidBidTest passed 1 test(s)
+    ok priorityTest passed 1 test(s)
+    ok lightSkipTest passed 1 test(s)
+
+  9 passing (322ms)
+2026-12-23T15:48:42Z  1391ms  exit=0  quint test Queue.qnt --seed 0xf13 --max-samples 1 --main SmallFleet
+
+[ok] No violation found (166ms at 434 traces/second).
+Checked invariants: linkSafe
+Trace length statistics: max=33, min=33, average=33.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+partition was observed in 47 trace(s) out of 72 explored (65.28%)
+replayed was observed in 7 trace(s) out of 72 explored (9.72%)
+claimed was observed in 70 trace(s) out of 72 explored (97.22%)
+Use --seed=0x3ad19 --backend=rust to reproduce.
+2026-12-23T15:50:10Z  838ms  exit=0  quint run Sockets.qnt --seed 0x5c0 --max-samples 72 --max-steps 32 --verbosity 2 --invariant linkSafe --witnesses partition replayed claimed
+
+Sockets
+    ok replayTest passed 1 test(s)
+    ok coalesceTest passed 1 test(s)
+    ok epochTest passed 1 test(s)
+    ok cancelNoticeTest passed 1 test(s)
+    ok freedDuringClaimTest passed 1 test(s)
+    ok freeTest passed 1 test(s)
+    ok ignoredNoticeTest passed 1 test(s)
+    ok delayedTest passed 1 test(s)
+
+  8 passing (198ms)
+2026-12-23T15:50:11Z  820ms  exit=0  quint test Sockets.qnt --seed 0x502 --max-samples 1
+
+[ok] No violation found (28ms at 1286 traces/second).
+Checked invariants: immutable, bounded, noProbe
+Trace length statistics: max=23, min=23, average=23.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+disconnected was observed in 31 trace(s) out of 36 explored (86.11%)
+Use --seed=0x1e19 --backend=rust to reproduce.
+2026-12-23T15:48:44Z  503ms  exit=0  quint run Timeouts.qnt --seed 0x506 --max-samples 36 --max-steps 22 --verbosity 2 --invariants immutable bounded noProbe --witnesses disconnected
+
+Timeouts
+    ok slowUploadTest passed 1 test(s)
+    ok expiredRenewalTest passed 1 test(s)
+    ok lostClaimTest passed 1 test(s)
+    ok pingTest passed 1 test(s)
+
+  4 passing (83ms)
+2026-12-23T15:48:44Z  500ms  exit=0  quint test Timeouts.qnt --seed 0x505 --max-samples 1
+
+[ok] No violation found (20ms at 2400 traces/second).
+Checked invariants: ackStored, finishStored, agentStored
+Trace length statistics: max=21, min=21, average=21.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+gap was observed in 7 trace(s) out of 48 explored (14.58%)
+persisted was observed in 4 trace(s) out of 48 explored (8.33%)
+Use --seed=0xdaf --backend=rust to reproduce.
+2026-12-23T15:48:45Z  471ms  exit=0  quint run Uploads.qnt --seed 0xa03 --max-samples 48 --max-steps 20 --verbosity 2 --invariants ackStored finishStored agentStored --witnesses gap persisted
+
+Uploads
+    ok noFileTest passed 1 test(s)
+    ok retryTest passed 1 test(s)
+
+  2 passing (16ms)
+2026-12-23T15:48:45Z  360ms  exit=0  quint test Uploads.qnt --seed 0xa02 --max-samples 1
+
+[warning] No violation found, but no trace reached retried (463ms at 518 traces/second).
+Checked invariants: pipelineSafe
+Trace length statistics: max=96, min=96, average=96.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+ran was observed in 32 trace(s) out of 240 explored (13.33%)
+retried was observed in 0 trace(s) out of 240 explored (0.00%)
+Use --seed=0x8139c --backend=rust to reproduce.
+2026-12-23T15:50:13Z  2091ms  exit=0  quint run Machine.qnt --seed 0x916 --max-samples 240 --max-steps 95 --verbosity 2 --invariant pipelineSafe --witnesses ran retried
+
+[ok] No violation found (341ms at 352 traces/second).
+Checked invariants: pipelineSafe
+Trace length statistics: max=86, min=86, average=86.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+ran was observed in 120 trace(s) out of 120 explored (100.00%)
+persisted was observed in 54 trace(s) out of 120 explored (45.00%)
+pushedOnce was observed in 12 trace(s) out of 120 explored (10.00%)
+finished was observed in 85 trace(s) out of 120 explored (70.83%)
+Use --seed=0x2cac7 --backend=rust to reproduce.
+2026-12-23T15:50:16Z  2087ms  exit=0  quint run Machine.qnt --seed 0x915 --max-samples 120 --max-steps 85 --verbosity 2 --step normal --invariant pipelineSafe --witnesses ran persisted pushedOnce finished
+
+[ok] No violation found (293ms at 410 traces/second).
+Checked invariants: pipelineSafe
+Trace length statistics: max=81, min=81, average=81.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+ran was observed in 120 trace(s) out of 120 explored (100.00%)
+timedOut was observed in 8 trace(s) out of 120 explored (6.67%)
+retried was observed in 21 trace(s) out of 120 explored (17.50%)
+Use --seed=0x388c4 --backend=rust to reproduce.
+2026-12-23T15:50:18Z  2084ms  exit=0  quint run Machine.qnt --seed 0x917 --max-samples 120 --max-steps 80 --verbosity 2 --step stress --invariant pipelineSafe --witnesses ran timedOut retried
+
+[ok] No violation found (824ms at 437 traces/second).
+Checked invariants: pipelineSafe
+Trace length statistics: max=91, min=49, average=90.88
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+pushedOnce was observed in 185 trace(s) out of 360 explored (51.39%)
+recovered was observed in 124 trace(s) out of 360 explored (34.44%)
+staleBase was observed in 21 trace(s) out of 360 explored (5.83%)
+finished was observed in 8 trace(s) out of 360 explored (2.22%)
+Use --seed=0x9562c --backend=rust to reproduce.
+2026-12-23T15:50:20Z  2715ms  exit=0  quint run Machine.qnt --seed 0x918 --max-samples 360 --max-steps 90 --verbosity 2 --step publication --invariant pipelineSafe --witnesses pushedOnce recovered staleBase finished
+
+Machine
+    ok staleBaseTest passed 1 test(s)
+    ok beforeFetchTest passed 1 test(s)
+    ok publishedTest passed 1 test(s)
+    ok mergeTest passed 1 test(s)
+    ok takePushedTest passed 1 test(s)
+    ok takeAbsentTest passed 1 test(s)
+    ok takeBeforeRecordTest passed 1 test(s)
+    ok noChangesTest passed 1 test(s)
+    ok draftTest passed 1 test(s)
+    ok noPrQuestionTest passed 1 test(s)
+    ok answeredBySuccessorTest passed 1 test(s)
+    ok pushFailureTest passed 1 test(s)
+    ok lostUploadTest passed 1 test(s)
+    ok noFileGapTest passed 1 test(s)
+    ok crashTest passed 1 test(s)
+    ok toolTest passed 1 test(s)
+    ok limitTest passed 1 test(s)
+    ok resultBeatsStopTest passed 1 test(s)
+    ok cancelledWorkerTest passed 1 test(s)
+    ok staleAgentTest passed 1 test(s)
+    ok offlineCompletionTest passed 1 test(s)
+    ok duplicateTest passed 1 test(s)
+    ok overlapTest passed 1 test(s)
+    ok expiredCancelTest passed 1 test(s)
+    ok ongoingTest passed 1 test(s)
+    ok interruptedCreateTest passed 1 test(s)
+
+  26 passing (2554ms)
+2026-12-23T15:50:24Z  4050ms  exit=0  quint test Machine.qnt --seed 0x911 --max-samples 1
+
+TargetPR
+    ok targetDraftTest passed 1 test(s)
+
+  1 passing (99ms)
+2026-12-23T15:50:26Z  1645ms  exit=0  quint test Machine.qnt --seed 0x912 --max-samples 1 --main TargetPR
+
+PriorQuestion
+    ok readyTest passed 1 test(s)
+
+  1 passing (109ms)
+2026-12-23T15:50:28Z  1677ms  exit=0  quint test Machine.qnt --seed 0x913 --max-samples 1 --main PriorQuestion
+
+[ok] No violation found (91ms at 967 traces/second).
+Checked invariants: oneReply, atomicReply, firstRule, resumeRule, replyLink, prExclusive, inherited, keyed
+Trace length statistics: max=37, min=37, average=37.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+issued was observed in 1 trace(s) out of 88 explored (1.14%)
+reissued was observed in 1 trace(s) out of 88 explored (1.14%)
+answeredTwice was observed in 1 trace(s) out of 88 explored (1.14%)
+repeated was observed in 1 trace(s) out of 88 explored (1.14%)
+Use --seed=0x47a9 --backend=rust to reproduce.
+2026-12-23T15:50:29Z  987ms  exit=0  quint run Conversation.qnt --seed 0x153 --max-samples 88 --max-steps 36 --verbosity 2 --invariants oneReply atomicReply firstRule resumeRule replyLink prExclusive inherited keyed --witnesses issued reissued answeredTwice repeated
+
+[ok] No violation found (506ms at 174 traces/second).
+Checked invariants: oneReply, atomicReply, firstRule, resumeRule, replyLink, prExclusive, inherited, keyed
+Trace length statistics: max=37, min=37, average=37.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+issued was observed in 87 trace(s) out of 88 explored (98.86%)
+reissued was observed in 55 trace(s) out of 88 explored (62.50%)
+answeredTwice was observed in 80 trace(s) out of 88 explored (90.91%)
+repeated was observed in 46 trace(s) out of 88 explored (52.27%)
+Use --seed=0x1acde --backend=rust to reproduce.
+2026-12-23T15:50:30Z  1470ms  exit=0  quint run Conversation.qnt --seed 0x154 --max-samples 88 --max-steps 36 --verbosity 2 --step dialogue --invariants oneReply atomicReply firstRule resumeRule replyLink prExclusive inherited keyed --witnesses issued reissued answeredTwice repeated
+
+Conversation
+    ok keyTest passed 1 test(s)
+    ok deleteResumeTest passed 1 test(s)
+    ok retryTest passed 1 test(s)
+    ok otherPrTest passed 1 test(s)
+    ok noPrTest passed 1 test(s)
+
+  5 passing (182ms)
+2026-12-23T15:50:31Z  1075ms  exit=0  quint test Conversation.qnt --seed 0x152 --max-samples 1
+
+[ok] No violation found (118ms at 847 traces/second).
+Checked invariants: freshAttempts, readAuth, sameSession, once, continues
+Trace length statistics: max=37, min=37, average=37.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+resumed was observed in 18 trace(s) out of 100 explored (18.00%)
+refused was observed in 82 trace(s) out of 100 explored (82.00%)
+Use --seed=0xc1b2 --backend=rust to reproduce.
+2026-12-23T15:50:32Z  913ms  exit=0  quint run Answer.qnt --seed 0xa17 --max-samples 100 --max-steps 36 --verbosity 2 --step mixed --invariants freshAttempts readAuth sameSession once continues --witnesses resumed refused
+
+Answer
+    ok freshTest passed 1 test(s)
+    ok staleTest passed 1 test(s)
+    ok cancelTest passed 1 test(s)
+    ok repeatTest passed 1 test(s)
+
+  4 passing (130ms)
+2026-12-23T15:50:33Z  998ms  exit=0  quint test Answer.qnt --seed 0xa16 --max-samples 1
+
+Missing
+    ok unavailableTest passed 1 test(s)
+
+  1 passing (36ms)
+2026-12-23T15:50:34Z  860ms  exit=0  quint test Answer.qnt --seed 0xa18 --max-samples 1 --main Missing
+
+[ok] No violation found (27ms at 1481 traces/second).
+Checked invariants: singlePR, keyFirst, namesConflict, freshOrder
+Trace length statistics: max=17, min=17, average=17.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+duplicateUnkeyed was observed in 29 trace(s) out of 40 explored (72.50%)
+Use --seed=0x1516 --backend=rust to reproduce.
+2026-12-23T15:49:07Z  612ms  exit=0  quint run Admin.qnt --seed 0x712 --max-samples 40 --max-steps 16 --verbosity 2 --invariants singlePR keyFirst namesConflict freshOrder --witnesses duplicateUnkeyed
+
+Admin
+    ok collisionTest passed 1 test(s)
+    ok deletionTest passed 1 test(s)
+    ok unkeyedTest passed 1 test(s)
+
+  3 passing (32ms)
+2026-12-23T15:49:07Z  475ms  exit=0  quint test Admin.qnt --seed 0x711 --max-samples 1
+
+[ok] No violation found (23ms at 1087 traces/second).
+Checked invariants: deadline, observed
+Trace length statistics: max=16, min=16, average=16.00
+You may increase --max-samples and --max-steps.
+Use --verbosity to produce more (or less) output.
+Observations:
+attempted was observed in 25 trace(s) out of 25 explored (100.00%)
+blocked was observed in 25 trace(s) out of 25 explored (100.00%)
+Use --seed=0x5d2 --backend=rust to reproduce.
+2026-12-23T15:49:07Z  319ms  exit=0  quint run Seconds.qnt --seed 0x302 --max-samples 25 --max-steps 15 --verbosity 2 --invariants deadline observed --witnesses attempted blocked
+
+Seconds
+    ok dueTest passed 1 test(s)
+    ok unavailableTest passed 1 test(s)
+
+  2 passing (21ms)
+2026-12-23T15:49:08Z  328ms  exit=0  quint test Seconds.qnt --seed 0x301 --max-samples 1

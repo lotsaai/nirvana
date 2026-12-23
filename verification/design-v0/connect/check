@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+case "${1:-smoke}" in
+  smoke|export|negative) ;;
+  *) echo "Usage: $0 [smoke|export|negative]" >&2; exit 2 ;;
+esac
+../model/measure bun check check.ts negative.ts
+if [[ ${1:-smoke} == negative ]]; then
+  exec ../model/measure bun run negative.ts
+fi
+../model/measure bun run check.ts "${1:-smoke}"

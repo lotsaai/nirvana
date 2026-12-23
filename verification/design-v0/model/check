@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Run from any directory. Set TIMINGS to an absolute path to append a timing log.
+set -euo pipefail
+cd "$(dirname "$0")"
+sha256sum ../../../docs/design/v0.md
+quint --version
+
+simulate() {
+  local spec=$1 seed=$2 samples=$3 steps=$4
+  shift 4
+  # Suppress only the illustrative random trace, keeping violations and counts.
+  ./measure quint run "$spec.qnt" --seed "$seed" --max-samples "$samples" --max-steps "$steps" \
+    --verbosity 2 "$@" | awk '/^An example execution:/{skip=1} /^\[(ok|warning|error)\]/{skip=0} !skip'
+}
+scenario() {
+  local spec=$1 seed=$2
+  shift 2
+  ./measure quint test "$spec.qnt" --seed "$seed" --max-samples 1 "$@"
+}
+quick() {
+  ./measure quint typecheck Race.qnt
+  simulate Pair 0x1002 160 24 --invariant safeApi \
+    --witnesses granted expired stale settled malformed denied notConnected badTerminal lost
+  scenario Race 0x103
+  simulate Queue 0xf14 64 16 --main SmallFleet --invariants frame fleetBounds ordered awards \
+    --witnesses multi missed empty
+  scenario Queue 0xf13 --main SmallFleet
+  simulate Sockets 0x5c0 72 32 --invariant linkSafe --witnesses partition replayed claimed
+  scenario Sockets 0x502
+  simulate Timeouts 0x506 36 22 --invariants immutable bounded noProbe --witnesses disconnected
+  scenario Timeouts 0x505
+  simulate Uploads 0xa03 48 20 --invariants ackStored finishStored agentStored --witnesses gap persisted
+  scenario Uploads 0xa02
+  simulate Machine 0x916 240 95 --invariant pipelineSafe --witnesses ran retried
+  simulate Machine 0x915 120 85 --step normal --invariant pipelineSafe --witnesses ran persisted pushedOnce finished
+  simulate Machine 0x917 120 80 --step stress --invariant pipelineSafe --witnesses ran timedOut retried
+  simulate Machine 0x918 360 90 --step publication --invariant pipelineSafe --witnesses pushedOnce recovered staleBase finished
+  scenario Machine 0x911
+  scenario Machine 0x912 --main TargetPR
+  scenario Machine 0x913 --main PriorQuestion
+  simulate Conversation 0x153 88 36 --invariants oneReply atomicReply firstRule resumeRule replyLink \
+    prExclusive inherited keyed --witnesses issued reissued answeredTwice repeated
+  simulate Conversation 0x154 88 36 --step dialogue --invariants oneReply atomicReply firstRule resumeRule replyLink \
+    prExclusive inherited keyed --witnesses issued reissued answeredTwice repeated
+  scenario Conversation 0x152
+  simulate Answer 0xa17 100 36 --step mixed --invariants freshAttempts readAuth sameSession once continues --witnesses resumed refused
+  scenario Answer 0xa16
+  scenario Answer 0xa18 --main Missing
+  simulate Admin 0x712 40 16 --invariants singlePR keyFirst namesConflict freshOrder --witnesses duplicateUnkeyed
+  scenario Admin 0x711
+  simulate Seconds 0x302 25 15 --invariants deadline observed --witnesses attempted blocked
+  scenario Seconds 0x301
+}
+
+proof() {
+  local spec=$1 file=$2
+  shift 2
+  ./measure quint verify "$spec.qnt" --backend veil --proofs "$file.lean" --invariants "$@"
+}
+proofs() {
+  proof Ledger Safety oneUnreleased oneActive oneSettlement irreversible questionEnds oneRecorded refusalFence
+  proof Dispatch Lift fleetBounds frame
+  proof Questions Replies oneReply atomicReply resumeRule replyLink firstRule prExclusive
+  proof Connection Links outstanding confirmationFirst replayFirst heldBack coalesced
+  proof Storage Objects ackStored finishStored agentStored
+  proof Registry PR singlePR
+  proof Poll Periodic deadline observed --temporal periodic
+}
+case "${1:-}" in
+  quick) quick ;;
+  proofs) proofs ;;
+  *) echo "Usage: $0 quick|proofs" >&2; exit 2 ;;
+esac

@@ -31,9 +31,9 @@ local linters = new Mapping<String, Step> {
     glob = "*.pkl"
     check = "pkl eval {{files}}"
   }
-  ["regression-pins"] {
-    glob = List("verification/regression/**", ".mise/tasks/test/regression.ts", ".agents/skills/verify-nirvana-core/**")
-    check = "cd verification/regression && sha256sum --check --strict --quiet PINS.sha256"
+  ["design-pins"] {
+    glob = List("docs/design/v0.md", "verification/design-v0/**", ".mise/tasks/test/design", ".mise/tasks/verify", ".agents/skills/nirvana-lifecycle/**")
+    check = "mise run test:design pins"
   }
 }
 
