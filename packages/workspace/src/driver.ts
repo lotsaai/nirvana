@@ -1,8 +1,8 @@
 import { run, safeEnv } from "./exec.ts";
-import { git } from "./common.ts";
+import { git } from "./git.ts";
 import { createJjDriver, type JjDriverOptions } from "./jj.ts";
 import { createWorktreeDriver } from "./worktree.ts";
-import type { CreateWorkspaceOptions, DestroyWorkspaceOptions, ExecOptions, Workspace, WorkspaceDriver } from "./types.ts";
+import type { CreateWorkspaceOptions, DestroyWorkspaceOptions, Workspace, WorkspaceDriver } from "./types.ts";
 
 export type Version = [major: number, minor: number, patch: number];
 
@@ -63,7 +63,7 @@ export interface WorkspaceDriverOptions extends JjDriverOptions {
   probe?: () => Promise<ToolVersions>;
 }
 
-/** The default driver: jj-first, git worktree as the fallback, routing destroy/exec/checkpoint by `ws.driver`. */
+/** The default driver: jj-first, git worktree as the fallback, routing destroy/checkpoint by `ws.driver`. */
 export function createWorkspaceDriver(opts: WorkspaceDriverOptions): WorkspaceDriver {
   const wt = createWorktreeDriver(opts);
   const jjDriver = createJjDriver(opts);
@@ -94,6 +94,5 @@ export function createWorkspaceDriver(opts: WorkspaceDriverOptions): WorkspaceDr
     },
     destroy: (ws: Workspace, d?: DestroyWorkspaceOptions) => route(ws).destroy(ws, d),
     checkpoint: (ws: Workspace) => route(ws).checkpoint(ws),
-    exec: (ws: Workspace, argv: string[], env?: Record<string, string>, e?: ExecOptions) => route(ws).exec(ws, argv, env, e),
   };
 }

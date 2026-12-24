@@ -1,0 +1,22 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "nirvanad",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-01",
+  // node:zlib, to read the zstd archives.
+  "compatibility_flags": ["nodejs_compat"],
+  // ADMIN_TOKEN is a secret: `wrangler secret put ADMIN_TOKEN`, or `--var ADMIN_TOKEN:...` in development.
+  "vars": { "LEASE_TTL": 30, "NOTIFY_LIMIT": 1, "NOTIFY_INTERVAL": 5 },
+  "durable_objects": { "bindings": [{ "name": "CONTROL", "class_name": "ControlObject" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ControlObject"] }],
+  "r2_buckets": [{ "binding": "TRANSCRIPTS", "bucket_name": "nirvana-transcripts" }],
+  "rules": [{ "type": "Text", "globs": ["**/*.sql"], "fallthrough": true }],
+  "env": {
+    // A deployment of its own, with its own state. A version is smoke tested here before it receives traffic.
+    "smoke": {
+      "vars": { "LEASE_TTL": 30, "NOTIFY_LIMIT": 1, "NOTIFY_INTERVAL": 5 },
+      "durable_objects": { "bindings": [{ "name": "CONTROL", "class_name": "ControlObject" }] },
+      "r2_buckets": [{ "binding": "TRANSCRIPTS", "bucket_name": "nirvana-transcripts-smoke" }],
+    },
+  },
+}

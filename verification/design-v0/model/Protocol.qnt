@@ -192,8 +192,8 @@ module Protocol {
       else if (success(r.outcome) and (j.phase != Publishing or not(r.stored) or
         (a.pushed != unpublished and a.published == unpublished) or
         (needsProof(j,r.data) and a.published == unpublished))) decision("bad_terminal",Keep)
-      else if (not(success(r.outcome)) and r.data != blank and
-        (not(a.started) or a.agent != r.data.harness or a.sid != r.data.session)) decision("bad_request",Keep)
+      else if (not(success(r.outcome)) and a.started and r.data != blank and
+        (a.agent != r.data.harness or a.sid != r.data.session)) decision("bad_request",Keep)
       else if (success(r.outcome) and not(consistent(j,r.data))) decision("bad_request",Keep)
       else decision("ok",Settle)
     else decision("ok",Keep) // Read/Upload authorisation, R2 is separate

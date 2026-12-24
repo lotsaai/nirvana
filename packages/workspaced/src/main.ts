@@ -1,63 +1,19 @@
-import { cleanupTask } from "./cleanup.ts";
-import { workerDir, loadConfig, loadLocation } from "./config.ts";
-import { acquireDataLock, createDaemon } from "./daemon.ts";
+import { startDaemon } from "./daemon.ts";
+import { loadConfig, workerDir } from "./lib/config.ts";
+import { acquireDataLock } from "./lib/lock.ts";
 
-// The worker daemon process. Configuration is environment only (see `loadConfig`), plus for tests:
-//   NIRVANA_TEST_ADAPTER  `<module path>#<export>`: run that fake adapter in every session child instead of Claude or Pi.
-//   workspaced cleanup <task-id>  remove one finished task's workspace (the agent/<task-id> branch stays); needs only
-//                              NIRVANA_WORKER_NAME (and the same HOME, XDG_DATA_HOME). Exit 0 done, 1 refused, 2 bad usage.
-// Children keep running when this process stops: a restart reattaches to them through their logs.
+// The worker daemon. Its configuration is the environment (see `loadConfig`). Agents keep running when it stops.
 
-const [command, ...rest] = process.argv.slice(2);
-if (command === "cleanup") {
-  const [taskId] = rest;
-  if (!taskId || rest.length > 1) {
-    console.error("usage: workspaced cleanup <task-id>");
-    process.exit(2);
-  }
-  try {
-    const removed = await cleanupTask(loadLocation(), taskId);
-    console.log(removed ? `removed workspace ${removed} (branch agent/${taskId} kept)` : `task ${taskId} has no workspace`);
-    process.exit(0);
-  } catch (e) {
-    console.error((e as Error).message);
-    process.exit(1);
-  }
-} else if (command !== undefined) {
-  console.error("usage: workspaced [cleanup <task-id>]");
-  process.exit(2);
-}
-
-let config;
 try {
-  config = loadConfig();
+  const config = loadConfig();
+  acquireDataLock(workerDir(config));
+  const credentials = Object.fromEntries(config.credentialEnv.flatMap((name) => (process.env[name] ? [[name, process.env[name]]] : [])));
+  const daemon = startDaemon({ config, credentials, log: (message) => console.error(message) });
+  console.error(`workspaced ${config.name} started (${config.url})`);
+  const stop = () => void daemon.stop().then(() => process.exit(0));
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
 } catch (e) {
-  console.error((e as Error).message);
+  console.error(e instanceof Error ? e.message : String(e));
   process.exit(1);
 }
-const fake = process.env.NIRVANA_TEST_ADAPTER;
-const [fakeModule, fakeExport] = fake?.split("#") ?? [];
-const adapter = fakeModule ? { module: fakeModule, export: fakeExport || "default" } : undefined;
-if (adapter) console.error("NIRVANA_TEST_ADAPTER is set: sessions run a test adapter, not Claude or Pi");
-
-let release: () => void;
-try {
-  release = acquireDataLock(workerDir(config));
-} catch (e) {
-  console.error((e as Error).message);
-  process.exit(1);
-}
-const daemon = createDaemon({ config, ...(adapter ? { adapter } : {}) });
-await daemon.start();
-console.error(`workspaced ${config.name} started (${config.cpUrl})`);
-
-let stopping = false;
-const stop = async () => {
-  if (stopping) return;
-  stopping = true;
-  await daemon.stop();
-  release();
-  process.exit(0);
-};
-process.on("SIGINT", stop);
-process.on("SIGTERM", stop);

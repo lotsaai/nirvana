@@ -1,25 +1,17 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { run, safeEnv } from "./exec.ts";
-import {
-  assertBranchSafeToDelete,
-  assertTaskId,
-  assertWorktreeClean,
-  git,
-  gitChecked,
-  headReflogOrphans,
-  orphanError,
-  refSha,
-  withRepoLock,
-} from "./common.ts";
+import { assertBranchSafeToDelete, assertWorktreeClean, headReflogOrphans, orphanError } from "./safety.ts";
+import { assertExecutionId, commitId } from "./validators.ts";
+import { git, gitChecked, refSha } from "./git.ts";
+import { withRepoLock } from "./repo-lock.ts";
 import { withWorktreeLock } from "./lock.ts";
-import type { CreateWorkspaceOptions, ExecOptions, DestroyWorkspaceOptions, Workspace, WorkspaceDriver } from "./types.ts";
+import type { CreateWorkspaceOptions, DestroyWorkspaceOptions, Workspace, WorkspaceDriver } from "./types.ts";
 
-export { assertTaskId };
+export { assertExecutionId };
 
 export interface WorktreeDriverOptions {
-  /** Directory under which worktrees are created, one per task: `<root>/<taskId>`. */
+  /** Directory under which worktrees are created, one per job execution: `<root>/<executionId>`. */
   root: string;
   /** Test seam: runs right before `git worktree remove`. */
   beforeRemove?: (ws: Workspace) => Promise<void>;
@@ -28,7 +20,7 @@ export interface WorktreeDriverOptions {
 }
 
 /**
- * v0 workspace driver: one git worktree per task on branch `agent/<taskId>`.
+ * v0 workspace driver: one git worktree per job execution on branch `nirvana-execution-<executionId>`.
  * The design calls for worktrees off a local bare mirror; the mirror is the
  * caller's concern (pass it as repoPath). This driver works with any local repo.
  */
@@ -36,19 +28,19 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
   const root = resolve(opts.root);
 
   return {
-    async create({ taskId, repoPath, baseRef }: CreateWorkspaceOptions): Promise<Workspace> {
-      assertTaskId(taskId);
+    async create({ executionId, repoPath, baseRef }: CreateWorkspaceOptions): Promise<Workspace> {
+      assertExecutionId(executionId);
       const repo = resolve(repoPath);
-      const path = join(root, taskId);
-      const branch = `agent/${taskId}`;
+      const path = join(root, executionId);
+      const branch = `nirvana-execution-${executionId}`;
       if (existsSync(path)) throw new Error(`workspace path already exists: ${path}`);
 
-      const baseSha = (await gitChecked(["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`], repo)).trim();
+      const baseSha = commitId((await gitChecked(["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`], repo)).trim());
       await mkdir(root, { recursive: true });
       // -b fails if the branch already exists, which is what we want: never silently reuse old work. Git removes
       // what it half-created itself, and a failed add never touches a pre-existing branch, so nothing to roll back.
       await withWorktreeLock(root, repo, () => gitChecked(["worktree", "add", "-b", branch, path, baseSha], repo));
-      return { driver: "worktree", taskId, path, branch, repoPath: repo, baseSha };
+      return { driver: "worktree", executionId, path, branch, repoPath: repo, baseSha };
     },
 
     async destroy(ws: Workspace, dopts: DestroyWorkspaceOptions = {}): Promise<void> {
@@ -57,7 +49,7 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
       const present = existsSync(ws.path);
 
       if (present && !dopts.discardChanges) {
-        await assertWorktreeClean(ws.taskId, ws.path);
+        await assertWorktreeClean(ws.executionId, ws.path);
         // Removing the worktree drops its HEAD and reflog. Commits only reachable from there would be orphaned.
         const reachable =
           (await refSha(ws.repoPath, branchRef)) !== undefined
@@ -66,13 +58,13 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
         if (reachable?.timedOut) throw new Error("git merge-base --is-ancestor timed out");
         if (!reachable || reachable.code === 1) {
           throw new Error(
-            `workspace ${ws.taskId}: HEAD is not reachable from ${ws.branch}; removing it would orphan commits. ` +
+            `workspace ${ws.executionId}: HEAD is not reachable from ${ws.branch}; removing it would orphan commits. ` +
               `Move them onto the branch or pass discardChanges: true`,
           );
         }
         if (reachable.code !== 0) throw new Error(`git merge-base --is-ancestor failed: ${reachable.stderr.trim()}`);
         const orphans = await headReflogOrphans(ws.path);
-        if (orphans.length > 0) throw orphanError(ws.taskId, orphans);
+        if (orphans.length > 0) throw orphanError(ws.executionId, orphans);
       }
       // Keeper check and branch deletion are one step per repository (another destroy may hold the other keeper).
       const finish = async (): Promise<void> => {
@@ -99,9 +91,5 @@ export function createWorktreeDriver(opts: WorktreeDriverOptions): WorkspaceDriv
 
     /** Commits already land on the branch (HEAD is attached to it), so there is nothing to publish. */
     async checkpoint(): Promise<void> {},
-
-    exec(ws: Workspace, argv: string[], env?: Record<string, string>, eopts?: ExecOptions) {
-      return run(argv, ws.path, safeEnv(env), eopts);
-    },
   };
 }

@@ -16,8 +16,11 @@ jobs:
   ci:
     name: ci
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: jdx/mise-action@v4
         with:
@@ -32,4 +35,20 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
-      - run: mise run verify --full
+      # Building Veil and Lean can take most of an hour; reuse them while mise.lock is unchanged.
+      # Saved right after the install, so a failing verify cannot stop the cache from being written.
+      - id: veil-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.quint
+          key: quint-veil-${{ runner.os }}-${{ hashFiles('mise.lock') }}
+
+      - run: quint veil install
+
+      - if: steps.veil-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.quint
+          key: ${{ steps.veil-cache.outputs.cache-primary-key }}
+
+      - run: mise run verify

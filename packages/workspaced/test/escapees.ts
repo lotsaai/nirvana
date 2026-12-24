@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { SESSION_ENV } from "../src/quiesce.ts";
+import { EXECUTION_ENV } from "../src/features/processes";
 
 // Bun.spawn returns a pid before the child has exec'd, and `setsid` is a pid before it has called setsid(2). Until then
 // /proc shows the spawner's comm, environment and group. Fixtures and tests call these before they publish or read a pid.
@@ -15,8 +15,8 @@ export function waitForExec(pid: number, comm: string, env?: string, timeoutMs =
  * session marker (if it has one), as a real escapee does.
  */
 export function waitForEscaped(pid: number, comm: string, timeoutMs = 10_000): void {
-  const marker = process.env[SESSION_ENV];
-  const env = marker === undefined ? undefined : `${SESSION_ENV}=${marker}`;
+  const marker = process.env[EXECUTION_ENV];
+  const env = marker === undefined ? undefined : `${EXECUTION_ENV}=${marker}`;
   waitUntil(() => isExec(pid, comm, env) && isSessionLeader(pid), `pid ${pid} to become session leader running ${comm}`, timeoutMs);
 }
 

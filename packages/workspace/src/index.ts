@@ -1,4 +1,6 @@
 export type {
+  CommitId,
+  ExecutionId,
   Workspace,
   WorktreeWorkspace,
   JjWorkspace,
@@ -23,5 +25,7 @@ export {
   type ToolVersions,
   type Version,
 } from "./driver.ts";
-export { withRepoLock, assertTaskId } from "./common.ts";
+export { withRepoLock } from "./repo-lock.ts";
+export { assertExecutionId } from "./validators.ts";
 export { jjHubPath, reconstructWorkspace, UNKNOWN_BASE_SHA, type ReconstructWorkspaceOptions } from "./handle.ts";
+export { commitId } from "./validators.ts";

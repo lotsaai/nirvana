@@ -10,7 +10,7 @@ import {
   type Workspace,
   type WorkspaceDriver,
 } from "../src/index.ts";
-import { git, gitRun, isolateHome, makeRepos } from "./helpers.ts";
+import { brand, git, gitRun, isolateHome, makeRepos } from "./helpers.ts";
 
 /**
  * Destroy safety contract: every driver must refuse to drop work. Each driver is exercised against the same
@@ -41,7 +41,7 @@ for (const d of drivers) {
     async function fresh(): Promise<{ driver: WorkspaceDriver; ws: Workspace; id: string }> {
       const id = `s${++counter}`;
       const driver = d.make(join(home.dir, "ws", d.name, id));
-      const ws = await driver.create({ taskId: id, repoPath: mirror, baseRef: "main" });
+      const ws = await driver.create({ executionId: brand(id), repoPath: mirror, baseRef: "main" });
       return { driver, ws, id };
     }
 
@@ -127,7 +127,7 @@ for (const d of drivers) {
       await git(ws.path, "commit", "-q", "-m", "work");
       const tip = await git(ws.path, "rev-parse", "HEAD");
       await expect(driver.destroy(ws, { deleteBranch: true })).rejects.toThrow(
-        /refusing to delete agent\/[\s\S]*not reachable from any other/u,
+        /refusing to delete nirvana-execution-[\s\S]*not reachable from any other/u,
       );
       expect(existsSync(ws.path)).toBe(true); // refused before removing anything
       expect(await git(mirror, "rev-parse", ws.branch)).toBe(tip);
@@ -156,13 +156,13 @@ for (const d of drivers) {
         const idB = `s${++counter}`;
         const root = join(home.dir, "ws", d.name, `race${idA}`);
         const driver = d.make(root, seam);
-        const wsA = await driver.create({ taskId: idA, repoPath: mirror, baseRef: "main" });
+        const wsA = await driver.create({ executionId: brand(idA), repoPath: mirror, baseRef: "main" });
         let repoB = mirror;
         if (spelling === "symlinked path") {
           repoB = join(home.dir, `mirror-link-${idB}.git`);
           await symlink(mirror, repoB); // the same repository, spelled differently: it must still share one lock
         }
-        const wsB = await driver.create({ taskId: idB, repoPath: repoB, baseRef: "main" });
+        const wsB = await driver.create({ executionId: brand(idB), repoPath: repoB, baseRef: "main" });
         await writeFile(join(wsA.path, "w.txt"), "work\n");
         await git(wsA.path, "add", ".");
         await git(wsA.path, "commit", "-q", "-m", "work");

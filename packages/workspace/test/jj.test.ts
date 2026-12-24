@@ -12,7 +12,7 @@ import {
   type JjWorkspace,
   type Workspace,
 } from "../src/index.ts";
-import { git, gitRun, isolateHome, jj, JJ_TEST_CONFIG, makeRepos, must } from "./helpers.ts";
+import { brand, git, gitRun, isolateHome, jj, JJ_TEST_CONFIG, makeRepos, must } from "./helpers.ts";
 
 const unsupported = jjUnsupportedReason(await probeTools());
 if (unsupported) console.warn(`jj driver tests skipped: ${unsupported}`);
@@ -32,7 +32,8 @@ function fresh(extra: Partial<Parameters<typeof createJjDriver>[0]> = {}, repo =
   const id = `j${++counter}`;
   const root = join(home.dir, "ws", id);
   const driver = createJjDriver({ root, ...extra });
-  const create = async (taskId = id, baseRef = "main") => (await driver.create({ taskId, repoPath: repo(), baseRef })) as JjWorkspace;
+  const create = async (executionId = id, baseRef = "main") =>
+    (await driver.create({ executionId: brand(executionId), repoPath: repo(), baseRef })) as JjWorkspace;
   return { id, root, driver, create };
 }
 
@@ -46,16 +47,16 @@ const commitFile = async (ws: Workspace, name: string, msg: string) => {
 };
 
 describe.skipIf(!!unsupported)("jj driver: create", () => {
-  test("makes a colocated workspace on agent/<id>, attached HEAD, registered as a git worktree", async () => {
+  test("makes a colocated workspace on nirvana-execution-<id>, attached HEAD, registered as a git worktree", async () => {
     const f = fresh();
     const ws = await f.create();
     const base = await git(mirror, "rev-parse", "main");
     expect(ws.driver).toBe("jj");
-    expect(ws.branch).toBe(`agent/${f.id}`);
-    expect(ws.workspaceName).toBe(`task-${f.id}`);
+    expect(ws.branch).toBe(`nirvana-execution-${f.id}`);
+    expect(ws.workspaceName).toBe(`exec-${f.id}`);
     expect(ws.path).toBe(join(f.root, f.id));
     expect(ws.hubPath.startsWith(join(f.root, ".hub"))).toBe(true);
-    expect(ws.baseSha).toBe(base);
+    expect<string>(ws.baseSha).toBe(base);
     expect(existsSync(join(ws.path, ".jj"))).toBe(true);
     expect(existsSync(join(ws.path, ".git"))).toBe(true); // plain git works in here
     expect(await git(ws.path, "symbolic-ref", "HEAD")).toBe(`refs/heads/${ws.branch}`);
@@ -72,11 +73,11 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
     expect(await ref(mirror, `refs/heads/${ws.branch}`)).toBe(await git(ws.path, "rev-parse", "HEAD"));
   });
 
-  test("triage 9: task id 'default' gets the workspace name task-default, and the hub's default workspace survives", async () => {
+  test("triage 9: job execution id 'default' gets the workspace name exec-default, and the hub's default workspace survives", async () => {
     const f = fresh();
     const ws = await f.create("default");
-    expect(ws.workspaceName).toBe("task-default");
-    expect(await jj(ws.hubPath, "workspace", "list", "-T", 'name ++ "\\n"')).toBe("default\ntask-default");
+    expect(ws.workspaceName).toBe("exec-default");
+    expect(await jj(ws.hubPath, "workspace", "list", "-T", 'name ++ "\\n"')).toBe("default\nexec-default");
     await f.driver.destroy(ws, { deleteBranch: true });
     expect(await jj(ws.hubPath, "workspace", "list", "-T", 'name ++ "\\n"')).toBe("default");
   });
@@ -95,7 +96,7 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
     await git(seed, "checkout", "-q", "main");
     await git(mirror, "fetch", "-q", seed, `${branch}:refs/heads/${branch}`); // plain git; the hub has not seen it
     const second = await f.create(`${f.id}b`, branch);
-    expect(second.baseSha).toBe(tip);
+    expect<string>(second.baseSha).toBe(tip);
     expect(await git(second.path, "rev-parse", "HEAD")).toBe(tip);
     expect(existsSync(join(second.path, `${branch}.txt`))).toBe(true);
   });
@@ -110,9 +111,9 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
     // triage 4: a branch left by an earlier attempt holds someone's commits; create must not reuse or delete it.
     const g = fresh();
     const sha = await git(mirror, "rev-parse", "main");
-    await git(mirror, "update-ref", `refs/heads/agent/${g.id}`, sha);
-    await expect(g.create()).rejects.toThrow(/branch agent\/.* already exists/u);
-    expect(await ref(mirror, `refs/heads/agent/${g.id}`)).toBe(sha);
+    await git(mirror, "update-ref", `refs/heads/nirvana-execution-${g.id}`, sha);
+    await expect(g.create()).rejects.toThrow(/branch nirvana-execution-.* already exists/u);
+    expect(await ref(mirror, `refs/heads/nirvana-execution-${g.id}`)).toBe(sha);
     expect(existsSync(join(g.root, g.id))).toBe(false);
   });
 
@@ -121,11 +122,11 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
     const first = await f.create(`${f.id}x`); // creates the hub
     const hub = first.hubPath;
     const id = `${f.id}y`;
-    await jj(hub, "bookmark", "create", `agent/${id}`, "-r", "main"); // exists in the hub only (an earlier crashed attempt)
-    const before = await jj(hub, "log", "--no-graph", "-r", `bookmarks(exact:"agent/${id}")`, "-T", "commit_id");
+    await jj(hub, "bookmark", "create", `nirvana-execution-${id}`, "-r", "main"); // exists in the hub only (an earlier crashed attempt)
+    const before = await jj(hub, "log", "--no-graph", "-r", `bookmarks(exact:"nirvana-execution-${id}")`, "-T", "commit_id");
     await expect(f.create(id)).rejects.toThrow();
-    expect(await jj(hub, "log", "--no-graph", "-r", `bookmarks(exact:"agent/${id}")`, "-T", "commit_id")).toBe(before);
-    expect(await jj(hub, "workspace", "list", "-T", 'name ++ "\\n"')).not.toContain(`task-${id}`);
+    expect(await jj(hub, "log", "--no-graph", "-r", `bookmarks(exact:"nirvana-execution-${id}")`, "-T", "commit_id")).toBe(before);
+    expect(await jj(hub, "workspace", "list", "-T", 'name ++ "\\n"')).not.toContain(`exec-${id}`);
     expect(existsSync(join(f.root, id))).toBe(false);
     expect(await git(mirror, "worktree", "list")).not.toContain(join(f.root, id));
   });
@@ -136,25 +137,26 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
       await f.create(`${f.id}x`)
     ).path; // hub exists
     const id = `${f.id}y`;
-    const lock = join(mirror, "refs", "heads", "agent", `${id}.lock`);
-    await mkdir(join(mirror, "refs", "heads", "agent"), { recursive: true });
+    const lock = join(mirror, "refs", "heads", `nirvana-execution-${id}.lock`);
     await writeFile(lock, ""); // git's own lock file: jj cannot write this ref, and may still exit 0
     try {
-      await expect(f.create(id)).rejects.toThrow(/exported ref refs\/heads\/agent\/.* is absent/u);
+      await expect(f.create(id)).rejects.toThrow(/exported ref refs\/heads\/nirvana-execution-.* is absent/u);
     } finally {
       await rm(lock, { force: true });
     }
     expect(existsSync(join(f.root, id))).toBe(false);
-    expect(await refExists(mirror, `refs/heads/agent/${id}`)).toBe(false);
+    expect(await refExists(mirror, `refs/heads/nirvana-execution-${id}`)).toBe(false);
     // The hub is clean again: the same id can be created.
-    expect((await f.create(id)).branch).toBe(`agent/${id}`);
+    expect((await f.create(id)).branch).toBe(`nirvana-execution-${id}`);
   });
 
   test("refuses a non-bare repo, unsafe ids and option-like base refs", async () => {
     const f = fresh();
-    await expect(f.driver.create({ taskId: f.id, repoPath: seed, baseRef: "main" })).rejects.toThrow(/bare mirror/u);
+    await expect(f.driver.create({ executionId: brand(f.id), repoPath: seed, baseRef: "main" })).rejects.toThrow(/bare mirror/u);
     for (const bad of ["../x", "a/b", "", "-x", "x.lock"]) {
-      await expect(f.driver.create({ taskId: bad, repoPath: mirror, baseRef: "main" })).rejects.toThrow(/invalid task id/u);
+      await expect(f.driver.create({ executionId: brand(bad), repoPath: mirror, baseRef: "main" })).rejects.toThrow(
+        /invalid job execution id/u,
+      );
     }
     await expect(f.create(f.id, "--output=/tmp/x")).rejects.toThrow(/rev-parse.*failed/u);
     await expect(f.create(f.id, "nope")).rejects.toThrow(/rev-parse.*failed/u);
@@ -359,7 +361,7 @@ describe.skipIf(!!unsupported)("jj driver: checkpoint", () => {
     await jj(ws.path, "commit", "-m", "B"); // B is a sibling of A
     await f.driver.checkpoint(ws);
     expect(await ref(mirror, `refs/heads/${ws.branch}`)).toBe(a);
-    await expect(f.driver.destroy(ws)).rejects.toThrow(/not reachable from agent\//u);
+    await expect(f.driver.destroy(ws)).rejects.toThrow(/not reachable from nirvana-execution-/u);
     expect(existsSync(ws.path)).toBe(true);
     const b = await git(ws.path, "rev-parse", "HEAD");
     await jj(ws.path, "bookmark", "set", ws.branch, "--allow-backwards", "-r", "@-");
@@ -500,18 +502,18 @@ describe.skipIf(!!unsupported)("jj driver: destroy", () => {
   });
 });
 
-describe.skipIf(!!unsupported)("jj driver: exec", () => {
+describe.skipIf(!!unsupported)("jj driver: identity", () => {
   test("jj uses the user's identity, caller env is passed, worker secrets do not leak", async () => {
     const f = fresh();
     const ws = await f.create();
     process.env.NIRVANA_TEST_SECRET = "do-not-leak";
     try {
-      const who = await f.driver.exec(ws, ["jj", "--no-pager", "log", "--no-graph", "-r", "@", "-T", "author.email()"]);
+      const who = await run(["jj", "--no-pager", "log", "--no-graph", "-r", "@", "-T", "author.email()"], ws.path);
       expect(who.stdout.trim()).toBe("t@t");
-      const r = await f.driver.exec(ws, ["env"], { EXTRA_VAR: "ok" });
+      const r = await run(["env"], ws.path, safeEnv({ EXTRA_VAR: "ok" }));
       expect(r.stdout).toContain("EXTRA_VAR=ok");
       expect(r.stdout).not.toContain("NIRVANA_TEST_SECRET");
-      expect((await f.driver.exec(ws, ["git", "status", "--porcelain"])).code).toBe(0);
+      expect((await run(["git", "status", "--porcelain"], ws.path)).code).toBe(0);
     } finally {
       delete process.env.NIRVANA_TEST_SECRET;
     }
@@ -519,14 +521,14 @@ describe.skipIf(!!unsupported)("jj driver: exec", () => {
 
   test("refuses handles that belong to the other driver", async () => {
     const f = fresh();
-    const alien = {
+    const alien: Workspace = {
       driver: "worktree",
-      taskId: "x",
+      executionId: brand("x"),
       path: "/tmp/x",
       branch: "agent/x",
       repoPath: mirror,
-      baseSha: "0".repeat(40),
-    } as const;
+      baseSha: brand("0".repeat(40)),
+    };
     await expect(f.driver.destroy(alien)).rejects.toThrow(/cannot destroy a worktree workspace/u);
     await expect(f.driver.checkpoint(alien)).rejects.toThrow(/cannot checkpoint a worktree workspace/u);
   });
@@ -609,7 +611,7 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     while (!(await lockDir())) await Bun.sleep(10);
     let inits = 0;
     const mine = createJjDriver({ root: f.root, lockStaleMs: 300, beforeHubInit: () => void inits++ });
-    const ws = (await mine.create({ taskId: `${f.id}-m`, repoPath: mirror, baseRef: "main" })) as JjWorkspace;
+    const ws = (await mine.create({ executionId: brand(`${f.id}-m`), repoPath: mirror, baseRef: "main" })) as JjWorkspace;
     const c = await child;
     expect(c.code).toBe(0);
     expect(inits).toBe(0); // the child's init was respected; we never initialized a second hub

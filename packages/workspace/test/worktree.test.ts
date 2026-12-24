@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWorktreeDriver, jjHubPath, run, runChecked, safeEnv } from "../src/index.ts";
 import { collect, GRACE_MS, type CollectControl } from "../src/exec.ts";
-import { isolateHome, must } from "./helpers.ts";
+import { brand, isolateHome, must } from "./helpers.ts";
 
 let tmp: string;
 let home: Awaited<ReturnType<typeof isolateHome>>;
@@ -16,12 +16,12 @@ async function git(cwd: string, ...args: string[]) {
   return (await runChecked(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], cwd)).trim();
 }
 
-/** Every test gets its own driver root and task id, so tests never depend on each other or on order. */
+/** Every test gets its own driver root and job execution id, so tests never depend on each other or on order. */
 function fresh() {
   const id = `t${++counter}`;
   return { id, driver: createWorktreeDriver({ root: join(tmp, "ws", id) }) };
 }
-const create = (f: ReturnType<typeof fresh>) => f.driver.create({ taskId: f.id, repoPath: repo, baseRef: "main" });
+const create = (f: ReturnType<typeof fresh>) => f.driver.create({ executionId: brand(f.id), repoPath: repo, baseRef: "main" });
 
 beforeAll(async () => {
   home = await isolateHome(); // the user's git config must not affect these tests
@@ -40,15 +40,15 @@ afterAll(async () => {
 });
 
 describe("create", () => {
-  test("checks out agent/<taskId> from baseRef", async () => {
+  test("checks out nirvana-execution-<executionId> from baseRef", async () => {
     const f = fresh();
     const ws = await create(f);
-    expect(ws.branch).toBe(`agent/${f.id}`);
+    expect(ws.branch).toBe(`nirvana-execution-${f.id}`);
     expect(ws.path).toBe(join(tmp, "ws", f.id, f.id));
-    expect(ws.baseSha).toBe(await git(repo, "rev-parse", "main"));
+    expect<string>(ws.baseSha).toBe(await git(repo, "rev-parse", "main"));
     expect(existsSync(join(ws.path, "README.md"))).toBe(true);
     expect(await git(ws.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe(ws.branch);
-    const r = await f.driver.exec(ws, ["git", "status", "--porcelain"]);
+    const r = await run(["git", "status", "--porcelain"], ws.path);
     expect(r.code).toBe(0);
     expect(r.stdout).toBe("");
     expect(JSON.parse(JSON.stringify(ws))).toEqual(ws);
@@ -63,22 +63,26 @@ describe("create", () => {
     expect(await git(repo, "branch", "--list", ws.branch)).toContain(ws.branch);
   });
 
-  test("rejects unsafe task ids", async () => {
+  test("rejects unsafe job execution ids", async () => {
     const { driver } = fresh();
     for (const bad of ["../x", "a/b", "", "-x", "a b", "x.lock"]) {
-      await expect(driver.create({ taskId: bad, repoPath: repo, baseRef: "main" })).rejects.toThrow(/invalid task id/u);
+      await expect(driver.create({ executionId: brand(bad), repoPath: repo, baseRef: "main" })).rejects.toThrow(
+        /invalid job execution id/u,
+      );
     }
   });
 
   test("rejects an unknown base ref", async () => {
     const f = fresh();
-    await expect(f.driver.create({ taskId: f.id, repoPath: repo, baseRef: "nope" })).rejects.toThrow(/rev-parse.*failed/u);
+    await expect(f.driver.create({ executionId: brand(f.id), repoPath: repo, baseRef: "nope" })).rejects.toThrow(/rev-parse.*failed/u);
     expect(existsSync(join(tmp, "ws", f.id, f.id))).toBe(false);
   });
 
   test("a base ref that looks like an option is rejected, not interpreted", async () => {
     const f = fresh();
-    await expect(f.driver.create({ taskId: f.id, repoPath: repo, baseRef: "--output=/tmp/x" })).rejects.toThrow(/rev-parse.*failed/u);
+    await expect(f.driver.create({ executionId: brand(f.id), repoPath: repo, baseRef: "--output=/tmp/x" })).rejects.toThrow(
+      /rev-parse.*failed/u,
+    );
     expect(existsSync(join(tmp, "ws", f.id, f.id))).toBe(false);
   });
 
@@ -207,7 +211,7 @@ describe("destroy", () => {
       root: join(tmp, "ws", f.id),
       beforeRemove: async (w) => void (await writeFile(join(w.path, "late.txt"), "raced in\n")),
     });
-    const ws = await driver.create({ taskId: f.id, repoPath: repo, baseRef: "main" });
+    const ws = await driver.create({ executionId: brand(f.id), repoPath: repo, baseRef: "main" });
     await expect(driver.destroy(ws)).rejects.toThrow(/worktree remove.*failed/u);
     expect(existsSync(join(ws.path, "late.txt"))).toBe(true);
     await driver.destroy(ws, { discardChanges: true });
@@ -246,7 +250,7 @@ describe("destroy", () => {
     await git(ws.path, "add", ".");
     await git(ws.path, "commit", "-q", "-m", "orphan-to-be");
     const head = await git(ws.path, "rev-parse", "HEAD");
-    await expect(f.driver.destroy(ws)).rejects.toThrow(/not reachable from agent\//u);
+    await expect(f.driver.destroy(ws)).rejects.toThrow(/not reachable from nirvana-execution-/u);
     expect(existsSync(ws.path)).toBe(true);
     // Opting in discards the worktree; the commit is then only recoverable by sha.
     await f.driver.destroy(ws, { discardChanges: true });
@@ -274,13 +278,13 @@ describe("destroy", () => {
   });
 });
 
-describe("exec", () => {
+describe("run", () => {
   test("does not leak the worker's environment", async () => {
     const f = fresh();
     const ws = await create(f);
     process.env.NIRVANA_TEST_SECRET = "do-not-leak";
     try {
-      const r = await f.driver.exec(ws, ["env"], { EXTRA_VAR: "ok" });
+      const r = await run(["env"], ws.path, safeEnv({ EXTRA_VAR: "ok" }));
       expect(r.code).toBe(0);
       expect(r.timedOut).toBe(false);
       expect(r.truncated).toBe(false);
@@ -312,7 +316,7 @@ describe("exec", () => {
     // A grandchild keeps running and holds the pipes open, writing a heartbeat; the group kill must stop it.
     const script = `(while :; do date +%s%N > ${beat}; sleep 0.05; done) & echo up > ${ready}; wait`;
     const started = Date.now();
-    const pending = f.driver.exec(ws, ["sh", "-c", script], undefined, { timeoutMs: 1000 });
+    const pending = run(["sh", "-c", script], ws.path, undefined, { timeoutMs: 1000 });
     while (!existsSync(ready) || !existsSync(beat)) await Bun.sleep(10); // child is up and beating
     const r = await pending;
     expect(Date.now() - started).toBeLessThan(5000);
@@ -332,7 +336,7 @@ describe("exec", () => {
     let r;
     try {
       // setsid moves sleep into its own session, so the group kill cannot reach it; the shell then exits.
-      r = await f.driver.exec(ws, ["sh", "-c", `setsid sleep 30 & echo $! > ${marker}`], undefined, { timeoutMs: 300 });
+      r = await run(["sh", "-c", `setsid sleep 30 & echo $! > ${marker}`], ws.path, undefined, { timeoutMs: 300 });
     } finally {
       try {
         process.kill(Number((await Bun.file(marker).text()).trim()), "SIGKILL");
@@ -367,14 +371,9 @@ describe("exec", () => {
   test("truncates output per stream with a marker", async () => {
     const f = fresh();
     const ws = await create(f);
-    const r = await f.driver.exec(
-      ws,
-      ["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a; head -c 10 /dev/zero | tr '\\0' b >&2"],
-      undefined,
-      {
-        maxOutputBytes: 100,
-      },
-    );
+    const r = await run(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a; head -c 10 /dev/zero | tr '\\0' b >&2"], ws.path, undefined, {
+      maxOutputBytes: 100,
+    });
     expect(r.code).toBe(0);
     expect(r.truncated).toBe(true);
     expect(r.timedOut).toBe(false);

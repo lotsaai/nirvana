@@ -1,76 +1,85 @@
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import {
+  forkSession,
   query as sdkQuery,
   type CanUseTool,
   type HookCallback,
   type Options,
-  type PermissionMode,
-  type Query,
   type SDKMessage,
   type SDKResultMessage,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { safeEnv, type Workspace } from "@nirvana/workspace";
-import type {
-  AgentAdapter,
-  AgentEvent,
-  AgentEventEnvelope,
-  AgentRun,
-  JsonValue,
-  ResultEnvelope,
-  ResumeHandle,
-  ResumeInput,
-  RunStatus,
-  SessionSpec,
-} from "./types.ts";
+import { Queue } from "./queue.ts";
+import { restoreTranscript } from "./transcript.ts";
+import type { AgentAdapter, AgentEvent, AgentSessionId, JsonValue, QuestionId, Transcript, Usage } from "./types.ts";
+import { agentSessionId, callId, questionId } from "./validators.ts";
 
-/**
- * Claude adapter: drives Claude Code through the Claude Agent SDK's `query()`.
- *
- * - One run = one `query()` call in streaming-input mode (so `steer()` can push user messages). The input
- *   stream is closed as soon as the first `result` arrives, which ends the CLI process after that turn.
- * - Questions: a PreToolUse hook returns `permissionDecision: "defer"` for AskUserQuestion. The CLI ends the
- *   turn with `stop_reason: "tool_deferred"` and `deferred_tool_use` on the result, and saves the session.
- *   `resume(handle, …, { answer })` resumes the session with no new prompt; the CLI re-runs the deferred
- *   tool call, the hook fires again with the same tool_use id, and this time returns `allow` with
- *   `updatedInput.answers` filled in, so the tool returns the owner's answer to the model.
- * - Auth: CLAUDE_CODE_OAUTH_TOKEN is passed to the CLI process only (Claude Code itself does not pass it on to
- *   the Bash commands it runs; see the design doc and the Claude integration test). Without it, the machine's own Claude login is used.
- */
+// Drives Claude Code through `query()` of the Claude Agent SDK, one call per run, in streaming input mode so that
+// `steer` can add user messages. A PreToolUse hook returns `defer` for a question: the turn ends with
+// `tool_deferred`. A resumed session runs the deferred call again, and the hook then returns the reply as its input.
 
-export const QUESTION_TOOLS = ["AskUserQuestion"] as const;
+const QUESTION_TOOL = "AskUserQuestion";
+const CONTINUE =
+  "Your previous run was interrupted. Check the current state of the workspace, then continue the task from where you left off.";
 
-export interface ClaudeAdapterOptions {
-  /** Default model when the spec doesn't set one. Unset: the SDK/CLI default. */
+export type ClaudeAdapterOptions = {
+  /** Default: the default of Claude Code. */
   model?: string;
-  /**
-   * Default "bypassPermissions": the agent works unattended in a throwaway per-task worktree, so there is
-   * nobody to approve tool calls. This is NOT a sandbox: commands run as the worker's user.
-   */
-  permissionMode?: PermissionMode;
-  /** Default ["user", "project"]: the machine's own Claude setup (CLAUDE.md, settings, skills) loads. */
-  settingSources?: Options["settingSources"];
-  /** Where to read the token. Default process.env.CLAUDE_CODE_OAUTH_TOKEN. */
-  oauthToken?: () => string | undefined;
-  /** Test seam: replace the SDK's query(). */
+  /** Appended to the preset system prompt. */
+  appendSystemPrompt?: string;
+  /** Environment of the agent and its tool commands, besides the allowlisted variables of this process. */
+  env?: Record<string, string>;
+  /** Default `CLAUDE_CODE_OAUTH_TOKEN` of this process. Without a token the machine's login is used. */
+  oauthToken?: string;
+  /** For tests: replaces the SDK's `query`. */
   queryFn?: (args: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => AsyncIterable<SDKMessage>;
-  /** Receives the CLI's stderr (for debugging). Default: dropped. */
-  stderr?: (data: string) => void;
+};
+
+/** Where Claude Code keeps the sessions of a directory: its path with every other character replaced by `-`. */
+function sessionsDir(env: Record<string, string>, cwd: string): string {
+  const config = env.CLAUDE_CONFIG_DIR ?? join(env.HOME ?? homedir(), ".claude");
+  return join(config, "projects", realpathSync(cwd).replaceAll(/[^a-zA-Z0-9]/gu, "-"));
+}
+
+/** The session file and those of its subagents, by their paths in `dir`. None when the session has no file. */
+export async function claudeSessionFiles(
+  sessionId: AgentSessionId,
+  ws: Workspace,
+  env: Record<string, string> = {},
+): Promise<{ dir: string; names: string[] }> {
+  const dir = sessionsDir(safeEnv(env), ws.path);
+  const main = `${sessionId}.jsonl`;
+  if (!(await Bun.file(join(dir, main)).exists())) return { dir, names: [] };
+  return { dir, names: [main, ...(await Array.fromAsync(new Bun.Glob(`${sessionId}/**/*`).scan({ cwd: dir })))] };
+}
+
+/** The session file and those of its subagents, or null when the session has no file. */
+export async function readClaudeTranscript(
+  sessionId: AgentSessionId,
+  ws: Workspace,
+  env: Record<string, string> = {},
+): Promise<Transcript | null> {
+  const { dir, names } = await claudeSessionFiles(sessionId, ws, env);
+  const transcript: Transcript = {};
+  for (const name of names) transcript[name] = await Bun.file(join(dir, name)).text();
+  return names.length > 0 ? transcript : null;
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // Pure mapping: SDK messages -> AgentEvents
 
-export interface ClaudeMapperState {
-  cwd: string;
-  handle?: ResumeHandle;
-  /** Last result message seen (a run may see more than one if a steer started another turn). */
-  lastResult?: Extract<SDKMessage, { type: "result" }>;
-  usage: { inputTokens: number; outputTokens: number; costUsd?: number };
+type MapperState = {
+  sessionId?: AgentSessionId;
+  /** Last result message seen: a run has more than one if a steer started another turn. */
+  lastResult?: SDKResultMessage;
   /** Cumulative `total_cost_usd` of the previous result in this run (fallback when the per-result field is absent). */
   prevTotalCost?: number;
-  /** The run resumes a saved session: its first cumulative total includes earlier runs' cost, so there is no baseline. */
-  resumed?: boolean;
-}
+  /** The first cumulative total of a resumed run includes the cost of earlier runs, so there is no baseline. */
+  resumed: boolean;
+};
 
 /**
  * Cost of one result, not the session's running total. Real data (see test fixtures): `total_cost_usd` is
@@ -78,7 +87,7 @@ export interface ClaudeMapperState {
  * per run. `model_usage_since_last_result` carries exactly this result's spend, so prefer it; otherwise
  * difference consecutive cumulative totals within the run.
  */
-function resultCost(m: SDKResultMessage, state: ClaudeMapperState): number | undefined {
+function resultCost(m: SDKResultMessage, state: MapperState): number | undefined {
   const total = typeof m.total_cost_usd === "number" ? m.total_cost_usd : undefined;
   // The SDK's types do not declare this field, but real results carry it (see test fixtures).
   const since = (m as SDKResultMessage & { model_usage_since_last_result?: Record<string, { costUSD?: number } | null> })
@@ -97,10 +106,6 @@ function resultCost(m: SDKResultMessage, state: ClaudeMapperState): number | und
   }
   if (total !== undefined) state.prevTotalCost = total;
   return delta;
-}
-
-export function newMapperState(cwd: string, resumed = false): ClaudeMapperState {
-  return { cwd, ...(resumed ? { resumed } : {}), usage: { inputTokens: 0, outputTokens: 0 } };
 }
 
 type ToolResultBlock = Extract<Exclude<SDKUserMessage["message"]["content"], string>[number], { type: "tool_result" }>;
@@ -124,8 +129,7 @@ function jsonObject(v: JsonValue | undefined): { [k: string]: JsonValue } {
   return v !== null && typeof v === "object" && !Array.isArray(v) ? v : {};
 }
 
-/** Turn a deferred question-tool call into the question event payload. */
-export function questionFromToolUse(id: string, input: JsonValue): { questionId: string; text: string; options?: string[] } {
+function questionFromToolUse(id: QuestionId, input: JsonValue): { questionId: QuestionId; text: string; options?: string[] } {
   const questions = jsonField(input, "questions");
   const qs: JsonValue[] = Array.isArray(questions) ? questions : [];
   const single = jsonField(input, "question");
@@ -136,307 +140,204 @@ export function questionFromToolUse(id: string, input: JsonValue): { questionId:
   return opts && opts.length ? { questionId: id, text, options: opts } : { questionId: id, text };
 }
 
-/** Map one SDK message to zero or more events. Mutates `state` (session handle, last result, usage). */
-export function mapClaudeMessage(msg: SDKMessage, state: ClaudeMapperState): AgentEvent[] {
+/** Map one SDK message to events. Updates `state`. */
+function mapMessage(msg: SDKMessage, state: MapperState): AgentEvent[] {
   const out: AgentEvent[] = [];
-  if (!state.handle && "session_id" in msg && typeof msg.session_id === "string" && msg.session_id) {
-    state.handle = { agent: "claude", sessionId: msg.session_id, cwd: state.cwd };
-    out.push(
-      msg.type === "system" && msg.subtype === "init" && msg.model
-        ? { type: "session_started", handle: state.handle, model: msg.model }
-        : { type: "session_started", handle: state.handle },
-    );
+  if (!state.sessionId && "session_id" in msg && msg.session_id) {
+    state.sessionId = agentSessionId(msg.session_id);
+    const model = msg.type === "system" && msg.subtype === "init" ? msg.model : undefined;
+    out.push({ type: "status", status: "session_started", sessionId: state.sessionId, ...(model ? { model } : {}) });
   }
-  // Subagent (Task tool) traffic is nested under parent_tool_use_id; v0 reports only the top-level agent.
-  if ("parent_tool_use_id" in msg && msg.parent_tool_use_id) return out;
+  if (msg.type === "tool_progress") {
+    out.push({
+      type: "status",
+      status: "tool_running",
+      callId: callId(msg.parent_tool_use_id ?? msg.tool_use_id),
+      seconds: msg.elapsed_time_seconds,
+    });
+    return out;
+  }
+  // What a subagent does is output of the tool call that runs it.
+  if ("parent_tool_use_id" in msg && msg.parent_tool_use_id) {
+    out.push({ type: "status", status: "tool_output", callId: callId(msg.parent_tool_use_id) });
+    return out;
+  }
+  if (msg.type === "system" && msg.subtype === "api_retry") {
+    out.push({ type: "status", status: "retrying", attempt: msg.attempt, message: String(msg.error) });
+  } else if (msg.type === "system" && msg.subtype === "session_state_changed") {
+    out.push({ type: "status", status: msg.state });
+  }
 
   if (msg.type === "assistant") {
     const blocks = Array.isArray(msg.message?.content) ? msg.message.content : [];
     const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join("");
-    if (text.trim()) out.push({ type: "assistant_text", text });
+    if (text.trim()) out.push({ type: "message", text });
     for (const b of blocks) {
       // A tool input is JSON the model produced; the SDK types it as unknown.
-      if (b.type === "tool_use") out.push({ type: "tool_call", callId: b.id, name: b.name, input: b.input as JsonValue });
+      if (b.type === "tool_use") out.push({ type: "tool_call", callId: callId(b.id), name: b.name, input: b.input as JsonValue });
     }
   } else if (msg.type === "user" && !("isReplay" in msg && msg.isReplay)) {
     const content = msg.message?.content;
     if (Array.isArray(content)) {
       for (const b of content) {
         if (b?.type === "tool_result") {
-          out.push({ type: "tool_result", callId: b.tool_use_id, isError: !!b.is_error, output: toolResultText(b.content) });
+          out.push({ type: "tool_result", callId: callId(b.tool_use_id), isError: !!b.is_error, output: toolResultText(b.content) });
         }
       }
     }
   } else if (msg.type === "result") {
-    state.lastResult = msg;
     const u = msg.usage;
     const inputTokens = (u?.input_tokens ?? 0) + (u?.cache_creation_input_tokens ?? 0) + (u?.cache_read_input_tokens ?? 0);
     const outputTokens = u?.output_tokens ?? 0;
     const costUsd = resultCost(msg, state);
-    state.usage.inputTokens += inputTokens;
-    state.usage.outputTokens += outputTokens;
-    if (costUsd !== undefined) state.usage.costUsd = (state.usage.costUsd ?? 0) + costUsd;
-    out.push(costUsd === undefined ? { type: "usage", inputTokens, outputTokens } : { type: "usage", inputTokens, outputTokens, costUsd });
+    const usage: Usage = { inputTokens, outputTokens, ...(costUsd === undefined ? {} : { costUsd }) };
+    out.push({ type: "usage", ...usage });
   }
   return out;
 }
 
-export type RunOutcome = { kind: "ended" } | { kind: "aborted" } | { kind: "error"; message: string };
+const failed = (summary: string): AgentEvent => ({ type: "result", outcome: "failed", summary });
+const ABORTED: AgentEvent = { type: "result", outcome: "aborted", summary: "aborted" };
 
-/** The trailing events of a run: possibly a question or error, then `settled` (always last). */
-export function finishClaudeRun(state: ClaudeMapperState, outcome: RunOutcome): AgentEvent[] {
-  if (outcome.kind === "aborted") return [{ type: "settled", status: "aborted", summary: "aborted" }];
-  if (outcome.kind === "error") {
-    return [
-      { type: "error", message: outcome.message },
-      { type: "settled", status: "failed", summary: outcome.message },
-    ];
+/** The last event of a run whose stream has ended. */
+function lastEvent(r: SDKResultMessage | undefined): AgentEvent {
+  if (!r) return failed("Claude ended without a result");
+  if (r.subtype !== "success") return failed(r.errors.join("; ") || r.subtype);
+  if (r.is_error) return failed(r.result || "error result");
+  if (r.stop_reason === "tool_deferred" && r.deferred_tool_use) {
+    const { id, name, input } = r.deferred_tool_use;
+    if (name !== QUESTION_TOOL) return failed(`tool call deferred unexpectedly: ${name}`);
+    return { type: "question", ...questionFromToolUse(questionId(id), input as JsonValue) };
   }
-  const r = state.lastResult;
-  if (!r) {
-    const message = "Claude session ended without a result";
-    return [
-      { type: "error", message },
-      { type: "settled", status: "failed", summary: message },
-    ];
-  }
-  if (r.subtype === "success" && r.stop_reason === "tool_deferred" && r.deferred_tool_use) {
-    const d = r.deferred_tool_use;
-    if ((QUESTION_TOOLS as readonly string[]).includes(d.name)) {
-      const q = questionFromToolUse(d.id, d.input as JsonValue);
-      return [
-        { type: "question", ...q },
-        { type: "settled", status: "waiting", summary: q.text },
-      ];
-    }
-    const message = `tool call deferred unexpectedly: ${d.name}`;
-    return [
-      { type: "error", message },
-      { type: "settled", status: "failed", summary: message },
-    ];
-  }
-  if (r.subtype !== "success" || r.is_error) {
-    const errs = r.subtype !== "success" && Array.isArray(r.errors) ? r.errors : [];
-    const message = errs.length ? errs.join("; ") : r.subtype !== "success" ? r.subtype : String(r.result || "error result");
-    return [
-      { type: "error", message },
-      { type: "settled", status: "failed", summary: message },
-    ];
-  }
-  return [{ type: "settled", status: "completed", summary: String(r.result ?? "") }];
-}
-
-/** Convenience for tests: map a whole recorded message list. */
-export function mapClaudeMessages(msgs: SDKMessage[], cwd: string, outcome: RunOutcome = { kind: "ended" }): AgentEvent[] {
-  const state = newMapperState(cwd);
-  return [...msgs.flatMap((m) => mapClaudeMessage(m, state)), ...finishClaudeRun(state, outcome)];
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Plumbing
-
-/** Unbounded single-consumer async queue. */
-class Channel<T> implements AsyncIterable<T> {
-  private items: T[] = [];
-  private waiters: ((r: IteratorResult<T>) => void)[] = [];
-  private closed = false;
-  get isClosed() {
-    return this.closed;
-  }
-  push(item: T) {
-    if (this.closed) throw new Error("channel closed");
-    const w = this.waiters.shift();
-    if (w) w({ value: item, done: false });
-    else this.items.push(item);
-  }
-  close() {
-    if (this.closed) return;
-    this.closed = true;
-    for (const w of this.waiters.splice(0)) w({ value: undefined, done: true });
-  }
-  [Symbol.asyncIterator](): AsyncIterator<T> {
-    return {
-      next: () => {
-        const item = this.items.shift();
-        if (item !== undefined) return Promise.resolve({ value: item, done: false });
-        if (this.closed) return Promise.resolve({ value: undefined, done: true });
-        return new Promise((resolve) => this.waiters.push(resolve));
-      },
-    };
-  }
+  return { type: "result", outcome: "completed", summary: r.result };
 }
 
 function userMessage(text: string): SDKUserMessage {
-  return { type: "user", message: { role: "user", content: text }, parent_tool_use_id: null } as SDKUserMessage;
+  return { type: "user", message: { role: "user", content: text }, parent_tool_use_id: null };
 }
 
-const DEFAULT_CONTINUE = "Continue the task where you left off.";
+const parsed = (line: string): JsonValue => JSON.parse(line);
+
+/** Whether the session has the result of this tool call. */
+function hasToolResult(session: string, toolUseId: string): boolean {
+  return session.split("\n").some((line) => {
+    if (!line.includes(toolUseId) || !line.includes('"tool_result"')) return false;
+    const content = jsonField(jsonField(parsed(line), "message"), "content");
+    return (
+      Array.isArray(content) && content.some((b) => jsonField(b, "type") === "tool_result" && jsonField(b, "tool_use_id") === toolUseId)
+    );
+  });
+}
 
 export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapter {
-  const queryFn = opts.queryFn ?? ((args) => sdkQuery(args) as Query);
-  const readToken = opts.oauthToken ?? (() => process.env.CLAUDE_CODE_OAUTH_TOKEN);
+  const queryFn = opts.queryFn ?? sdkQuery;
+  const env = safeEnv(opts.env ?? {});
+  const input = new Queue<SDKUserMessage>();
+  const steers: string[] = [];
+  const abortController = new AbortController();
+  const aborted = new Promise<"aborted">((resolve) => abortController.signal.addEventListener("abort", () => resolve("aborted")));
+  let reply: { questionId: QuestionId; text: string } | undefined;
+  let phase: "new" | "running" | "ended" = "new";
 
-  function launch(spec: SessionSpec, ws: Workspace, resume?: { handle: ResumeHandle; input?: ResumeInput | undefined }): AgentRun {
-    const state = newMapperState(ws.path, resume !== undefined);
-    const events = new Channel<AgentEventEnvelope>();
-    const input = new Channel<SDKUserMessage>();
-    const abortController = new AbortController();
-    let settled = false;
-    let abortRequested = false;
-    let question: ResultEnvelope["question"];
-    let summary = "";
-    let finalStatus: RunStatus = "failed";
-    let resolveResult!: (r: ResultEnvelope) => void;
-    const resultPromise = new Promise<ResultEnvelope>((r) => (resolveResult = r));
+  const questionHook: HookCallback = async (hookInput, toolUseId) => {
+    const toolInput = jsonObject("tool_input" in hookInput ? (hookInput.tool_input as JsonValue) : undefined);
+    const questions = Array.isArray(toolInput.questions) ? toolInput.questions : [];
+    const [question] = questions;
+    // A reply answers one question.
+    if (question === undefined || questions.length > 1) {
+      return {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason:
+            "The owner can answer only one question at a time. Call AskUserQuestion again with exactly one question " +
+            "(as your only tool call), and ask the next one after you get the answer.",
+        },
+      };
+    }
+    if (reply && toolUseId === reply.questionId) {
+      const answers = { [String(jsonField(question, "question") ?? "")]: reply.text };
+      return {
+        hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...toolInput, answers } },
+      };
+    }
+    return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "defer" } };
+  };
+  // The SDK offers AskUserQuestion to the model only when a `canUseTool` is given. The hook decides before it.
+  const canUseTool: CanUseTool = async (_name, toolInput) => ({ behavior: "allow", updatedInput: toolInput });
 
-    const emit = (event: AgentEvent) => {
-      if (settled) return;
-      events.push({ id: Bun.randomUUIDv7(), ts: new Date().toISOString(), event });
-      if (event.type === "question")
-        question = { questionId: event.questionId, text: event.text, ...(event.options ? { options: event.options } : {}) };
-      if (event.type === "settled") {
-        settled = true;
-        finalStatus = event.status;
-        summary = event.summary ?? "";
-        events.close();
-        input.close();
-        resolveResult({
-          agent: "claude",
-          taskId: spec.taskId,
-          status: finalStatus,
-          summary,
-          usage: { ...state.usage },
-          handle: state.handle ?? resume?.handle ?? { agent: "claude", sessionId: "", cwd: ws.path },
-          ...(finalStatus === "waiting" && question ? { question } : {}),
-        });
-      }
-    };
-    const finish = (outcome: RunOutcome) => {
-      for (const e of finishClaudeRun(state, outcome)) emit(e);
-    };
-
-    // The answer to a deferred question, if this run delivers one.
-    const answer = resume?.input && "answer" in resume.input ? resume.input.answer : undefined;
-
-    const questionHook: HookCallback = async (hookInput, toolUseID) => {
-      // The SDK types tool_input as unknown; for AskUserQuestion it is a JSON object.
-      const toolInput = jsonObject("tool_input" in hookInput ? (hookInput.tool_input as JsonValue) : undefined);
-      const questions = toolInput.questions;
-      const qs: JsonValue[] = Array.isArray(questions) ? questions : [];
-      // The contract carries one answer per question, so a batch cannot be answered faithfully.
-      if (qs.length !== 1) {
-        return {
-          hookSpecificOutput: {
-            hookEventName: "PreToolUse",
-            permissionDecision: "deny",
-            permissionDecisionReason:
-              "The owner can answer only one question at a time. Call AskUserQuestion again with exactly one question " +
-              "(as your only tool call), and ask the next one after you get the answer.",
-          },
-        };
-      }
-      if (answer && toolUseID === answer.questionId) {
-        const answers: Record<string, string> = { [String(jsonField(qs[0], "question") ?? "")]: answer.text };
-        return {
-          hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...toolInput, answers } },
-        };
-      }
-      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "defer" } };
-    };
-    // The SDK offers AskUserQuestion to the model only when something can answer permission prompts (a
-    // canUseTool callback or permissionPromptToolName; with permissionPrompts: "none" "Claude's questions ... are
-    // not offered to the model"). So a canUseTool must be supplied even though it is never consulted under
-    // bypassPermissions (the SDK warns CLAUDE_SDK_CAN_USE_TOOL_SHADOWED); the PreToolUse hook decides questions.
-    const canUseTool: CanUseTool = async (_toolName, toolInput) => ({ behavior: "allow", updatedInput: toolInput });
-
-    // The first user message goes on the input stream before the run is returned, so a steer() made right after
-    // start() can never overtake the task prompt. (An answer resume has none: the deferred tool call is the input.)
-    const first = !resume
-      ? spec.prompt
-      : resume.input && "prompt" in resume.input
-        ? resume.input.prompt
-        : answer
-          ? undefined
-          : DEFAULT_CONTINUE;
-    if (first !== undefined) input.push(userMessage(first));
-
-    const run = async () => {
-      // abort() before the deferred launch ran has already settled the run; do no SDK work at all.
-      if (abortRequested || settled) return;
-      if (resume) {
-        const h = resume.handle;
-        if (h.agent !== "claude" || !h.sessionId)
-          return finish({ kind: "error", message: `not a resumable claude handle: ${JSON.stringify(h)}` });
-        if (typeof h.cwd === "string" && h.cwd !== ws.path) {
-          return finish({ kind: "error", message: `handle cwd ${h.cwd} does not match workspace ${ws.path}` });
-        }
-      }
-      const token = readToken();
-      // safeEnv: allowlisted worker vars + spec.env. The token is added for the CLI process itself.
-      const env: Record<string, string> = { ...safeEnv(spec.env ?? {}), ...(token ? { CLAUDE_CODE_OAUTH_TOKEN: token } : {}) };
-      const permissionMode = opts.permissionMode ?? "bypassPermissions";
-      const model = spec.model ?? opts.model;
+  async function* run(ws: Workspace, resumed: string | undefined, first: () => Promise<string[]>): AsyncGenerator<AgentEvent> {
+    if (phase !== "new") throw new Error("an adapter drives one run");
+    phase = "running";
+    const state: MapperState = { resumed: resumed !== undefined };
+    try {
+      for (const text of [...(await first()), ...steers]) input.push(userMessage(text));
+      if (abortController.signal.aborted) return yield ABORTED;
+      const token = opts.oauthToken ?? process.env.CLAUDE_CODE_OAUTH_TOKEN;
       const options: Options = {
         cwd: ws.path,
-        env,
+        // The token is for Claude Code only, which does not pass it on to its tool commands.
+        env: { ...env, ...(token ? { CLAUDE_CODE_OAUTH_TOKEN: token } : {}) },
         abortController,
-        settingSources: opts.settingSources ?? ["user", "project"],
-        systemPrompt: { type: "preset", preset: "claude_code", ...(spec.appendSystemPrompt ? { append: spec.appendSystemPrompt } : {}) },
-        permissionMode,
-        ...(permissionMode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
-        ...(model ? { model } : {}),
-        ...(resume ? { resume: resume.handle.sessionId } : {}),
+        settingSources: ["user", "project"],
+        systemPrompt: { type: "preset", preset: "claude_code", ...(opts.appendSystemPrompt ? { append: opts.appendSystemPrompt } : {}) },
+        // Nobody is there to approve tool calls.
+        permissionMode: "bypassPermissions",
+        allowDangerouslySkipPermissions: true,
+        ...(opts.model ? { model: opts.model } : {}),
+        ...(resumed ? { resume: resumed } : {}),
         canUseTool,
-        hooks: { PreToolUse: [{ matcher: QUESTION_TOOLS.join("|"), hooks: [questionHook] }] },
-        stderr: opts.stderr ?? (() => {}),
+        hooks: { PreToolUse: [{ matcher: QUESTION_TOOL, hooks: [questionHook] }] },
       };
-
-      try {
-        for await (const msg of queryFn({ prompt: input, options })) {
-          if (abortRequested) break;
-          for (const e of mapClaudeMessage(msg, state)) emit(e);
-          // One turn per run: closing the input lets the CLI exit once the turn (and any steer it queued) is done.
-          if (msg.type === "result") input.close();
+      const messages = queryFn({ prompt: input, options })[Symbol.asyncIterator]();
+      for (;;) {
+        const next = messages.next();
+        next.catch(() => {}); // after an abort nobody waits for it
+        const n = await Promise.race([aborted, next]);
+        if (n === "aborted") return yield ABORTED;
+        if (n.done) break;
+        yield* mapMessage(n.value, state);
+        if (n.value.type === "result") {
+          state.lastResult = n.value;
+          input.close(); // Claude Code exits once the turn, and any steer it has queued, is done
         }
-        finish(abortRequested ? { kind: "aborted" } : { kind: "ended" });
-      } catch (err) {
-        finish(
-          abortRequested ? { kind: "aborted" } : { kind: "error", message: err instanceof Error ? err.message || err.name : String(err) },
-        );
       }
-    };
-    // Start on the next tick so callers can attach to `events` first; run() itself never throws.
-    queueMicrotask(
-      () =>
-        void run().catch((err: Error | string) =>
-          finish({ kind: "error", message: err instanceof Error ? err.message || err.name : String(err) }),
-        ),
-    );
-
-    return {
-      events,
-      async steer(text: string) {
-        if (settled) throw new Error("run already settled");
-        if (input.isClosed) throw new Error("the turn already finished; resume the session with a prompt instead");
-        input.push(userMessage(text));
-      },
-      async abort() {
-        if (!settled && !abortRequested) {
-          abortRequested = true;
-          abortController.abort();
-          input.close();
-          // Settle now rather than waiting for the SDK stream to notice: abort() must not hang on a stuck CLI.
-          finish({ kind: "aborted" });
-        }
-        await resultPromise;
-      },
-      result: () => resultPromise,
-    };
+      yield lastEvent(state.lastResult);
+    } catch (e) {
+      yield abortController.signal.aborted ? ABORTED : failed(e instanceof Error ? e.message || e.name : String(e));
+    } finally {
+      phase = "ended";
+      input.close();
+    }
   }
 
   return {
-    kind: "claude",
-    start: (spec, ws) => launch(spec, ws),
-    resume: (handle, spec, ws, input) => launch(spec, ws, { handle, input }),
+    start: (spec, ws) => run(ws, undefined, async () => [spec.prompt]),
+    resume: (sessionId, ws, transcript) =>
+      run(ws, sessionId, async () => {
+        const dir = sessionsDir(env, ws.path);
+        const main = `${sessionId}.jsonl`;
+        if (transcript) await restoreTranscript(dir, main, transcript);
+        if (steers.length > 0) return [];
+        // The deferred call is the input of a session that has not had the reply yet.
+        const file = Bun.file(join(dir, main));
+        const waiting = reply && !((await file.exists()) && hasToolResult(await file.text(), reply.questionId));
+        return waiting ? [] : [CONTINUE];
+      }),
+    async fork(sessionId, atMessage) {
+      return agentSessionId((await forkSession(sessionId, atMessage ? { upToMessageId: atMessage } : {})).sessionId);
+    },
+    async steer(msg) {
+      if (phase === "new") steers.push(msg);
+      else input.push(userMessage(msg));
+    },
+    async answer(questionId, text) {
+      if (phase !== "new") throw new Error("answer a question before the run starts");
+      reply = { questionId, text };
+    },
+    async abort() {
+      abortController.abort();
+      input.close();
+    },
   };
 }

@@ -1,4 +1,4 @@
-import { must } from "../src/must.ts";
+import { must } from "../src/lib/must.ts";
 import { readFileSync, writeFileSync } from "node:fs";
 import { waitForEscaped } from "./escapees.ts";
 

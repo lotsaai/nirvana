@@ -3,14 +3,11 @@ name: quint-lang
 description: >
   Quint language and CLI reference — the expert on Quint syntax, operators, types, `basicSpells`,
   the toolchain (typecheck/run/test/verify), and how to read simulation and counterexample output.
-  Use when writing or debugging the contents of a `.qnt` file, fixing a typecheck/parse error,
+  Use when writing or debugging Quint (`.qnt`) files, fixing a typecheck/parse error,
   looking up an operator or idiom, analyzing an invariant violation or counterexample trace, or
-  optimizing state-space exploration. This is for working IN Quint at the language level — not for
-  analyzing or running TLA+/TLC itself. For building a NEW model end-to-end from some source —
-  including translating a TLA+ spec into Quint, or modeling code/requirements/an idea — use the
-  quint-modeling skill, which owns that workflow and consults this reference for syntax. Keywords:
-  quint, syntax, operators, typecheck, model checking, counterexample, basicSpells, CLI,
-  specification language.
+  optimizing state-space exploration. For building a new model end-to-end from some source
+  (including translating TLA+, or modeling code/requirements/an idea), use quint-modeling instead —
+  it consults this reference for syntax as needed.
 ---
 # Quint Language Reference
 
@@ -409,7 +406,7 @@ and { p1, p2, p3 } // block form — equivalent to p1 and p2 and p3
 or  { p1, p2, p3 } // block form — at least one must hold
 ```
 
-`and { }` and `or { }` are the same operators as `all { }` and `any { }` in actions — use whichever reads more naturally in context.
+In actions, combine action conditions with `all { }` and `any { }` only. `and`, `or`, `implies`, and `iff` with action arguments are allowed only in temporal definitions; using them in an action is error QNT200 since Quint 0.33.0.
 
 ---
 
@@ -431,6 +428,19 @@ eventually(p)      // p holds in some future state
 always(p)          // p holds in all future states
 p.implies(q)       // p => q
 ```
+
+### Action properties
+
+Action properties express relations between current and next state. `orKeep` and `mustChange` accept `next(...)`:
+
+```quint
+always((next(x) > x).orKeep(x)) // TLA+ [][x' > x]_x
+always((Inc or Reset).orKeep(x))
+```
+
+Actions can be used as relations inside temporal definitions, including as arguments to `not`, `==`, `exists`, `forall`, `if-else`, and set operators; actions may take `next(...)` arguments. This is not allowed inside actions, where `nondet` replaces `exists`.
+
+Check action and temporal properties with `quint verify --backend tlc` (non-interactively, with stdin closed). The default Apalache backend stops at an interactive prompt on temporal properties. Use Apalache (bounded, symbolic) or the simulator for invariants. A false property such as `always((next(x) < x).orKeep(x))` produces a counterexample.
 
 ---
 

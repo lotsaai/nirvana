@@ -7,8 +7,8 @@ import { mkdir, mkdtemp, readdir, readFile, readlink, rm } from "node:fs/promise
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createWorktreeDriver, run, safeEnv, type Workspace, type WorkspaceDriver } from "@nirvana/workspace";
-import type { AgentEventEnvelope, ResultEnvelope } from "../../src/types.ts";
-import { must } from "../helpers.ts";
+import { brand } from "../helpers.ts";
+import type { AgentEvent } from "../../src/index.ts";
 
 export const INTEGRATION = process.env.NIRVANA_INTEGRATION === "1";
 /** Several minutes: real models, plus a deliberate 8-25s sleep in the kill tests. */
@@ -37,7 +37,7 @@ export interface Sandbox {
   root: string;
   repo: string;
   driver: WorkspaceDriver;
-  mk(taskId: string): Promise<Workspace>;
+  mk(executionId: string): Promise<Workspace>;
   /** Kill leftover processes (cwd inside root, or registered children) and delete the temp dir. */
   cleanup(): Promise<void>;
   /** Register a spawned process so cleanup kills it and its descendants even if a test failed midway. */
@@ -76,7 +76,7 @@ export async function makeSandbox(prefix: string): Promise<Sandbox> {
     root,
     repo,
     driver,
-    mk: (taskId) => driver.create({ taskId, repoPath: repo, baseRef: "main" }),
+    mk: (executionId) => driver.create({ executionId: brand(executionId), repoPath: repo, baseRef: "main" }),
     track: (p) => void tracked.push(p),
     async cleanup() {
       const known = new Set<number>();
@@ -130,7 +130,7 @@ export async function descendantsOf(root: number): Promise<Set<number>> {
     if (!/^\d+$/u.test(p)) continue;
     try {
       const stat = await readFile(`/proc/${p}/stat`, "utf8");
-      parent.set(+p, +must(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1], `the parent pid in /proc/${p}/stat`));
+      parent.set(+p, Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]));
     } catch {
       /* gone */
     }
@@ -166,89 +166,44 @@ export async function reapAndVerify(dir: string, known: Set<number>) {
   return { orphaned: left.length > 0, left, survivors };
 }
 
-/** What a child reports about itself besides its envelopes and result. */
-export interface ChildInfo {
-  env?: { hasClaudeToken: boolean };
-}
-
-/** One JSON line of a child's stdout. */
-interface ChildMessage extends ChildInfo {
-  envelope?: AgentEventEnvelope;
-  result?: ResultEnvelope;
-}
-
 export interface ChildOutcome {
-  events: AgentEventEnvelope[];
-  result?: ResultEnvelope;
-  /** Extra JSON messages the child printed (anything that is not an envelope/result). */
-  info: ChildInfo[];
-  killSent: boolean;
+  events: AgentEvent[];
   /** The child and its descendants at the moment of the kill. */
   killedTree: Set<number>;
-  exitCode: number | null;
   /** The signal that ended the child, as reported by the OS. */
   exitSignal: NodeJS.Signals | number | null;
 }
 
 /**
- * Run `bun <script> <base64 json args>` and read its JSON-lines stdout ({envelope}|{result}|other info).
- * With `killAfterToolCallMs`, SIGKILL the child that long after its first tool_call event. Keeps reading until
- * the pipe closes, so output arriving after the kill (a settled event would mean it was not interrupted) is seen.
+ * Run child.ts and read its events, one JSON line each. With `killAfterToolCallMs`, SIGKILL it that long after its first
+ * tool call. Keeps reading until the pipe closes, so an event that arrives after the kill is seen.
  */
-export async function runChild(
-  sandbox: Sandbox,
-  script: string,
-  args: object,
-  env: Record<string, string | undefined>,
-  opts: { killAfterToolCallMs?: number } = {},
-): Promise<ChildOutcome> {
-  const proc = Bun.spawn([process.execPath, script, Buffer.from(JSON.stringify(args)).toString("base64")], {
-    env: env as Record<string, string>,
+export async function runChild(sandbox: Sandbox, args: object, opts: { killAfterToolCallMs?: number } = {}): Promise<ChildOutcome> {
+  const proc = Bun.spawn([process.execPath, join(import.meta.dir, "child.ts"), JSON.stringify(args)], {
+    env: safeEnv(process.env.CLAUDE_CODE_OAUTH_TOKEN ? { CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN } : {}),
     stdout: "pipe",
     stderr: "inherit",
     stdin: "ignore",
   });
   sandbox.track(proc);
-  const out: ChildOutcome = { events: [], info: [], killSent: false, killedTree: new Set(), exitCode: null, exitSignal: null };
+  const events: AgentEvent[] = [];
+  let killedTree = new Set<number>();
   let killScheduled = false;
-  const decoder = new TextDecoder();
-  let buf = "";
-  const handleLine = (line: string) => {
-    if (!line.trim()) return;
-    let msg: ChildMessage;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      console.log("  [child stdout]", line);
-      return;
-    }
-    if (msg.envelope) {
-      out.events.push(msg.envelope);
-      if (opts.killAfterToolCallMs !== undefined && !killScheduled && msg.envelope.event.type === "tool_call") {
-        killScheduled = true;
-        setTimeout(async () => {
-          out.killedTree = await descendantsOf(proc.pid);
-          out.killSent = true;
-          proc.kill("SIGKILL");
-        }, opts.killAfterToolCallMs);
-      }
-    } else if (msg.result) out.result = msg.result;
-    else out.info.push(msg);
-  };
-  for await (const chunk of proc.stdout) {
-    buf += decoder.decode(chunk, { stream: true });
-    let i: number;
-    while ((i = buf.indexOf("\n")) >= 0) {
-      handleLine(buf.slice(0, i));
-      buf = buf.slice(i + 1);
+  let rest = "";
+  for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
+    const lines = (rest + chunk).split("\n");
+    rest = lines.pop() ?? "";
+    for (const line of lines) {
+      const event: AgentEvent = JSON.parse(line);
+      events.push(event);
+      if (opts.killAfterToolCallMs === undefined || killScheduled || event.type !== "tool_call") continue;
+      killScheduled = true;
+      setTimeout(async () => {
+        killedTree = await descendantsOf(proc.pid);
+        proc.kill("SIGKILL");
+      }, opts.killAfterToolCallMs);
     }
   }
-  handleLine(buf);
-  out.exitCode = await proc.exited;
-  out.exitSignal = proc.signalCode;
-  return out;
-}
-
-export function decodeArgs<T>(raw: string): T {
-  return JSON.parse(Buffer.from(raw, "base64").toString("utf8")) as T;
+  await proc.exited;
+  return { events, killedTree, exitSignal: proc.signalCode };
 }

@@ -3,25 +3,16 @@ import { existsSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { run, runChecked, safeEnv, type RunOptions } from "./exec.ts";
-import {
-  assertBranchSafeToDelete,
-  assertTaskId,
-  assertWorktreeClean,
-  git,
-  gitChecked,
-  gitOperationInProgress,
-  headReflogOrphans,
-  LISTING,
-  orphanError,
-  refSha,
-  withRepoLock,
-} from "./common.ts";
+import { assertBranchSafeToDelete, assertWorktreeClean, gitOperationInProgress, headReflogOrphans, orphanError } from "./safety.ts";
+import { assertExecutionId, commitId } from "./validators.ts";
+import { git, gitChecked, LISTING, refSha } from "./git.ts";
+import { withRepoLock } from "./repo-lock.ts";
 import { jjHubPath } from "./handle.ts";
 import { LOCK_STALE_MS, withHubLock, withWorktreeLock } from "./lock.ts";
-import type { CreateWorkspaceOptions, DestroyWorkspaceOptions, ExecOptions, Workspace, WorkspaceDriver } from "./types.ts";
+import type { CreateWorkspaceOptions, DestroyWorkspaceOptions, Workspace, WorkspaceDriver } from "./types.ts";
 
 export interface JjDriverOptions {
-  /** Directory under which workspaces are created, one per task: `<root>/<taskId>`. Hubs live in `<root>/.hub`. */
+  /** Directory under which workspaces are created, one per job execution: `<root>/<executionId>`. Hubs live in `<root>/.hub`. */
   root: string;
   /** Test seam: runs right before `git worktree remove`. */
   beforeRemove?: (ws: Workspace) => Promise<void>;
@@ -41,9 +32,9 @@ const lines = (s: string) =>
 
 /**
  * jj-first workspace driver. One jj repo ("hub") per source repo, backed by the bare mirror
- * (`jj git init --git-repo`); one colocated jj workspace per task, which is also a real git worktree of the
- * mirror, so agents can use plain git inside it. The branch `agent/<taskId>` is a jj bookmark and a git branch.
- * The source repo must be a bare mirror: the driver adds `refs/jj/keep/*` and `refs/heads/agent/*` to it.
+ * (`jj git init --git-repo`); one colocated jj workspace per job execution, which is also a real git worktree of the
+ * mirror, so agents can use plain git inside it. The branch `nirvana-execution-<executionId>` is a jj bookmark and a git branch.
+ * The source repo must be a bare mirror: the driver adds `refs/jj/keep/*` and `refs/heads/nirvana-execution-*` to it.
  */
 export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
   const root = resolve(opts.root);
@@ -149,18 +140,18 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
   }
 
   return {
-    async create({ taskId, repoPath, baseRef }: CreateWorkspaceOptions): Promise<Workspace> {
-      assertTaskId(taskId);
+    async create({ executionId, repoPath, baseRef }: CreateWorkspaceOptions): Promise<Workspace> {
+      assertExecutionId(executionId);
       const repo = resolve(repoPath);
-      const path = join(root, taskId);
-      const branch = `agent/${taskId}`;
-      const workspaceName = `task-${taskId}`; // never "default": the hub owns that name
+      const path = join(root, executionId);
+      const branch = `nirvana-execution-${executionId}`;
+      const workspaceName = `exec-${executionId}`; // never "default": the hub owns that name
       if (existsSync(path)) throw new Error(`workspace path already exists: ${path}`);
 
       if ((await gitChecked(["rev-parse", "--is-bare-repository"], repo)).trim() !== "true") {
         throw new Error(`jj driver needs a bare mirror as repoPath, got a non-bare repository: ${repo}`);
       }
-      const baseSha = (await gitChecked(["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`], repo)).trim();
+      const baseSha = commitId((await gitChecked(["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`], repo)).trim());
       // Never reuse old work: an existing branch is somebody's commits.
       if ((await refSha(repo, `refs/heads/${branch}`)) !== undefined) {
         throw new Error(`branch ${branch} already exists in ${repo}; refusing to reuse it`);
@@ -226,7 +217,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         if (problems.length > 0) err.message += `\n(rollback incomplete: ${problems.join("; ")})`;
         throw err;
       }
-      return { driver: "jj", taskId, path, branch, repoPath: repo, baseSha, hubPath: hub, workspaceName };
+      return { driver: "jj", executionId, path, branch, repoPath: repo, baseSha, hubPath: hub, workspaceName };
     },
 
     checkpoint,
@@ -240,18 +231,20 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
 
       if (present && !dopts.discardChanges) {
         // Git-level view first (it also sees large, ignored and flagged files jj skips or cannot see).
-        await assertWorktreeClean(ws.taskId, ws.path, [".jj"]);
+        await assertWorktreeClean(ws.executionId, ws.path, [".jj"]);
         await jjChecked(["st"], ws.path); // snapshot; imports raw git commits and HEAD
         // jj sees edits to skip-worktree / assume-unchanged files that git status cannot.
         if ((await jjLines("@", ws.path, 'empty ++ "\\n"'))[0] !== "true") {
-          throw new Error(`workspace ${ws.taskId}: the jj working-copy commit has changes; commit or discard them (discardChanges: true)`);
+          throw new Error(
+            `workspace ${ws.executionId}: the jj working-copy commit has changes; commit or discard them (discardChanges: true)`,
+          );
         }
         await checkpoint(ws);
         // Commits below @ that neither the base nor the branch holds.
         const unsaved = await jjLines(`(::@ ~ ::${commitRevset(ws.baseSha)} ~ ::${bookmarkRevset(ws.branch)}) ~ empty()`, ws.path);
         if (unsaved.length > 0) {
           throw new Error(
-            `workspace ${ws.taskId}: ${unsaved.length} commit(s) are not reachable from ${ws.branch}; ` +
+            `workspace ${ws.executionId}: ${unsaved.length} commit(s) are not reachable from ${ws.branch}; ` +
               `removing the workspace would leave them on no branch. Move them onto the branch or pass discardChanges: true\n${unsaved
                 .map((s) => s.slice(0, 12))
                 .join("\n")}`,
@@ -266,7 +259,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
           for (const sha of await jjLines(chunk.map(commitRevset).join(" | "), ws.path)) known.add(sha);
         }
         const unknown = orphans.filter((s) => !known.has(s));
-        if (unknown.length > 0) throw orphanError(ws.taskId, unknown);
+        if (unknown.length > 0) throw orphanError(ws.executionId, unknown);
       } else if (present) {
         await jj(["st"], ws.path); // best effort: record the working copy so the commit stays visible in the hub
       }
@@ -305,10 +298,6 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
       };
       if (dopts.deleteBranch) await withRepoLock(ws.repoPath, finish);
       else await finish();
-    },
-
-    exec(ws: Workspace, argv: string[], env?: Record<string, string>, eopts?: ExecOptions) {
-      return run(argv, ws.path, safeEnv(env), eopts);
     },
   };
 }

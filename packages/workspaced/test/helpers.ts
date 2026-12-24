@@ -91,3 +91,6 @@ export function must<T>(value: T | null | undefined, what: string): T {
   if (value === null || value === undefined) throw new Error(`expected ${what} to be present`);
   return value;
 }
+
+/** An id that a test makes up. The type is that of the place where it is used. */
+export const brand = <T extends string>(value: string): T => value as T;

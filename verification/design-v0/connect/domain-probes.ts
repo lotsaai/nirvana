@@ -175,9 +175,12 @@ export async function connection(url: string, sockets: WebSocket[]) {
   const [grant] = take(await api.leases.post(bid)).leases;
   ok(grant && grant.job.id === id);
   const currentTags = { ...tags, role: "light" as const };
+  // Establish a live peer before eviction; a silent client can wait for TCP teardown (workerd#7566).
+  await old.frames();
+  equal(old.socket.readyState, old.socket.OPEN);
   const current = await worker.open("current", 3, currentTags);
   const evicted = await bounded(old.closed, "old socket was not evicted");
-  ok(evicted.wasClean || old.socket.readyState === old.socket.CLOSED, "previous socket remains open");
+  ok(evicted.wasClean, "previous socket did not receive a clean close");
   deepStrictEqual(await worker.presence(), {
     id: worker.id,
     host: "worker",

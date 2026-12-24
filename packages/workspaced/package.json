@@ -3,22 +3,18 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "exports": {
-    ".": "./src/index.ts"
-  },
   "scripts": {
     "generate": "drizzle-kit generate --name init"
   },
   "dependencies": {
+    "@elysiajs/eden": "^1.4.9",
     "@nirvana/agents": "workspace:*",
-    "@nirvana/db": "workspace:*",
-    "@nirvana/protocol": "workspace:*",
     "@nirvana/workspace": "workspace:*",
-    "drizzle-orm": "0.45.4",
-    "env-paths": "4.0.0"
+    "drizzle-orm": "^0.45.4",
+    "env-paths": "^4.0.0"
   },
   "devDependencies": {
     "@nirvana/nirvanad": "workspace:*",
-    "drizzle-kit": "0.31.11"
+    "drizzle-kit": "^0.31.11"
   }
 }

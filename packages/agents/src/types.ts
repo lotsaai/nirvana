@@ -1,89 +1,55 @@
 import type { Workspace } from "@nirvana/workspace";
 
-/**
- * The boundary between nirvana and a coding-agent SDK. Everything above this file is SDK-agnostic:
- * the daemon and control plane only ever see SessionSpec, AgentEvent and ResultEnvelope.
- */
+/** From the harness. The first two have the same brands as in the control plane's contract. */
+export type AgentSessionId = string & { readonly __brand: "AgentSessionId" };
+export type QuestionId = string & { readonly __brand: "QuestionId" };
+export type CallId = string & { readonly __brand: "CallId" };
 
-/** Any JSON value: tool inputs and handle fields are plain JSON. */
+/** Any JSON value: a tool input is JSON that the model produced. */
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [k: string]: JsonValue };
 
 export type AgentKind = "claude" | "pi";
 
-export interface SessionSpec {
-  taskId: string;
-  /** The task prompt (first user message). */
+export type SessionSpec = {
+  /** The first user message. */
   prompt: string;
-  /** Provider-qualified model id, e.g. "claude-sonnet-4-5" or "openai-codex/gpt-6.2-sol". Adapter default if unset. */
-  model?: string;
-  /** Appended to the agent's own system prompt; never replaces it (the machine's own setup still loads). */
-  appendSystemPrompt?: string;
-  /** Extra environment for the agent's tool commands. The worker's own environment is NOT inherited. */
-  env?: Record<string, string>;
-}
+};
 
-/** Opaque data an adapter needs to resume a session later, possibly from a new process. JSON-serializable. */
-export type ResumeHandle = { agent: AgentKind; sessionId: string; [k: string]: JsonValue };
+export type Usage = { inputTokens: number; outputTokens: number; costUsd?: number };
 
+/** What the harness reports about itself. Only `tool_output` is new output of the agent. */
+export type AgentStatus =
+  | { status: "session_started"; sessionId: AgentSessionId; model?: string }
+  | { status: "running" | "idle" | "requires_action" }
+  | { status: "retrying"; attempt: number; message: string }
+  | { status: "tool_running"; callId: CallId; seconds: number }
+  | { status: "tool_output"; callId: CallId };
+
+/** A run ends with its `question` or its `result`, which is the last event. */
 export type AgentEvent =
-  | { type: "session_started"; handle: ResumeHandle; model?: string }
-  /**
-   * All the text of one completed assistant message (its text blocks joined; no streaming deltas in v0),
-   * emitted before that message's tool_call events. A turn with several assistant messages produces several of
-   * these, interleaved with the tool calls and results.
-   */
-  | { type: "assistant_text"; text: string }
-  | { type: "tool_call"; callId: string; name: string; input: JsonValue }
-  | { type: "tool_result"; callId: string; isError: boolean; output: string }
-  /**
-   * The agent asked the owner something. The run then settles with status "waiting": the session is saved and
-   * the process can exit. The answer is delivered with AgentAdapter.resume(handle, ws, { answer }).
-   */
-  | { type: "question"; questionId: string; text: string; options?: string[] }
-  | { type: "usage"; inputTokens: number; outputTokens: number; costUsd?: number }
-  | { type: "error"; message: string }
-  /** Always the last event of a run. */
-  | { type: "settled"; status: RunStatus; summary?: string };
+  /** The whole text of one message of the agent. */
+  | { type: "message"; text: string }
+  | { type: "tool_call"; callId: CallId; name: string; input: JsonValue }
+  | { type: "tool_result"; callId: CallId; isError: boolean; output: string }
+  | { type: "question"; questionId: QuestionId; text: string; options?: string[] }
+  /** Since the preceding `usage` event. */
+  | ({ type: "usage" } & Usage)
+  | ({ type: "status" } & AgentStatus)
+  | { type: "result"; outcome: "completed" | "failed" | "aborted"; summary: string };
 
-export type RunStatus = "completed" | "waiting" | "aborted" | "failed";
+/** The session files of the harness: the text of each by its name. */
+export type Transcript = { [name: string]: string };
 
-/** Every event a run emits, with an id made with the event, so a consumer can store it at most once. */
-export interface AgentEventEnvelope {
-  /** UUID v7, made where the event is made; compared for equality only. */
-  id: string;
-  /** ISO-8601. */
-  ts: string;
-  event: AgentEvent;
-}
-
-/** What a run hands back to its caller (the bot, later). Mirrors tin's subagent result model. */
-export interface ResultEnvelope {
-  agent: AgentKind;
-  taskId: string;
-  status: RunStatus;
-  summary: string;
-  usage: { inputTokens: number; outputTokens: number; costUsd?: number };
-  handle: ResumeHandle;
-  /** Set when status is "waiting". */
-  question?: { questionId: string; text: string; options?: string[] };
-}
-
-export type ResumeInput = { answer: { questionId: string; text: string } } | { prompt: string };
-
-export interface AgentRun {
-  /** Single-consumer stream; ends after the "settled" event. */
-  events: AsyncIterable<AgentEventEnvelope>;
-  /** Inject guidance into the running session. Rejects if the run already settled. */
-  steer(text: string): Promise<void>;
-  /** Stop the run; it settles with status "aborted". Idempotent. */
-  abort(): Promise<void>;
-  /** Resolves once the run settles. Never rejects: failures become status "failed". */
-  result(): Promise<ResultEnvelope>;
-}
-
+/** One adapter drives one run of one agent session (docs/design/v0.md, 5.12). A run starts when its events are read. */
 export interface AgentAdapter {
-  readonly kind: AgentKind;
-  start(spec: SessionSpec, ws: Workspace): AgentRun;
-  /** Continue a saved session (after a question, a crash, or a SIGKILL) in the same workspace. */
-  resume(handle: ResumeHandle, spec: SessionSpec, ws: Workspace, input?: ResumeInput): AgentRun;
+  start(spec: SessionSpec, ws: Workspace): AsyncIterable<AgentEvent>;
+  /** A session that already continued in the workspace is not replaced by the transcript. */
+  resume(sdkSessionId: AgentSessionId, ws: Workspace, transcript?: Transcript): AsyncIterable<AgentEvent>;
+  /** The id of the new agent session, which holds the history up to and including `atMessage`. */
+  fork(sdkSessionId: AgentSessionId, atMessage?: string): Promise<AgentSessionId>;
+  /** Before the events of a `resume` are read, this is the message that the agent session continues with. */
+  steer(msg: string): Promise<void>;
+  /** Called before the events of the `resume` are read. Does nothing if the session already contains the reply. */
+  answer(questionId: QuestionId, reply: string): Promise<void>;
+  abort(): Promise<void>;
 }

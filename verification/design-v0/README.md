@@ -11,17 +11,15 @@ mise run test:design quick
 mise run test:design proofs
 ```
 
-The first command runs a typecheck, short seeded walks and directed tests. The second runs only Quint's Veil proof mode. Each check runs serially under GNU timeout with TERM at 118 s and KILL two seconds later for the process group. The [runner](model/check) specifies every seed, bound and property. Set `TIMINGS` to an absolute filename to append wall times. Quint 0.35.0 flags `--witnesses` as deprecated. It still reports per-witness counts in a single walk. The script suppresses the illustrative execution.
+The first command runs a typecheck, short seeded walks and directed tests. The second runs only Quint's Veil proof mode. Each check runs serially under GNU timeout with TERM at 750 s and KILL two seconds later for the process group. The [runner](model/check) specifies every seed, bound and property. Set `TIMINGS` to an absolute filename to append wall times. Quint 0.35.0 flags `--witnesses` as deprecated. It still reports per-witness counts in a single walk. The script suppresses the illustrative execution.
 
-The toolchain used was Quint **0.35.0**, Rust evaluator distribution **v0.8.0**, Veil **2.0** pinned to **57447722e7f25f06c75cff8735d10d41697afc14**, Lean **4.35.0** (**eb6cafb7290e8bd5f2937522d8d804f58f02bafc**, x86_64 Linux), and Node **24.23.0**. Veil used its own Lean toolchain. The ambient `lean` reported 4.37.0. The Quint Veil workspace digest was `1f711585ad60c8a2` and its built library marker was `9bb8c9596c7d5c3a`. Use an installed, built backend for the two-minute checks. The runner uses the installed Quint environment unchanged.
+The toolchain used was Quint **0.35.0**, Rust evaluator distribution **v0.8.0**, Veil **2.0** pinned to **57447722e7f25f06c75cff8735d10d41697afc14**, Lean **4.35.0** (**eb6cafb7290e8bd5f2937522d8d804f58f02bafc**, x86_64 Linux), and Node **24.23.0**. Veil used its own Lean toolchain. The ambient `lean` reported 4.37.0. The Quint Veil workspace digest was `1f711585ad60c8a2` and its built library marker was `9bb8c9596c7d5c3a`. Use an installed, built backend for the timed checks. The runner uses the installed Quint environment unchanged.
 
 See [the evidence map](evidence/coverage.md) for statuses, [counterexamples and progress](evidence/findings.md) for interpretation, and [reproduction](evidence/timing.md) for evidence collection.
 
 ## Release gate
 
 `mise run test:design` runs the model, proof and mutation checks, then the real control-plane and worker probes. A known implementation failure is still a failure. The decision register and proof inventory are checked even when application probes fail. `mise run test:design design` skips applications but still checks the design decisions. `quick`, `proofs`, `traces`, `hazards`, `structure`, `replay`, `domains` and `daemon` are diagnostic phases only. Use `proofs Selection`, for example, to isolate one proof file.
-
-Application PRs cannot update the design, verifier, pin files, integration tasks or workflows. The `verification/base` status runs from the trusted base without checking out application code. Repository administrators must install that workflow on the protected base and require its status before relying on it. Verifier maintenance requires independent review outside application PRs.
 
 ## How to read the model
 

@@ -2,17 +2,26 @@
   "name": "@nirvana/nirvanad",
   "version": "0.0.0",
   "private": true,
-  "bin": {
-    "nirvana": "./src/cli.ts"
-  },
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./test-utils": "./test/utils/index.ts"
+    ".": "./src/worker.ts",
+    "./model": "./src/features/contract/model.ts",
+    "./test-server": "./test/server.ts"
+  },
+  "scripts": {
+    "dev": "wrangler dev --port 7878",
+    "deploy": "wrangler deploy --env smoke && bun test/smoke.ts && wrangler deploy",
+    "generate": "drizzle-kit generate --name init"
   },
   "dependencies": {
-    "@nirvana/db": "workspace:*",
-    "@nirvana/protocol": "workspace:*",
-    "drizzle-orm": "0.45.4"
+    "drizzle-orm": "^0.45.4",
+    "elysia": "^1.4.34",
+    "uuid": "^14.0.3"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@elysiajs/eden": "^1.4.9",
+    "drizzle-kit": "^0.31.11",
+    "wrangler": "^4.177.0"
   }
 }

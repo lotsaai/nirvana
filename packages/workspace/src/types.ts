@@ -1,3 +1,7 @@
+/** Validated values. The same brands as in the control plane's contract. */
+export type ExecutionId = string & { readonly __brand: "ExecutionId" };
+export type CommitId = string & { readonly __brand: "CommitId" };
+
 /**
  * A workspace is an isolated directory an agent session works in. It is plain,
  * JSON-serializable data so it can be persisted and handed to a later process
@@ -7,15 +11,15 @@
 export type Workspace = WorktreeWorkspace | JjWorkspace;
 
 interface WorkspaceBase {
-  taskId: string;
+  executionId: ExecutionId;
   /** Absolute path the agent works in. */
   path: string;
-  /** Branch (jj: bookmark) checked out in the workspace, `agent/<taskId>`. */
+  /** Branch (jj: bookmark) checked out in the workspace, `nirvana-execution-<executionId>`. */
   branch: string;
   /** Repository the workspace was created from. */
   repoPath: string;
   /** Ref the branch was created from, resolved to a commit sha. */
-  baseSha: string;
+  baseSha: CommitId;
 }
 
 /** A plain git worktree of `repoPath`. */
@@ -28,18 +32,18 @@ export interface JjWorkspace extends WorkspaceBase {
   driver: "jj";
   /** The jj repo ("hub") backed by `repoPath` that owns this workspace. */
   hubPath: string;
-  /** The jj workspace name: `task-<taskId>` (never "default", which the hub itself owns). */
+  /** The jj workspace name: `exec-<executionId>` (never "default", which the hub itself owns). */
   workspaceName: string;
 }
 
 export interface CreateWorkspaceOptions {
-  taskId: string;
+  executionId: ExecutionId;
   repoPath: string;
   baseRef: string;
 }
 
 export interface DestroyWorkspaceOptions {
-  /** Also delete the `agent/<taskId>` branch. Default false: the branch holds the agent's work. */
+  /** Also delete the `nirvana-execution-<executionId>` branch. Default false: the branch holds the agent's work. */
   deleteBranch?: boolean;
   /**
    * Remove the worktree even if it holds uncommitted or untracked changes. Default false: destroy refuses,
@@ -80,14 +84,9 @@ export interface WorkspaceDriver {
    */
   destroy(ws: Workspace, opts?: DestroyWorkspaceOptions): Promise<void>;
   /**
-   * Publish the agent's finished commits on `agent/<taskId>` (fast-forward only; never moves a branch backwards
+   * Publish the agent's finished commits on `nirvana-execution-<executionId>` (fast-forward only; never moves a branch backwards
    * or sideways, never touches uncommitted files). Call it after a session ends. A no-op for git-worktree handles,
    * whose commits are already on the branch.
    */
   checkpoint(ws: Workspace): Promise<void>;
-  /**
-   * Run a command in the workspace with a minimal environment (see safeEnv). The worker's own secrets are
-   * never inherited; pass anything the command needs in `env`.
-   */
-  exec(ws: Workspace, argv: string[], env?: Record<string, string>, opts?: ExecOptions): Promise<ExecResult>;
 }

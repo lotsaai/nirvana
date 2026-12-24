@@ -163,7 +163,9 @@ module Ledger {
   pure def finishInput(j: Job,r: Request,n: int): bool = and {
     not(terminal(j.phase)), j.phase != Removed, r.op == Finish, shaped(r), r.socket,
     addresses(j,j.latest,r), active(j.latest,n), not(j.latest.result),
-    (r.outcome == Failed and (r.data == blank or (j.latest.started and j.latest.agent == r.data.harness and j.latest.sid == r.data.session))) or (success(r.outcome) and j.phase == Publishing and r.stored and
+    (r.outcome == Failed and (not(j.latest.started) or r.data == blank or
+      (j.latest.agent == r.data.harness and j.latest.sid == r.data.session))) or
+    (success(r.outcome) and j.phase == Publishing and r.stored and
       (j.latest.pushed == unpublished or j.latest.published != unpublished) and
       (not(needsProof(j,r.data)) or j.latest.published != unpublished) and consistent(j,r.data))
   }

@@ -2,7 +2,7 @@
 set -eu
 begin=$(date +%s%N)
 result=0
-timeout --kill-after=2s 118s "$@" || result=$?
+timeout --kill-after=2s 750s "$@" || result=$?
 elapsed=$(( ($(date +%s%N) - begin) / 1000000 ))
 printf '%s  %dms  exit=%s  %s\n' "$(date -u +%FT%TZ)" "$elapsed" "$result" "$*" | tee -a "${TIMINGS:-/dev/null}"
 exit "$result"

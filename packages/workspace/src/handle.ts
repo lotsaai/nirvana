@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { assertTaskId } from "./common.ts";
-import type { Workspace } from "./types.ts";
+import { assertExecutionId, commitId } from "./validators.ts";
+import type { Workspace, CommitId, ExecutionId } from "./types.ts";
 
 /** What `reconstructWorkspace` puts in `baseSha` when the real one is not known (only fit for `discardChanges`). */
-export const UNKNOWN_BASE_SHA = "0".repeat(40);
+export const UNKNOWN_BASE_SHA = commitId("0".repeat(40));
 
 /**
  * Where the jj driver keeps the hub (the jj repo backed by `repoPath`) for a driver rooted at `root`. The driver
@@ -18,10 +18,10 @@ export interface ReconstructWorkspaceOptions {
   driver: "jj" | "worktree";
   /** The `root` the driver was created with. */
   root: string;
-  taskId: string;
+  executionId: ExecutionId;
   repoPath: string;
   /** Default `UNKNOWN_BASE_SHA`: the handle may then be used to destroy with `discardChanges`, nothing else. */
-  baseSha?: string;
+  baseSha?: CommitId;
 }
 
 /**
@@ -29,14 +29,14 @@ export interface ReconstructWorkspaceOptions {
  * before its handle was saved. With the real `baseSha` the result equals what `create` returned.
  */
 export function reconstructWorkspace(o: ReconstructWorkspaceOptions): Workspace {
-  assertTaskId(o.taskId);
+  assertExecutionId(o.executionId);
   const base = {
-    taskId: o.taskId,
-    path: join(resolve(o.root), o.taskId),
-    branch: `agent/${o.taskId}`,
+    executionId: o.executionId,
+    path: join(resolve(o.root), o.executionId),
+    branch: `nirvana-execution-${o.executionId}`,
     repoPath: resolve(o.repoPath),
     baseSha: o.baseSha ?? UNKNOWN_BASE_SHA,
   };
   if (o.driver === "worktree") return { driver: "worktree", ...base };
-  return { driver: "jj", ...base, hubPath: jjHubPath(o.root, o.repoPath), workspaceName: `task-${o.taskId}` };
+  return { driver: "jj", ...base, hubPath: jjHubPath(o.root, o.repoPath), workspaceName: `exec-${o.executionId}` };
 }

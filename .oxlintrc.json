@@ -72,6 +72,42 @@
           }
         ]
       }
+    },
+    {
+      "files": ["packages/*/src/features/*/*.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "regex": "features/[^/]+/",
+                "message": "Import a feature through its index.ts (\"…/features/<feature>\"), not its internal files."
+              },
+              {
+                "regex": "^\\.\\./[^./][^/]*/",
+                "message": "Import another feature through its index.ts (\"../<feature>\"), not its internal files."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/*/src/lib/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "regex": "(^|/)features(/|$)",
+                "message": "Shared code (lib) must not depend on a feature."
+              }
+            ]
+          }
+        ]
+      }
     }
   ],
   "rules": {

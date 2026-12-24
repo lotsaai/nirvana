@@ -62,7 +62,7 @@ const snapshotCounts: Record<ReplayScenario, number> = {
   missingFileTest: 6,
   lateCancelTest: 8,
   extraPayloadTest: 5,
-  rerunTest: 11,
+  rerunTest: 13,
   completeTest: 10,
   questionTest: 9,
   missingPushTest: 10,

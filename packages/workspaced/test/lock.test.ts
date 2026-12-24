@@ -1,4 +1,4 @@
-import { must } from "../src/must.ts";
+import { must } from "../src/lib/must.ts";
 import { afterEach, setDefaultTimeout, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
