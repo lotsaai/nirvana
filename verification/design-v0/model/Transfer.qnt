@@ -1,11 +1,11 @@
 // Projection of the durable upload/finish path for one execution.
 // The worker may run and then fail before a session/file exists.
 module Transfer {
-  type Receipt = { ran: bool, file: bool, ended: bool, authorised: bool,
+  type Receipt = { ran: bool, session: bool, file: bool, ended: bool, authorised: bool,
                    object: bool, ack: bool, accepted: bool }
   type IO = Launch | Session | Seal | Authorise | Write | Ack | Accept | Interrupt
   pure val initialIO: Receipt = {
-    ran: false, file: false, ended: false, authorised: false,
+    ran: false, session: false, file: false, ended: false, authorised: false,
     object: false, ack: false, accepted: false
   }
   pure def ready(s: Receipt): bool = s.ended and (not(s.file) or s.ack)
@@ -21,7 +21,7 @@ module Transfer {
   }
   pure def applyIO(s: Receipt,e: IO): Receipt = match e {
     | Launch => { ...s, ran: true }
-    | Session => { ...s, file: true }
+    | Session => { ...s, session: true, file: true }
     | Seal => { ...s, ended: true }
     | Authorise => { ...s, authorised: true }
     | Write => { ...s, object: true }

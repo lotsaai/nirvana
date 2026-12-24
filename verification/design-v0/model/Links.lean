@@ -78,7 +78,91 @@ theorem coalesced_holds : holds% coalesced := by
   · intro _ _ _ _ _ step
     cases step <;> simp [followUp] <;> grind
 
+def pendingRule (_ : Theory ids p d r) (s : State (FieldAbstractType ids p d r)) :=
+  ∀ i ∈ s.old.pending, i ∈ s.client.pending ∨ (s.event = "replay" ∧ s.which = i)
+
+theorem preservesPending_holds : holds% preservesPending := by
+  intro _ _ _ _ th s hr
+  apply reachable_induction pendingRule _ _ th s hr
+  · intro _ _ _ hi; cases hi; simp [pendingRule,asleep]
+  · intro _ _ _ _ _ step
+    cases step <;> simp [pendingRule] <;> grind
+
+def quietRule (_ : Theory ids p d r) (s : State (FieldAbstractType ids p d r)) :=
+  s.event = "tick" ∨ s.event = "claim" → s.client.notices = s.old.notices
+
+theorem quietCP_holds : holds% quietCP := by
+  intro _ _ _ _ th s hr
+  apply reachable_induction quietRule _ _ th s hr
+  · intro _ _ _ hi; cases hi; simp [quietRule]
+  · intro _ _ _ _ _ step
+    cases step <;> simp [quietRule] <;> grind
+
+def slotRule (_ : Theory ids p d r) (s : State (FieldAbstractType ids p d r)) :=
+  (¬s.old.free = true ∧ s.client.free = true) ∧ s.event ≠ "answer" →
+    s.event = "stop" ∧ ¬(s.which ∈ s.client.held ∨ s.which ∈ s.client.running)
+
+theorem noEarlySlot_holds : holds% noEarlySlot := by
+  intro _ _ _ _ th s hr
+  apply reachable_induction slotRule _ _ th s hr
+  · intro _ _ _ hi; cases hi; simp [slotRule]
+  · intro _ _ _ _ _ step
+    cases step <;> simp [slotRule] at * <;> grind
+
+theorem older (xs : List Int) (t d : Int) :
+    (xs.filter fun x => decide (t+1-x < d)).length ≤ (xs.filter fun x => decide (t-x < d)).length := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih =>
+    by_cases a : t+1-x < d <;> by_cases b : t-x < d <;> simp [List.filter,a,b] <;> omega
+
+theorem noticeBound (xs : List Int) (t r : Int) (f : Int → Bool)
+    (bound : ((xs.filter f).length : Int) ≤ r) :
+    (((if ((xs.filter f).length : Int) < r then xs.filter f ++ [t] else xs).filter f).length : Int) ≤ r := by
+  split
+  · have h := List.length_filter_le f (xs.filter f ++ [t])
+    simp only [List.length_append,List.length_cons,List.length_nil] at h
+    omega
+  · exact bound
+
+def rateRule (_ : Theory ids p d r) (s : State (FieldAbstractType ids p d r)) :=
+  0 < d ∧ 0 < r ∧ Int.ofNat (s.client.notices.filter fun x => decide (s.client.clock.time-x < d)).length ≤ r
+
+theorem throttled_holds : holds% throttled := by
+  intro ids p d r th s hr
+  have h : rateRule th s := by
+    apply reachable_induction rateRule _ _ th s hr
+    · intro _ _ _ hi; cases hi; simp [rateRule,asleep]; omega
+    · intro _ src _ _ h step
+      have next := older src.client.notices src.client.clock.time d
+      have pulse (a b : Bool) : («Timer::pulse» src.client.clock p a b).time = src.client.clock.time+1 := by
+        simp [«Timer::pulse»]
+        split <;> first | rfl | (split <;> rfl)
+      cases step <;> simp [rateRule,pulse,Quint.List.select,Quint.List.length] at h ⊢
+      all_goals first | exact h | omega | exact ⟨h.1,h.2.1,noticeBound _ src.client.clock.time _ _ h.2.2⟩
+  exact h.2.2
+
+def renewAll (_ : Theory ids p d r) (s : State (FieldAbstractType ids p d r)) :=
+  s.event = "cancel" → s.client.due = s.old.held
+
+theorem cancelAll_holds : holds% cancelAll := by
+  intro _ _ _ _ th s hr
+  apply reachable_induction renewAll _ _ th s hr
+  · intro _ _ _ hi; cases hi; simp [renewAll]
+  · intro _ _ _ _ _ step
+    cases step <;> simp [renewAll] <;> grind
+
+#print axioms cancelAll_holds
 #print axioms emptyOfSize
 #print axioms confirmed
 #print axioms links
+#print axioms outstanding_holds
+#print axioms confirmationFirst_holds
+#print axioms replayFirst_holds
+#print axioms heldBack_holds
+#print axioms coalesced_holds
+#print axioms preservesPending_holds
+#print axioms quietCP_holds
+#print axioms noEarlySlot_holds
+#print axioms throttled_holds
 end Connection

@@ -41,4 +41,7 @@ theorem periodic_holds : holds_temporal% periodic := by
   exact ⟨i, by omega⟩
 
 #print axioms schedule
+#print axioms deadline_holds
+#print axioms observed_holds
+#print axioms periodic_holds
 end Poll

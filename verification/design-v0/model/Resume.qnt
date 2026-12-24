@@ -21,7 +21,7 @@ module Resume {
     session: 0, entries: List(), recorded: false }
   action init = all {
     life > 0, replyId > 0, q.origin > 0, q.harness > 0, q.session > 0, q.commitId > 0,
-    q.reason == InputRequired, child' = { ...fresh, source: q.origin },
+    q.reason == InputRequired, child' = { ...fresh, source: q.origin, targetPr: q.pr },
     local' = initial, clock' = 0, code' = "init", input' = request(Inspect,0,0)
   }
   val valid = not(local.stopping) and local.online and local.confirmed and local.token == child.latest.token and active(child.latest,clock)
@@ -103,7 +103,7 @@ module Resume {
     }
   }
   action reportStart = {
-    val r = { ...request(Start,claimant,child.latest.token), agent: local.harness, sid: local.session }
+    val r = { ...request(Start,claimant,child.latest.token), agent: local.harness, sid: local.session, workspaceBase: local.base }
     all {
       valid, local.recorded, child.phase == Leased,
       child' = transact(child,r,clock,0,clock+life), clock' = clock,
@@ -118,18 +118,21 @@ module Resume {
   }
   action step = any { tick, acquire, takeover, cancel, createWorkspace, download, restore(q.harness),
                       answer, mark, crash, confirm, reportStart }
-  val freshAttempts = rows(child).indices().forall(i => {
+  pure def nextId(last: (int,bool),a: Attempt): (int,bool) =
+    (a.eid,last._2 and a.eid == a.token+1 and a.token > last._1)
+  invariant freshAttempts = rows(child).foldl((replyId,true),nextId)._2
+  val indexedAttempts = rows(child).indices().forall(i => {
     val a = rows(child)[i]
     a.eid == a.token+1 and a.token > replyId and
       (i == 0 or rows(child)[i-1].eid < a.token)
   })
-  val readAuth = code == "file" implies (input.worker == claimant and input.eid == q.origin and
+  invariant readAuth = code == "file" implies (input.worker == claimant and input.eid == q.origin and
     input.token == child.latest.token and child.latest.owner == claimant and active(child.latest,clock))
-  val sameSession = (local.session != 0 implies and {
+  invariant sameSession = (local.session != 0 implies and {
     local.base == q.commitId, local.file == q.origin, local.session == q.session, local.harness == q.harness })
-  val once = local.entries.length() <= 1 and
+  invariant once = local.entries.length() <= 1 and
     (local.recorded implies local.entries == List((replyId,text)))
-  val continues = child.phase == Running implies (local.recorded and child.latest.agent == q.harness and
+  invariant continues = child.phase == Running implies (local.recorded and child.latest.agent == q.harness and
     child.latest.sid == q.session and local.entries == List((replyId,text)))
   val resumed = child.phase == Running
   val refused = code == "no_such_execution"

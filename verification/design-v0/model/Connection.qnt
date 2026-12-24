@@ -114,16 +114,17 @@ module Connection {
     (old.replay == Set() and not(old.busy) and old.free)
   invariant heldBack = event == "open" implies
     (client.due == old.held and client.replay == old.pending and client.pending == old.pending)
-  val preservesPending = old.pending.forall(i =>
+  invariant cancelAll = event == "cancel" implies client.due == old.held
+  invariant preservesPending = old.pending.forall(i =>
     client.pending.contains(i) or (event == "replay" and which == i))
   invariant coalesced = (event == "answer" and (old.follow or old.scheduled)) implies
     (client.scheduled and not(client.follow))
-  val throttled = client.notices.select(t => client.clock.time-t < notifyDelay).length() <= rate
-  val quietCP = (event == "tick" or event == "claim") implies client.notices == old.notices
-  val noEarlySlot = (not(old.free) and client.free and event != "answer") implies
+  invariant throttled = client.notices.select(t => client.clock.time-t < notifyDelay).length() <= rate
+  invariant quietCP = (event == "tick" or event == "claim") implies client.notices == old.notices
+  invariant noEarlySlot = (not(old.free) and client.free and event != "answer") implies
     (event == "stop" and not(client.held.contains(which) or client.running.contains(which)))
   val linkSafe = and {outstanding, confirmationFirst, replayFirst, heldBack, preservesPending,
-                      coalesced, throttled, quietCP, noEarlySlot}
+                      coalesced, throttled, quietCP, noEarlySlot, cancelAll}
   val claimed = event == "claim"
   val replayed = event == "replay"
   val partition = client.socket and not(client.responsive)

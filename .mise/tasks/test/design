@@ -1,30 +1,61 @@
 #!/usr/bin/env bash
 #MISE description="Check Nirvana v0 with Quint, Veil and real TypeScript replay"
 #MISE dir="{{config_root}}"
-#USAGE arg "[phase]" help="design, all, pins, quick, proofs, traces, conformance or guard" default="design"
+#USAGE arg "[phase]" help="all, design, pins, quick, proofs, traces, hazards, assurance, conformance, replay, domains, daemon or structure" default="all"
+#USAGE arg "[module]" help="One module for proof diagnostics only"
 set -euo pipefail
 root=verification/design-v0
-phase=${usage_phase:-design}
+phase=${usage_phase:-all}
+if [[ -n ${usage_module:-} && $phase != proofs ]]; then echo "Only proofs accepts a module"; exit 2; fi
 sha256sum --check --strict --quiet "$root/evidence/manifest.sha256"
 echo "PASS design and model pins"
 case "$phase" in
-  pins|design|all|traces|conformance|guard) sha256sum --check --strict --quiet "$root/evidence/traces.sha256" ;;
+  pins|design|all|traces|conformance|replay|domains|daemon) sha256sum --check --strict --quiet "$root/evidence/traces.sha256" ;;
 esac
 case "$phase" in
-  pins|all|conformance|guard) sha256sum --check --strict --quiet "$root/evidence/integration.sha256" ;;
+  pins|all|conformance|replay|domains|daemon|structure) sha256sum --check --strict --quiet "$root/evidence/integration.sha256" ;;
 esac
 case "$phase" in
   pins) exit 0 ;;
-  design|all|quick|proofs|traces|conformance|guard) ;;
+  design|all|quick|proofs|traces|hazards|assurance|conformance|replay|domains|daemon|structure) ;;
   *) echo "Unknown phase: $phase" >&2; exit 2 ;;
 esac
-if [[ $phase == design || $phase == all || $phase == quick ]]; then "$root/model/check" quick; fi
-if [[ $phase == design || $phase == all || $phase == proofs ]]; then "$root/model/check" proofs; fi
+if [[ $phase == design || $phase == all || $phase == proofs || $phase == hazards ]]; then
+  "$root/model/measure" bun check "$root/model/assurance.ts" "$root/model/hazards.ts"
+  "$root/model/measure" bun run "$root/model/assurance.ts" hygiene
+fi
+status=0
+if [[ $phase == design || $phase == all || $phase == hazards ]]; then "$root/model/measure" bun run "$root/model/hazards.ts" || status=1; fi
+if [[ $phase == design || $phase == all || $phase == quick ]]; then "$root/model/check" quick || status=1; fi
+if [[ $phase == design || $phase == all || $phase == proofs ]]; then "$root/model/check" proofs "${usage_module:-}" || status=1; fi
 if [[ $phase == design || $phase == all || $phase == traces ]]; then
-  "$root/connect/check" export
-  "$root/connect/check" negative
+  "$root/connect/check" export || status=1
+  "$root/connect/check" negative || status=1
 fi
-if [[ $phase == all || $phase == conformance || $phase == guard ]]; then
-  "$root/model/measure" bun check "$root/connect/application.ts"
-  "$root/model/measure" bun run "$root/connect/application.ts" "$phase"
+exercise() {
+  local file=$root/connect/$1.ts
+  shift
+  "$root/model/measure" bun check packages/nirvanad/src/lib/cloudflare.d.ts "$root/connect/clock.ts" "$file" "$@" || return 1
+  "$root/model/measure" bun run "$file"
+}
+if [[ $phase == all || $phase == conformance || $phase == replay ]]; then exercise application || status=1; fi
+if [[ $phase == all || $phase == conformance || $phase == daemon ]]; then exercise adapters || status=1; fi
+if [[ $phase == all || $phase == conformance || $phase == domains ]]; then exercise domains "$root/connect/control-mutant.ts" || status=1; fi
+if [[ $phase == all || $phase == conformance || $phase == daemon ]]; then
+  if "$root/model/measure" bun check packages/nirvanad/src/lib/cloudflare.d.ts "$root/connect/"{clock,daemon,boot,agent,worker-entry,worker-mutant,checkpoint,fake-gt,worker-probe,worker-lifecycle,worker-recovery,worker-timers,worker-publisher,worker-forge}.ts; then
+    for group in --lifecycle --publication; do
+      "$root/model/measure" bun run "$root/connect/daemon.ts" "$group" || status=1
+    done
+  else
+    status=1
+  fi
 fi
+if [[ $phase == all || $phase == conformance || $phase == structure ]]; then
+  "$root/model/measure" bunx oxlint -c "$root/connect/structural.json" packages/*/src || status=1
+  exercise schema || status=1
+  exercise static-mutants || status=1
+fi
+if [[ $phase == all || $phase == assurance || $phase == design ]]; then
+  "$root/model/measure" bun run "$root/model/assurance.ts" || status=1
+fi
+exit "$status"

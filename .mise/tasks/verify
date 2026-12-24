@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
 
-#MISE description="Run checks and tests. Add --full for v0 proofs and application conformance"
+#MISE description="Run checks, tests, v0 proofs and strict application conformance"
 #MISE depends=["check", "test"]
 #MISE dir="{{config_root}}"
-#USAGE flag "--full" help="Also run test:design, including strict application conformance"
 
 set -euo pipefail
 
-if [[ "${usage_full:-false}" == "true" ]]; then
-  mise run test:design all
-fi
+mise run test:design all

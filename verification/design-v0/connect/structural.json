@@ -1,0 +1,6 @@
+{
+  "jsPlugins": ["./structural.mjs"],
+  "categories": { "correctness": "off" },
+  "rules": { "nirvana/boundaries": "error" },
+  "ignorePatterns": ["**/*.test.ts", "**/*.d.ts"]
+}

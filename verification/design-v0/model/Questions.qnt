@@ -7,9 +7,9 @@ module Questions {
   const people: Set[int]
   type Admin = Reply | Again | Reserve | Clear
   type Thread = {
-    parent: Job, child: Job, childId: int, link: int, settings: int, childSettings: int,
+    objects: Set[int], parent: Job, child: Job, childId: int, link: int, settings: int, childSettings: int,
     replies: int, replyId: int, replyText: int, births: int, competing: int, supply: int,
-    harness: int, session: int, base: int, branch: int, keys: int -> int
+    childAgents: Set[int], harness: int, session: int, base: int, branch: int, keys: int -> int
   }
   type ReplyResult = { code: str, id: int }
   var thread: Thread
@@ -21,9 +21,9 @@ module Questions {
   var time: int
 
   pure val startThread: Thread = {
-    parent: fresh, child: fresh, childId: 0, link: 0, settings: 1, childSettings: 0,
+    objects: Set(), parent: fresh, child: fresh, childId: 0, link: 0, settings: 1, childSettings: 0,
     replies: 0, replyId: 0, replyText: 0, births: 0, competing: 0, supply: 2,
-    harness: 0, session: 0, base: 0, branch: 0, keys: Map()
+    childAgents: Set(), harness: 0, session: 0, base: 0, branch: 0, keys: Map()
   }
   pure def response(c: str,i: int): ReplyResult = { code: c, id: i }
   pure def occupied(s: Thread): bool = s.childId != 0 and not(terminal(s.child.phase))
@@ -46,8 +46,8 @@ module Questions {
     val rid = if (first) s.supply else s.replyId
     { ...s, replies: if (first) s.replies+1 else s.replies, replyId: rid,
       replyText: if (first) text else s.replyText, childId: id, link: rid, childSettings: s.settings,
-      births: s.births+1, supply: id+1, child: { ...fresh, source: q.origin },
-      harness: q.harness, session: q.session, base: q.commitId, branch: q.branch,
+      births: s.births+1, supply: id+1, child: { ...fresh, source: q.origin, targetPr: q.pr },
+      childAgents: Set(q.harness), harness: q.harness, session: q.session, base: q.commitId, branch: q.branch,
       keys: if (k == 0) s.keys else s.keys.put(k,id) }
   }
   pure def administer(s: Thread,m: Admin,k: int,text: int): Thread = {
@@ -61,13 +61,16 @@ module Questions {
   // predecessor (if any) had to fail or be cancelled to allow this birth.
   pure def revise(s: Thread,isParent: bool,r: Request,n: int,l: int): Thread = {
     val j = if (isParent) s.parent else s.child
-    val updated = transact(j,r,n,s.supply,n+l)
+    val msg = withStorageFor(j,if (isParent) r else { ...r, acceptedAgent: r.acceptedAgent and s.childAgents.contains(r.agent) },s.objects)
+    val updated = transact(j,msg,n,s.supply,n+l)
+    val objects = if (r.op == Upload and respond(view(j,msg,n),msg,n).code == "ok")
+      s.objects.union(Set(r.eid)) else s.objects
     val supply = if (updated.latest.token != j.latest.token) s.supply+2 else s.supply
-    if (isParent) { ...s, parent: updated, supply: supply }
+    if (isParent) { ...s, objects: objects, parent: updated, supply: supply }
     else if (updated.phase == Removed)
       { ...s, childId: 0, child: updated,
         keys: s.keys.keys().filter(k => s.keys.get(k) != s.childId).mapBy(k => s.keys.get(k)) }
-    else { ...s, child: updated, supply: supply }
+    else { ...s, objects: objects, child: updated, supply: supply }
   }
   action init = all {
     life > 0, thread' = startThread, old' = startThread, event' = "init",
@@ -77,9 +80,11 @@ module Questions {
     thread' = administer(thread,m,k,text), old' = thread, method' = m, key' = k,
     result' = decideAdmin(thread,m,k), time' = time, event' = "admin"
   }
+  pure def handle(s: Thread,isParent: bool,r: Request,n: int,l: int): Thread =
+    if (not(isParent) and r.op == Claim and not(s.childAgents.contains(r.agent))) s else revise(s,isParent,r,n,l)
   action advance(isParent: bool,r: Request,n: int): bool = all {
     n >= time, isParent or thread.childId != 0,
-    thread' = revise(thread,isParent,r,n,life), old' = thread, method' = Reply, key' = 0,
+    thread' = handle(thread,isParent,r,n,life), old' = thread, method' = Reply, key' = 0,
     time' = n, event' = "api", result' = response("api",0)
   }
   action adminCall = {
@@ -87,25 +92,51 @@ module Questions {
     nondet k = Set(0,1,2,thread.supply).oneOf()
     submit(m,k,k+7)
   }
+  // Sample ordered reports alongside arbitrary calls, using the same request generator.
+  pure def nextReport(j: Job,objects: Set[int]): Op =
+    if (j.phase == Queued) Claim
+    else if (j.phase == Leased) Start
+    else if (j.phase == Running) Publish
+    else if (not(objects.contains(j.latest.eid))) Upload
+    else if (j.latest.pushed == unpublished) Pushed
+    else if (j.latest.published == unpublished) Published
+    else Finish
   action work = {
-    nondet w = people.oneOf()
-    nondet why = Set(Completed,Failed,InputRequired,Cancelled).oneOf()
-    nondet op = Set(Claim,Cancel,Finish,Delete,Start,Publish,Renew).oneOf()
-    nondet dt = Set(0,1,life).oneOf()
-    nondet branch = Set(0,8).oneOf()
     val parent = not(thread.parent.comment)
-    val a = if (parent) thread.parent.latest else thread.child.latest
-    val q = { ...blank, origin: a.eid, session: 99, harness: 1, commitId: 30, branch: branch, reason: why }
-    advance(parent,{ ...request(op,w,a.token), data: q, outcome: why },time+dt)
+    val j = if (parent) thread.parent else thread.child
+    val a = j.latest
+    nondet ordered = Bool.oneOf()
+    nondet w = (if (ordered and a.token != 0) Set(a.owner) else people).oneOf()
+    nondet why = (if (ordered) Set(Completed,InputRequired) else Set(Completed,Failed,InputRequired,Cancelled)).oneOf()
+    nondet op = (if (ordered) Set(nextReport(j,thread.objects))
+      else Set(Claim,Cancel,Finish,Delete,Start,Publish,Upload,Pushed,Published,Renew)).oneOf()
+    nondet dt = (if (ordered) Set(0) else Set(0,1,life)).oneOf()
+    nondet harness = (if (ordered) Set(1) else Set(1,2)).oneOf()
+    nondet publication = (if (ordered) Set(a.published) else
+      Set(unpublished,a.published,{ branch: 8, commitId: if (why == Completed) 0 else 42, pr: 1 })).oneOf()
+    val q = if (not(success(why))) blank else { origin: if (why == Completed) completedOrigin(j,a.eid) else a.eid, session: 99, harness: 1, body: 100,
+      commitId: if (publication == unpublished and why == InputRequired) j.workspaceBase else publication.commitId,
+      branch: publication.branch, pr: publication.pr, reason: why, questionId: if (why == InputRequired) 1 else 0 }
+    advance(parent,if (op == Finish) { ...request(op,w,a.token), data: q, outcome: why }
+                   else { ...request(op,w,a.token), agent: harness },time+dt)
   }
-  action step = any { adminCall, work }
+  // Move the focus to the next question, retaining global key identity
+  // and the source execution of the new parent, not the previous one.
+  action followUp = all {
+    thread.childId != 0, thread.child.comment, thread.child.phase == Ended(InputRequired),
+    thread' = { ...startThread, objects: thread.objects, parent: thread.child, keys: thread.keys, supply: thread.supply,
+      settings: thread.childSettings, competing: thread.competing },
+    old' = thread, event' = "follow", time' = time, method' = Reply,
+    key' = 0, result' = response("follow",thread.childId)
+  }
+  action step = any { adminCall, work, followUp }
 
   invariant firstRule = (event == "admin" and method == Reply and
     (key == 0 or not(old.keys.keys().contains(key)))) implies (
       thread.replies == old.replies+1 iff (old.parent.comment and old.replies == 0 and
         (old.parent.finalData.branch == 0 or old.competing == 0)))
   invariant oneReply = thread.replies <= 1
-  invariant atomicReply = (thread.replies != old.replies) implies and {
+  invariant atomicReply = (thread.replies > old.replies) implies and {
     old.replies == 0, old.parent.comment, thread.replies == 1,
     thread.births == old.births+1, thread.link == thread.replyId,
     thread.child.phase == Queued, thread.childId == result.id, method == Reply
@@ -120,13 +151,15 @@ module Questions {
     (thread.replies == 1 and thread.link == thread.replyId)
   invariant prExclusive = thread.parent.finalData.branch == 0 or
     not(occupied(thread) and thread.competing != 0)
-  val inherited = thread.childId != 0 implies and {
+  invariant inherited = thread.childId != 0 implies and {
     thread.parent.phase == Ended(InputRequired), thread.childSettings == thread.settings,
     thread.child.source == thread.parent.finalData.origin,
+    thread.child.targetPr == thread.parent.finalData.pr,
     thread.base == thread.parent.finalData.commitId, thread.branch == thread.parent.finalData.branch,
-    thread.harness == thread.parent.finalData.harness, thread.session == thread.parent.finalData.session
+    thread.harness == thread.parent.finalData.harness, thread.session == thread.parent.finalData.session,
+    thread.childAgents == Set(thread.parent.finalData.harness)
   }
-  val keyed = result.code == "repeat" implies thread == old
+  invariant keyed = result.code == "repeat" implies thread == old
   val answeredTwice = result.code == "answered"
   val repeated = result.code == "repeat"
   val issued = thread.replies == 1

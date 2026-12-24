@@ -45,6 +45,17 @@ module Registry {
         else index.lookup },
     prev' = index, delivered' = true, askedKey' = 0, askedPR' = 0, answer' = response("ended",i)
   }
+  action openPR(i: int,p: int): bool = all {
+    p != 0, index.slots.keys().contains(i), not(index.claimed.contains(i)),
+    index.slots.get(i) == 0, absent(index.slots,p),
+    index' = { ...index, slots: index.slots.put(i,p) }, prev' = index,
+    delivered' = true, askedKey' = 0, askedPR' = p, answer' = response("opened",i)
+  }
+  action publish = {
+    nondet i = index.slots.keys().oneOf()
+    nondet p = targets.oneOf()
+    openPR(i,p)
+  }
   action request = {
     nondet p = targets.oneOf()
     nondet k = supplied.oneOf()
@@ -56,14 +67,14 @@ module Registry {
     nondet d = Bool.oneOf()
     endJob(i,d)
   }
-  action step = any { request,release }
+  action step = any { request,release,publish }
   invariant singlePR = index.slots.keys().forall(i => index.slots.keys().forall(j =>
     (index.slots.get(i) != 0 and index.slots.get(i) == index.slots.get(j)) implies i == j))
-  val keyFirst = (askedKey != 0 and prev.lookup.keys().contains(askedKey)) implies
+  invariant keyFirst = (askedKey != 0 and prev.lookup.keys().contains(askedKey)) implies
     (index == prev and answer.id == prev.lookup.get(askedKey) and answer.code == "repeat")
-  val namesConflict = (answer.code == "busy") implies
+  invariant namesConflict = (answer.code == "busy") implies
     (index == prev and index.slots.get(answer.id) == askedPR and askedPR != 0)
-  val freshOrder = (answer.code == "created") implies
+  invariant freshOrder = (answer.code == "created") implies
     (answer.id > prev.last and index.slots.get(answer.id) == askedPR)
   val duplicateUnkeyed = askedKey == 0 and askedPR == 0 and answer.code == "created" and index.last > 1
 }
