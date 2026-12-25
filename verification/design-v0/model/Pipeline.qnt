@@ -270,8 +270,10 @@ module Pipeline {
       channel("download",{ ...conn, wire: "response", file: sys.r2.get(conn.msg.eid) })
     else channel("absent",{ ...conn, wire: "response", file: noFile, code: "missing" })
   }
+  // This wire serializes renewals. A timed-out transfer can still fail
+  // (retryableFailure); an earlier authorization cannot publish its bytes.
   action writeR2 = all {
-    conn.wire == "r2", w.io.authorised,
+    conn.wire == "r2", w.io.authorised, mine,
     change("write",{ ...sys, r2: sys.r2.put(w.id,{ outcome: w.outcome, agent: conn.msg.agent,
       session: conn.msg.sid, lastMessage: w.id, base: w.workspaceBase, branch: w.data.branch,
       diff: if (w.omitDiff) -1 else w.diff }),
@@ -524,6 +526,16 @@ module Pipeline {
       (prev.worker.group.stop != "crash" or connected(prev.net)))),
     (g.steered and verb == "resume" implies prev.worker.group.stop == "tool")
   }
+  // Backwards induction from any successful write: every preceding state
+  // on the same transfer was live, including admission before renewal.
+  invariant uploadInterval = and {
+    ((verb == "tx" and conn.wire == "r2") implies
+      (active(prev.cp.latest,prev.now) and prev.cp.latest.token == prev.net.msg.token)),
+    ((prev.net.wire == "r2" and conn.wire == "r2" and mine) implies
+      (active(prev.cp.latest,prev.now) and prev.cp.latest.token == prev.worker.lease))
+  }
+  invariant checkpointFence = (sys.r2 != prev.r2 or verb == "write") implies
+    (active(prev.cp.latest,prev.now) and prev.cp.latest.token == prev.worker.lease)
   invariant uploadConsistent = (w.io.object iff sys.r2.keys().contains(w.id)) and
     (w.io.ack implies w.io.object) and
     (prev.r2.keys().forall(i => sys.r2.keys().contains(i)))
@@ -600,7 +612,7 @@ module Pipeline {
   }
   invariant noChangePR = (workEnded and success(cp.latest.reason) and not(w.changed or target.existing)) implies not(f.pr)
   val pipelineSafe = and { noChangePR, opensForChanges, completionBound, baseSafety, pushedByWorker, publishResult, lifetimeSafe,
-                           publicationFence, lateCancel, rerunOnlyIfUnavailable, boundPublication, branchReached, confirmedOnForge, uploadConsistent, noDuplicate, takeoverData, replayEffect, storageProjection }
+                           publicationFence, lateCancel, rerunOnlyIfUnavailable, boundPublication, branchReached, confirmedOnForge, uploadConsistent, checkpointFence, uploadInterval, noDuplicate, takeoverData, replayEffect, storageProjection }
   val finished = w.stage == "done"
   val timedOut = verb == "abort"
   val retried = verb == "resume"

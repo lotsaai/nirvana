@@ -5,6 +5,35 @@ import { join } from "node:path";
 
 const suites = [
   [
+    "UploadWindow",
+    "UploadWindow",
+    [
+      ["expiredStartTest", "io.phase == Idle, payload > 0, live(io)", "io.phase == Idle, payload > 0", "disabled"],
+      ["directPutTest", "move({ ...io, phase: Staged })", "move({ ...io, phase: Staged, visible: io.body })"],
+      ["takeoverTest", "live(io) and io.began >= io.since", "true"],
+      ["overwriteTest", "else move({ ...io, phase: Refused })", "else move({ ...io, phase: Refused, visible: io.body })"],
+      ["revivalTest", "live(io) and io.began >= io.since", "live(io)"],
+      ["extendedTest", "io.began >= io.since", "io.began == io.now"],
+    ],
+  ],
+  [
+    "Supervisor",
+    "Supervisor",
+    [
+      ["disconnectTest", "r.planned, r.confirmed,", "r.planned,", "disabled"],
+      [
+        "identityTest",
+        "planned: false, checking: false, observed: 0,",
+        "planned: false, reserved: false, checking: false, observed: 0,",
+        "disabled",
+      ],
+      ["cancelTest", "if (r.stop == NoneYet) Hang else r.stop", "Hang"],
+      ["reuseTest", "r.occupant == r.observed, ", "", "disabled"],
+      ["cleanupTest", "workspace: not(ok)", "workspace: false"],
+      ["questionTest", "not(r.reserved), not(r.asked)", "not(r.reserved)", "disabled"],
+    ],
+  ],
+  [
     "Protocol",
     "Protocol",
     [
@@ -64,6 +93,7 @@ const suites = [
     "Pipeline",
     "Pipeline",
     [
+      ["lateObjectTest", "w.io.authorised, mine,", "w.io.authorised,", "disabled"],
       [
         "offlineReportTest",
         'responsive: false, confirmed: false, wire: "idle"',
@@ -176,15 +206,17 @@ try {
     const path = join(dir, `${file}.qnt`);
     const original = originals.get(file);
     ok(original !== undefined, `Missing model ${file}`);
-    for (const [name, before, after] of faults) {
+    for (const [name, before, after, guard] of faults) {
       const label = `${suite}Hazard.${name}`;
       ok(baseline.diagnostic.includes(`${name} passed`), `baseline missing ${label}\n${baseline.diagnostic}`);
       equal(original.split(before).length, 2, `mutant anchor drift: ${label}`);
       ok(before !== after, `ineffective mutation: ${label}`);
       await Bun.write(path, original.replace(before, after));
       const { exit, diagnostic } = test(suite, name);
+      // A final .fail() returns false precisely when the forbidden step runs.
+      const expected = guard === "disabled" ? `[QNT511]: Test ${name} returned false` : "[QNT508]: Expect condition does not hold true";
       ok(
-        exit === 1 && diagnostic.includes(`${name} failed after`) && diagnostic.includes("[QNT508]: Expect condition does not hold true"),
+        exit === 1 && diagnostic.includes(`${name} failed after`) && diagnostic.includes(expected),
         `${label} did not reject mutant with expected assertion failure:\n${diagnostic}`,
       );
       console.log(`PASS model mutant rejected by ${label}`);

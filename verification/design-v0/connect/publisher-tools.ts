@@ -7,8 +7,7 @@ type PiTool = { name: string; sourceInfo: { source: string } };
 
 export type PublisherInventory = {
   sessionId: string | null;
-  mode: string | null;
-  allowDangerouslySkipPermissions?: boolean;
+  piMode?: string | null;
   violations: string[];
   provided: string[];
 };
@@ -59,7 +58,7 @@ mock.module(pi, () => ({
         else if (source !== "builtin") provided.push(name);
         else if (!readonly.includes(name)) violations.push(name);
       }
-      observe({ sessionId: session.sessionId, mode, violations, provided });
+      observe({ sessionId: session.sessionId, piMode: mode, violations, provided });
     };
     return result;
   },
@@ -79,8 +78,6 @@ mock.module(claude, () => ({
   }: {
     options: {
       resume?: string;
-      permissionMode?: string;
-      allowDangerouslySkipPermissions?: boolean;
       tools?: string[] | { preset: string };
       mcpServers?: Record<string, object>;
       strictMcpConfig?: boolean;
@@ -98,8 +95,6 @@ mock.module(claude, () => ({
     }
     observe({
       sessionId: options.resume ?? null,
-      mode: options.permissionMode ?? null,
-      allowDangerouslySkipPermissions: options.allowDangerouslySkipPermissions === true,
       violations,
       provided,
     });

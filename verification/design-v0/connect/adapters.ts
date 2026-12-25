@@ -92,8 +92,6 @@ type ClaudeInput = {
   options: {
     cwd: string;
     resume?: string;
-    permissionMode?: string;
-    allowDangerouslySkipPermissions?: boolean;
     canUseTool(name: string, input: object, context: object): Promise<{ behavior: string }>;
     abortController: AbortController;
     hooks: {
@@ -109,8 +107,6 @@ type ClaudeInput = {
 };
 async function* query({ prompt, options }: ClaudeInput) {
   equal(options.cwd, root);
-  equal(options.permissionMode, "bypassPermissions", "§5.12 unattended Claude session");
-  equal(options.allowDangerouslySkipPermissions, true);
   const command = { command: "printf unattended" };
   for (const group of options.hooks.PreToolUse) {
     if (group.matcher && !new RegExp(group.matcher, "u").test("Bash")) continue;
@@ -119,7 +115,8 @@ async function* query({ prompt, options }: ClaudeInput) {
       ok(!decision || decision === "allow", "§5.12 ordinary tools must not defer to the owner");
     }
   }
-  equal((await options.canUseTool("Bash", command, { signal: options.abortController.signal })).behavior, "allow");
+  const decision = await options.canUseTool("Bash", command, { signal: options.abortController.signal });
+  equal(decision.behavior, "allow", "§5.12 ordinary tools must run without owner approval");
   const messages = prompt[Symbol.asyncIterator]();
   if (mode === "resume" || mode === "answered") equal(options.resume, request.id);
   if (mode !== "resume") {
@@ -451,8 +448,7 @@ try {
             if (phase === "resume") equal(observed.sessionId, session, "publisher must resume the recorded session");
             else if (agent === "claude") equal(observed.sessionId, null, "publisher start requested a resume");
             else ok(observed.sessionId && observed.sessionId !== session, "Pi publisher must start a new session");
-            equal(observed.mode, agent === "pi" ? "print" : "bypassPermissions", "§5.12 unattended publisher");
-            if (agent === "claude") equal(observed.allowDangerouslySkipPermissions, true, "§5.12 unattended Claude publisher");
+            if (agent === "pi") equal(observed.piMode, "print", "§5.12 unattended Pi publisher");
             deepStrictEqual(publisherViolations(observed), [], `§5.10 ${agent} ${driver} publishing ${phase}: ${JSON.stringify(observed)}`);
             console.log(`PASS ${agent} ${driver} publishing ${phase} inventory checks`);
           } catch (error) {

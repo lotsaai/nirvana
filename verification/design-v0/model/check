@@ -44,6 +44,9 @@ quick() {
   simulate Pair 0x1002 160 24 --invariants safeApi latestTranscript \
     --witnesses granted expired stale settled malformed denied notConnected badTerminal lost
   scenario Race 0x103
+  scenario Hazard 0x106 --main UploadWindowHazard
+  scenario Hazard 0x107 --main SupervisorHazard
+  scenario Hazard 0x108 --main PipelineHazard --match '^lateObjectTest$'
   scenario Pair 0x104 --main ExistingPR
   simulate Queue 0xf14 64 16 --main SmallFleet --invariants frame fleetBounds ordered awards allocationCursor headDecision prefixCheck grantCheck \
     --witnesses multi missed empty
@@ -121,6 +124,9 @@ proof() {
   if [[ $output == *sorryAx* || $output == *'uses sorry'* ]]; then return 1; fi
 }
 proofs() {
+  proof Pipeline Fence checkpointFence uploadInterval
+  proof UploadWindow Continuity admission uninterrupted privateStaging stableHandoff receiptSound
+  proof Supervisor Interleavings oneChild launchAuthority signalIdentity cancellation questionRecovery cleanupOrder
   proof Ledger Safety oneUnreleased oneActive oneSettlement irreversible questionEnds oneRecorded refusalFence confirmationOnly pushRecordOnly holderWrites replaySafe counted noEarlyExpiry renewOnly cancelExpiry successRequiresPublication
   proof Ledger Rest expiryInspect --temporal rest,publishedRest
   proof Transport Retries payloadImmutable bounded noProbe abandonedOnlyAfterRetries noAcquisitionReplay

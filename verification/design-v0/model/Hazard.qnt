@@ -73,6 +73,12 @@ module PipelineHazard {
   import Journey(lifetime = 6, idleLimit = 3, workerIds = Set(1,2),
     target = { explicit: 7, baseBranch: 8, defaultBranch: 9, existing: false,
                originalDraft: false, source: 0 }).* from "./Journey"
+  run lateObjectTest = init.then(startWork).then(ended(Completed,true)).then(kill).then(stopped)
+    .then(reportHead).then(enqueue).then(send).then(transaction)
+    .expect(conn.wire == "r2" and mine and not(persisted))
+    .then(elapse(6)).then(supersede(2))
+    .expect(cp.latest.recovery.origin == w.id and not(mine) and w.io.authorised)
+    .then(writeR2.fail())
   run detectTest = init.then(startWork).then(elapse(3)).then(detect).expect(g.stop == "hang" and timedOut)
   run sessionIsolationTest = init.then(startWork).then(toPublisher(Completed,true)).then(publisher)
     .then(childCrash(false)).then(any { exhausted, restartRun }).expect(failedRecovery and w.io.file)
@@ -164,4 +170,49 @@ module StorageHazard {
     .expect(receipt.ack and ackStored)
   run unstoredTest = sealed.then(if (enabledIO(receipt,Accept)) perform(Accept) else perform(Interrupt))
     .expect(not(receipt.accepted) and finishStored and agentStored)
+}
+
+module UploadWindowHazard {
+  import UploadWindow(ttl = 2).* from "./UploadWindow"
+  run expiredStartTest = init.then(tick).then(tick).then(startUpload(1).fail())
+  run streaming = init.then(startUpload(1)).then(tick)
+  run directPutTest = streaming.then(tick).then(takeover).then(completeBytes)
+    .expect(privateStaging and io.phase == Staged and io.displaced)
+    .then(decide).expect(io.phase == Refused and io.visible == 0)
+  run takeoverTest = streaming.then(tick).then(takeover).then(completeBytes).then(decide)
+    .expect(stableHandoff and uninterrupted and io.phase == Refused and io.visible == 0)
+  run overwriteTest = streaming.then(otherPut(2)).then(completeBytes).then(tick).then(tick)
+    .then(takeover).then(decide).expect(io.visible == 2 and stableHandoff and receiptSound)
+  run revivalTest = streaming.then(tick).then(renew).then(completeBytes)
+    .expect(live(io) and gap).then(decide).expect(uninterrupted and io.phase == Refused)
+    .then(retire).then(startUpload(2)).then(completeBytes).then(decide)
+    .expect(io.phase == Accepted and io.visible == 2)
+  run extendedTest = streaming.then(renew).then(tick).then(completeBytes).then(decide)
+    .expect(io.phase == Accepted and io.visible == 1 and uninterrupted)
+    .then(tick).then(takeover).then(retire).expect(io.visible == 1 and stableHandoff)
+}
+
+module SupervisorHazard {
+  import Supervisor.* from "./Supervisor"
+  run linked = init.then(plan).then(launch).then(linkChild)
+  run running = linked.then(attach)
+  run disconnectTest = init.then(plan).then(disconnect).then(launch.fail())
+  run identityTest = linked.then(crash).then(restart).then(confirm)
+    .expect(r.children == 1 and r.recorded == 0).then(plan.fail())
+  run attachTest = linked.then(crash).then(restart).then(attach).expect(oneChild and r.recorded == 1)
+  run cancelTest = running.then(beginCheck).then(cancel).then(finishCheck)
+    .expect(cancellation and r.stop == Cancel)
+  run reuseTest = running.then(cancel).then(inspect).then(signal).then(inspect)
+    .then(exitChild).then(reuse).expect(r.observed == 1 and r.occupant == 2).then(signal.fail())
+  run cleanupTest = running.then(cancel).then(exitChild).then(reap)
+    .then(3.reps(_ => remove.then(removed(false)).expect(cleanupOrder and r.workspace)))
+    .then(crash).then(restart).then(confirm).then(remove).then(removed(true)).then(report)
+    .expect(cleanupOrder and r.reported)
+  run questionTest = running.then(ask).then(exitChild).then(crash)
+    .expect(questionRecovery and r.asked and not(r.saved))
+    .then(restart).then(reap).then(confirm).then(plan).then(launch.fail())
+  run recoverTest = running.then(ask).then(crash).then(restart).then(recover)
+    .expect(questionRecovery and r.saved)
+  run resumeTest = running.then(beginCheck).then(finishCheck).then(inspect).then(signal)
+    .then(exitChild).then(reap).then(plan).then(launch).expect(oneChild and launchAuthority)
 }

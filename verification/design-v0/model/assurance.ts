@@ -44,10 +44,12 @@ if (process.argv[2] !== "hygiene") {
     Joined: "coherent renewBound",
     Crew: "accounted crewSafe",
     Journal: "isolated writeAhead crashSafe sweepTags leaderIdentity resumedHang",
+    Supervisor: "oneChild launchAuthority signalIdentity cancellation questionRecovery cleanupOrder",
+    UploadWindow: "admission uninterrupted privateStaging stableHandoff receiptSound",
     Transport: "payloadImmutable bounded noProbe abandonedOnlyAfterRetries noAcquisitionReplay",
     Resume: "freshAttempts readAuth sameSession once continues",
     Pipeline:
-      "pushedByWorker publishResult lifetimeSafe sameFetch completionBound noChangePR uploadConsistent replayEffect storageProjection objectStored takeoverData rerunOnlyIfUnavailable noDuplicate quietWorkspace safeSignals attemptLimit reportOrder durable confirmedOnForge noStall sixFailures publicationFence lateCancel boundPublication opensForChanges",
+      "pushedByWorker publishResult lifetimeSafe sameFetch completionBound noChangePR uploadConsistent checkpointFence uploadInterval replayEffect storageProjection objectStored takeoverData rerunOnlyIfUnavailable noDuplicate quietWorkspace safeSignals attemptLimit reportOrder durable confirmedOnForge noStall sixFailures publicationFence lateCancel boundPublication opensForChanges",
   };
   for (const [module, names] of Object.entries(required)) {
     for (const prop of names.split(/[ ,]/u)) if (!obligations.get(module)?.has(prop)) missing.push(`${module}.${prop}`);
