@@ -91,11 +91,11 @@ theorem shapeStep {th : Theory a ids b t} {src dst : State (FieldAbstractType a 
     cases hx : src.sys.worker.outcome <;> simp [doneOK]
   cases step <;> simp [w,g,f,n,conn,cp,«Protocol::withStorageFor»,FieldRepresentation.get,getFrom] at *
   all_goals first | exact h | skip
-  all_goals simp [shape,late,doneOK,link,unassigned,«Runtime::spawn»,«Runtime::quiet»,«Runtime::resume»,«Runtime::stopGroup»,«Runtime::progress»] at *
+  all_goals simp [shape,late,doneOK,link,unassigned,«Runtime::spawn»,«Runtime::quiet»,«Runtime::resume»] at *
   all_goals first | (solve | grind (splits := 30) only) | skip
   all_goals try simp [nextReport,needsStart,w,FieldRepresentation.get,getFrom,forWork,«Protocol::request»,acknowledge,refOf,«Protocol::success»] at *
   all_goals repeat' split
-  all_goals first | (solve | grind (splits := 40) only) | skip
+  all_goals grind (splits := 40) only
 
 theorem receiptStep {th : Theory a ids b t} {src dst : State (FieldAbstractType a ids b t)}
     (h : shape src.sys) (old : receipt src.sys) (step : Step th src dst) : receipt dst.sys := by
@@ -106,7 +106,7 @@ theorem receiptStep {th : Theory a ids b t} {src dst : State (FieldAbstractType 
   all_goals first | (solve | grind (splits := 24) only) | skip
   all_goals try simp [acknowledge,«Protocol::request»,forWork,nextReport,needsStart,w,FieldRepresentation.get,getFrom] at *
   all_goals repeat' split
-  all_goals first | (solve | grind (splits := 36) only) | skip
+  all_goals grind (splits := 36) only
 
 theorem acknowledged_holds : holds% acknowledged := by
   intro a ids b t th s hr

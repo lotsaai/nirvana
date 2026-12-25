@@ -9,10 +9,11 @@ import { git, makeUpstream, until } from "./helpers.ts";
 import { executionDir, type WorkspacedConfig, workerDbPath, workerDir } from "../../../packages/workspaced/src/lib/config.ts";
 import { stopProcesses } from "../../../packages/workspaced/src/features/processes";
 import { REQUEST_BODY_LIMIT } from "./worker-limit.ts";
+import { storedCheckpoint } from "./checkpoint.ts";
 import type { Call, Fault } from "./worker-entry.ts";
 
 export type Mutant = "resume-limit" | "missing-sweep" | "finish-before-checkpoint" | "allow-reused-pid" | "ignore-checkpoint";
-export const adminHeaders = { authorization: "Bearer replay" };
+const adminHeaders = { authorization: "Bearer replay" };
 export const workerEntry = join(import.meta.dir, "worker-entry.ts");
 
 export type Worker = {
@@ -45,7 +46,14 @@ export async function fixture(url: string, dir: string) {
   };
   async function submit(
     prompt: string,
-    options: { weight?: number; priority?: number; repo?: string; target_branch?: string; target_pr?: string } = {},
+    options: {
+      weight?: number;
+      priority?: number;
+      repo?: string;
+      target_branch?: string;
+      target_pr?: string;
+      required_tags?: { agents: string[] };
+    } = {},
   ) {
     const response = await admin.jobs.post({
       title: prompt,
@@ -63,7 +71,7 @@ export async function fixture(url: string, dir: string) {
     ok(response.data, JSON.stringify(response.error));
     return response.data;
   }
-  const state = (id: JobId, status: JobStatus) =>
+  const state = (id: JobId, status: JobStatus, failureStage: "agent" | "publishing" = "agent") =>
     until(
       async () => {
         const data = await job(id);
@@ -75,16 +83,16 @@ export async function fixture(url: string, dir: string) {
             ok(winner && winner.result?.reason === status && winner.lease.release_reason === "finished");
             const reports = (await calls()).filter((c) => c.method === "PUT" && c.path.startsWith(`/executions/${winner.id}/`));
             equal(reports.at(-1)?.path, `/executions/${winner.id}/result`);
-            if (status === "failed" || status === "cancelled") {
+            if (status === "failed" && failureStage === "publishing") {
+              equal(winner.publication, "publishing", "failed push was never announced or incorrectly confirmed");
+              ok(reports.some((c) => c.path.endsWith("/publishing") && c.status === 200));
+              ok(!reports.some((c) => c.path.endsWith("/branch-pushed") || c.path.endsWith("/published")));
+            } else if (status === "failed" || status === "cancelled") {
               ok(
                 !reports.some((c) => c.path.endsWith("/publishing") || c.path.endsWith("/published") || c.path.endsWith("/branch-pushed")),
               );
             }
-            if (winner.agent_session_id) {
-              const transcript = await fetch(`${url}/jobs/${id}/transcript`, { headers: adminHeaders });
-              equal(transcript.status, 200);
-              await transcript.body?.cancel();
-            }
+            if (winner.agent_session_id) await storedCheckpoint(url, winner.id);
           }
           return data;
         }
@@ -120,6 +128,7 @@ export async function fixture(url: string, dir: string) {
       timers?: true | number;
       endpoint?: string;
       capacity?: number;
+      io?: "diff" | "missing" | "read" | "driver";
     } = {},
   ): Promise<Worker> {
     const home = join(dir, name);
@@ -166,6 +175,7 @@ export async function fixture(url: string, dir: string) {
             HOME: home,
             PATH: path,
             ...(options.mutant ? { NIRVANA_WORKER_MUTANT: options.mutant } : {}),
+            ...(options.io ? { NIRVANA_PROBE_IO: options.io } : {}),
             ...(options.sentinelPid ? { NIRVANA_SENTINEL_PID: String(options.sentinelPid) } : {}),
             ...(options.timers ? { NIRVANA_WORKER_TIMERS: String(options.timers) } : {}),
           },

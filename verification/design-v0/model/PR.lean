@@ -57,7 +57,9 @@ theorem found (m : Quint.Map Int Int) (p : Int) (h : absent m p = false) :
 
 def keyRule (_ : Theory ts ks) (s : State (FieldAbstractType ts ks)) :=
   s.askedKey ≠ 0 ∧ s.askedKey ∈ Quint.Map.keys s.prev.lookup →
-    (s.index = s.prev ∧ s.answer.id = Quint.Map.get s.prev.lookup s.askedKey) ∧ s.answer.code = "repeat"
+    (s.index = s.prev ∧ ((Quint.Map.get s.prev.lookup s.askedKey).target = s.askedPR →
+      s.answer = response "repeat" (Quint.Map.get s.prev.lookup s.askedKey).id)) ∧
+      ((Quint.Map.get s.prev.lookup s.askedKey).target ≠ s.askedPR → s.answer = response "refused" 0)
 
 theorem keyFirst_holds : holds% keyFirst := by
   intro _ _ th s hr
@@ -67,6 +69,7 @@ theorem keyFirst_holds : holds% keyFirst := by
     cases step <;> simp [keyRule]
     intro hk hm
     simp [create,lookup,response,hk,hm]
+    split <;> simp_all
 
 def orderRule (_ : Theory ts ks) (s : State (FieldAbstractType ts ks)) :=
   s.answer.code = "created" → s.answer.id > s.prev.last ∧ Quint.Map.get s.index.slots s.answer.id = s.askedPR

@@ -46,6 +46,26 @@ export default function adapter(): AgentAdapter {
       while (!(await Bun.file(join(home, `release-${task}`)).exists())) await Bun.sleep(25);
     }
     if (task.startsWith("pr-") || task === "question" || task === "race.txt" || task === "reply") writeFileSync(join(ws.path, task), task);
+    if (task === "oversize-question" || task === "empty-question") {
+      yield { type: "question", questionId: brand("q"), text: task === "empty-question" ? "" : "q".repeat(8 * 1024 * 1024 + 1) };
+      return;
+    }
+    if (task === "oversize-result") {
+      yield { type: "result", outcome: "completed", summary: "r".repeat(8 * 1024 * 1024 + 1) };
+      return;
+    }
+    if (task === "large-question") {
+      yield { type: "question", questionId: brand("q"), text: "q".repeat(3_600_000) };
+      return;
+    }
+    if (task === "large-result" || task === "large-failure") {
+      yield { type: "result", outcome: task === "large-result" ? "completed" : "failed", summary: "r".repeat(7_200_000) };
+      return;
+    }
+    if (task === "failed-session") {
+      yield { type: "result", outcome: "failed", summary: "harness error" };
+      return;
+    }
     if (task === "question") yield { type: "question", questionId: brand("q"), text: "which?" };
     else yield { type: "result", outcome: "completed", summary: "work complete" };
   }

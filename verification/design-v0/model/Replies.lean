@@ -34,13 +34,13 @@ theorem noOccupant (s : Thread) (h : Good s) :
   · simp [occupied,hc,«Protocol::terminal»]
 
 theorem adminPost (s : Thread) (m : Admin) (k text : Int) (h : Good s) :
-    Post s (administer s m k text) m k (decideAdmin s m k) "admin" := by
+    Post s (administer s m k text) m k (decideAdmin s m k text) "admin" := by
   have vacant := noOccupant s h
   have safeFresh : ∀ src pr : Int, Safe { «Protocol::fresh» with source := src, targetPr := pr } := by
     intro src pr
     simp [Safe, «Protocol::fresh», «Protocol::emptyAttempt»]
   unfold administer
-  generalize hx : decideAdmin s m k = a
+  generalize hx : decideAdmin s m k text = a
   simp [decideAdmin] at hx
   repeat' split at hx
   all_goals
@@ -107,16 +107,32 @@ theorem prExclusive_holds : holds% prExclusive := by
   · exact Or.inl hb
   · exact Or.inr fun ⟨x,y⟩ => (inductionQ th s hr).1.2.2.2.2.1 hb y x
 
-def Keyed (_ : Theory l p) (s : State (FieldAbstractType l p)) := s.result.code = "repeat" → s.thread = s.old
+def Keyed (_ : Theory l p) (s : State (FieldAbstractType l p)) :=
+  (s.result.code = "repeat" → s.thread = s.old) ∧
+    bound s.old s.thread s.method s.key s.submittedText s.result = true
+
+theorem boundAdmin (s : Thread) (m : Admin) (k text : Int) :
+    bound s (administer s m k text) m k text (decideAdmin s m k text) = true := by
+  by_cases hk : k = 0
+  · simp [bound,hk]
+  by_cases hc : m = .Clear
+  · simp [bound,hc]
+  by_cases hm : k ∈ Quint.Map.keys s.keys
+  · simp [bound,administer,decideAdmin,hk,hc,hm,response]
+    split <;> grind
+  · simp [bound,hm]
 
 theorem keyed_holds : holds% keyed := by
   intro _ _ th s hr
   apply reachable_induction Keyed _ _ th s hr
-  · intro _ _ _ hi; cases hi; simp [Keyed,response]
+  · intro _ _ _ hi; cases hi; simp [Keyed,response,bound]
   · intro _ _ _ _ _ step
-    cases step <;> simp [Keyed,response,administer]
-    intro same
-    simp [same]
+    cases step with
+    | submit =>
+      refine ⟨?_, boundAdmin _ _ _ _⟩
+      simp [administer]
+      intro same; simp [same]
+    | advance | followUp => simp [Keyed,response,bound]
 
 def Family (t : Thread) :=
   (t.parent.comment = true → t.parent.phase = .Ended .InputRequired) ∧
@@ -171,7 +187,7 @@ theorem sameInputs (j : Job) (r : Request) (n t due : Int) :
 theorem familyAdmin (s : Thread) (m : Admin) (k text : Int) (h : Family s) :
     Family (administer s m k text) := by
   simp only [administer]
-  generalize hx : decideAdmin s m k = a
+  generalize hx : decideAdmin s m k text = a
   split
   · exact h
   split

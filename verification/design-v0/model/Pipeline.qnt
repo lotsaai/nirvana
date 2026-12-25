@@ -12,7 +12,7 @@ module Pipeline {
   const idleLimit: int
   const workerIds: Set[int]
   type Target = { source: int, explicit: int, baseBranch: int, defaultBranch: int,
-                  existing: bool, originalDraft: bool, questionDraft: bool }
+                  existing: bool, originalDraft: bool }
   const target: Target
   type Forge = { trailer: int, pendingOrigin: int, head: int, ancestors: Set[int], pr: bool, draft: bool,
                  base: int, body: int, opened: int, flight: bool, pendingCommit: int, sender: int, pushed: int, writer: int }
@@ -384,7 +384,7 @@ module Pipeline {
   action built(k: int): bool = all {
     publishable, w.stage == "publisher", g.leader, g.stop == "", k > 0,
     not(w.changed) or (k != w.data.commitId and not(f.ancestors.contains(k))),
-    save("built",{ ...w, stage: "built", checkpoint: false, group: { ...g, stop: "result" },
+    save("built",{ ...w, stage: "built", attempts: 0, checkpoint: false, group: { ...g, stop: "result" },
       data: { branch: if (not(w.changed or f.pr)) 0 else if (w.data.branch != 0) w.data.branch else 1, body: k, reason: w.outcome,
               commitId: if (w.changed) k else w.workspaceBase,
               origin: if (w.origin == 0) w.id else w.origin, harness: if (w.data.harness == 0) 1 else w.data.harness,
@@ -419,6 +419,7 @@ module Pipeline {
   }
   action forgeError(retry: bool): bool = all {
     publishable, (f.flight and f.sender == w.id and w.stage == "push") or Set("pr","verify").contains(w.stage),
+    retry == (w.attempts < 3),
     change("retry",{ ...sys, forge: { ...f, flight: false },
       worker: if (retry) { ...w, attempts: w.attempts+1 }
         else { ...w, stage: "cleanup", outcome: Failed, data: { ...w.data, reason: Failed } } })
@@ -429,8 +430,7 @@ module Pipeline {
     save("found",{ ...w, stage: "pr", attempts: 0 })
   }
   action ensurePR = {
-    val draft = if (target.existing and not(target.questionDraft)) f.draft
-                else w.outcome == InputRequired
+    val draft = w.outcome == InputRequired
     all {
       publishable, w.stage == "pr", idle(g), f.pr or w.changed, w.data.pr == 0,
       not(w.changed) or w.pushAck,
@@ -440,15 +440,14 @@ module Pipeline {
   }
   action prAnswered = all {
     publishable, w.stage == "pr", f.pr, f.body == w.data.body, f.base == destination(target),
-    (if (target.existing and not(target.questionDraft)) f.draft == target.originalDraft
-     else f.draft == (w.outcome == InputRequired)),
+    f.draft == (w.outcome == InputRequired),
     not(w.changed) or w.pushAck,
     save("prAck",{ ...w, stage: "verify", attempts: 0 })
   }
   action verifyPR = all {
     publishable, w.stage == "verify", f.pr, f.ancestors.contains(w.data.commitId),
     // A replacement verifies an inherited PR without editing it, then reports that verification under its own lease.
-    save("verify",{ ...w, stage: if (w.changed) "confirm" else "cleanup", verified: w.data.commitId,
+    save("verify",{ ...w, attempts: 0, stage: if (w.changed) "confirm" else "cleanup", verified: w.data.commitId,
       data: { ...w.data, branch: if (w.data.branch == 0) 1 else w.data.branch, pr: 1 } })
   }
   action destroy = all {
@@ -479,8 +478,7 @@ module Pipeline {
     (w.changed implies (f.pr and f.ancestors.contains(cp.finalData.commitId) and
       w.verified == cp.finalData.commitId and w.verified != 0 and cp.latest.published.commitId == w.verified)),
     (f.pr implies f.base == destination(target)),
-    (f.pr and target.existing and not(target.questionDraft) implies f.draft == target.originalDraft),
-    (f.pr and (not(target.existing) or target.questionDraft) implies (f.draft iff cp.phase == Ended(InputRequired)))
+    (f.pr implies (f.draft iff cp.phase == Ended(InputRequired)))
   }
   invariant branchReached = (w.stage == "pr" and w.changed) implies f.ancestors.contains(w.data.commitId)
   invariant boundPublication = (w.stage == "pr" and w.changed and cp.latest.token == w.lease and
@@ -494,9 +492,7 @@ module Pipeline {
         w.verified == cp.finalData.commitId and w.verified != 0 and cp.latest.published.commitId == w.verified),
       (f.pr implies f.base == destination(target)),
       (not(pushedOnce or target.existing) implies not(f.pr)),
-      (f.pr and target.existing and not(target.questionDraft) implies f.draft == target.originalDraft),
-      (f.pr and (not(target.existing) or target.questionDraft) implies
-        (f.draft iff cp.phase == Ended(InputRequired)))
+      (f.pr implies (f.draft iff cp.phase == Ended(InputRequired)))
     }
   val recovered = verb == "deliver" and prev.net.msg.op == Read and prev.net.code == "ok" and w.origin != 0
   invariant takeoverData = (verb == "obtain" implies w.origin == prev.net.award.recovery.origin) and
@@ -534,7 +530,7 @@ module Pipeline {
   invariant noDuplicate = f.opened <= 1 and cp.settlements <= 1
   invariant quietWorkspace = (verb == "resume" or verb == "launch") implies idle(prev.worker.group)
   invariant safeSignals = g.groupSignal implies g.sameIdentity
-  invariant attemptLimit = g.resumes <= 5
+  invariant attemptLimit = g.resumes <= 5 and w.attempts <= 3
   invariant sameFetch = w.ws implies (w.workspaceBase == w.tip and w.fetched.contains(w.tip))
   val ran = w.io.ran
   invariant reportOrder = verb == "send" implies and {

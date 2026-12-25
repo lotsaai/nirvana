@@ -39,7 +39,10 @@ else if (command === "create") {
   console.log(address);
 } else if (!pr) throw new Error(`no PR ${url}`);
 else if (command === "view") console.log(JSON.stringify(view(pr)));
-else if (command === "edit") pr.body = v.body ?? pr.body;
-else if (command === "ready") pr.draft = false;
+else if (command === "edit") {
+  pr.body = v.body ?? pr.body;
+  if (v.draft) pr.draft = true;
+} else if (command === "ready") pr.draft = false;
+else if (command === "draft") pr.draft = true;
 else throw new Error(`unknown command ${command}`);
 writeFileSync(file, JSON.stringify(prs));

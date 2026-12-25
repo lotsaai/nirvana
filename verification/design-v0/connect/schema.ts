@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { deepStrictEqual, equal, ok, throws } from "node:assert/strict";
 import { join } from "node:path";
 import { readdirSync, readFileSync } from "node:fs";
+import { models, REFUSAL } from "../../../packages/nirvanad/src/features/contract";
 
 const db = new Database(":memory:");
 const migrations = Bun.argv[2] ?? join(import.meta.dir, "../../../packages/nirvanad/drizzle");
@@ -51,3 +52,79 @@ db.exec("UPDATE leases SET released_at=2, release_reason='finished' WHERE id='se
 lease.run("third");
 db.close();
 console.log("PASS migration table inventory, primary keys and unreleased lease constraint");
+
+// §§5.2, 5.4, 5.15: check declared fields too. Optional extensions may never appear in a sampled trace.
+const differences: string[] = [];
+function fields(label: string, schema: { properties: object }, names: string) {
+  const allowed = new Set(names.split(" ").filter(Boolean));
+  for (const name of Object.keys(schema.properties)) {
+    if (!allowed.delete(name)) differences.push(`${label}: unexpected ${name}`);
+  }
+  for (const name of allowed) differences.push(`${label}: missing ${name}`);
+}
+const tags = "os arch agents type gpu role";
+const work = "title prompt repo base_ref required_tags priority weight idle_timeout";
+const job = `id ${work} target_pr target_branch`;
+const comment = "id job_id author text created_at";
+const grant = models.acquired.properties.leases.items;
+const resume = grant.properties.resume;
+fields("registration", models.socketQuery, "version tags capacity");
+fields("lease_acquire", models.leaseAcquire, "tags capacity slots execution_ids");
+fields("worker tags", models.leaseAcquire.properties.tags, tags);
+fields("claim response", models.acquired, "lease_ttl notify_interval leases");
+fields("grant", grant, "lease_id execution_id expires_at job resume publishing");
+fields("grant.job", grant.properties.job, job);
+fields("required tags", grant.properties.job.properties.required_tags, tags);
+fields("grant.publishing", grant.properties.publishing, "execution_id publication branch commit pr");
+fields("grant.resume", resume, "reply question agent_session_id execution_id");
+fields("grant.resume.reply", resume.properties.reply, "id text");
+fields("grant.resume.question", resume.properties.question, "id text branch commit execution_id");
+fields("lease_renew response", models.renewed, "expires_at cancelling");
+fields("report response", models.accepted, "cancelling");
+fields("refusal", models.refused, "refusal");
+deepStrictEqual(
+  new Set(REFUSAL),
+  new Set(["stale_lease", "lease_expired", "not_connected", "bad_terminal", "no_such_execution", "bad_request"]),
+);
+fields("job_started", models.jobStarted, "agent agent_session_id workspace");
+fields("workspace", models.jobStarted.properties.workspace, "driver path branch repoPath baseSha baseRef");
+fields("job_publishing", models.jobPublishing, "");
+fields("branch_pushed", models.branchPushed, "branch commit");
+fields("job_published", models.jobPublished, "branch commit pr");
+deepStrictEqual(
+  new Set(models.jobFinished.anyOf.map((o) => o.properties.reason.const)),
+  new Set(["completed", "failed", "cancelled", "input_required"]),
+);
+for (const outcome of models.jobFinished.anyOf) {
+  const reason = outcome.properties.reason.const;
+  const extra = reason === "completed" ? "pr commit" : reason === "input_required" ? "pr question" : "";
+  fields(`job_finished.${reason}`, outcome, `agent job reason summary usage agent_session_id ${extra}`);
+}
+for (const request of models.createJob.anyOf) {
+  fields("create job", request, `key ${work} ${"target_pr" in request.properties ? "target_pr" : "target_branch"}`);
+}
+fields("create response", models.createdJob, "id");
+fields("reply", models.replyCall, "text key");
+fields("resume", models.resumeCall, "key");
+fields("reply response", models.createdReply, "id");
+fields("job detail", models.jobDetail, "job executions");
+fields("job", models.jobDetail.properties.job, `${job} key reply_id status created_at`);
+fields("job list", models.jobList, "jobs next");
+const queries = new Map(Object.entries<object>(models));
+for (const name of ["jobQuery", "questionQuery", "commentQuery", "workerQuery", "listQuery"]) {
+  const schema = queries.get(name);
+  if (!schema) {
+    if (name !== "listQuery") differences.push(`missing ${name}`);
+    continue;
+  }
+  ok("properties" in schema && schema.properties !== null && typeof schema.properties === "object", name);
+  fields(name, { properties: schema.properties }, "after limit");
+}
+fields("questions", models.questionList, "questions next");
+fields("question comment", models.questionList.properties.questions.items, comment);
+fields("comments", models.commentList, "comments next");
+fields("comment", models.commentList.properties.comments.items, comment);
+fields("workers", models.workerList, "workers next");
+fields("worker", models.workerList.properties.workers.items, "id host active version tags capacity jobs");
+if (differences.length) throw new Error(`v0 API contract differs from §§5.2, 5.4 and 5.15:\n${differences.join("\n")}`);
+console.log("PASS v0 API field contracts");

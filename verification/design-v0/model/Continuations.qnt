@@ -1,6 +1,6 @@
 module Continuations {
   import Protocol as A from "./Protocol"
-  import Joined(openedForQuestion = true, question = { origin: 3, session: 151, harness: 7, branch: 8,
+  import Joined(question = { origin: 3, session: 151, harness: 7, branch: 8,
     commitId: 42, reason: A::InputRequired, body: 100, questionId: 1, pr: 1 }, reply = 4, answerText = 7, period = 300,
     duration = 10, peer = 11, worker = 2, other = 1, limit = 2, branchTip = 55).* from "./Joined"
   run coalesceTest = init.then(open).then(claim).then(notify).expect(coalescing and coherent)

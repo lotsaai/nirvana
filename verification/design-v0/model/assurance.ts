@@ -60,6 +60,7 @@ if (process.argv[2] !== "hygiene") {
     "active-refusal",
     "acquisition",
     "early-finish",
+    "worker-capacity",
   ]);
   const rows = read("../evidence/findings.md").split("## Blocking decisions\n")[1]?.trim().split("\n").slice(2);
   ok(rows?.length, "missing decision register");

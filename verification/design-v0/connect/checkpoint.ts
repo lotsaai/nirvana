@@ -23,20 +23,17 @@ export async function checkpointFiles(bytes: Uint8Array) {
   };
 }
 
-export async function checkTranscript(response: Response, expected: Transcript) {
-  const text = Bun.zstdDecompressSync(new Uint8Array(await response.arrayBuffer())).toString("utf8");
-  const actual = new Map<string, string[]>();
-  let current: string[] | undefined;
-  for (const line of text.split(/(?<=\n)/u)) {
-    if (line.startsWith('{"nirvana_file":')) {
-      const header: { nirvana_file: string } = JSON.parse(line);
-      ok(!actual.has(header.nirvana_file), "duplicate transcript file");
-      current = [];
-      actual.set(header.nirvana_file, current);
-    } else {
-      ok(current, "missing transcript filename");
-      current.push(line);
-    }
+export async function checkLocalArchive(bytes: Uint8Array, task: string, execution: string) {
+  const files = await checkpointFiles(bytes);
+  deepStrictEqual(files.transcript, { "0_session.jsonl": `${JSON.stringify({ task, reply: "", steer: "" })}\n` });
+  if (task === "takeover-small") {
+    ok(files.diff, "§5.2 a temporary Git error cannot authorize diff omission");
+    ok((await files.diff.text()).includes(execution), "missing work in a small diff");
   }
-  deepStrictEqual(Object.fromEntries([...actual].map(([name, lines]) => [name, lines.join("")])), expected);
+}
+
+export async function storedCheckpoint(url: string, execution: string) {
+  const response = await fetch(`${url}/fixture-checkpoint/${execution}`);
+  ok(response.status === 200, `missing stored checkpoint for ${execution}`);
+  return checkpointFiles(new Uint8Array(await response.arrayBuffer()));
 }

@@ -3,7 +3,7 @@ import { treaty } from "@elysiajs/eden";
 import type { App } from "../../../packages/nirvanad/src/worker.ts";
 import type { AgentSessionId, CommitId, Grant, Model, QuestionId, Result } from "../../../packages/nirvanad/src/features/contract";
 import { checkpointBytes } from "./checkpoint.ts";
-import { brand } from "./helpers.ts";
+import { brand, must } from "./helpers.ts";
 import { idSequence } from "./runtime.ts";
 
 declare const WebSocket: new (url: string, options: Bun.WebSocketOptions) => WebSocket;
@@ -102,6 +102,39 @@ export async function register(url: string, connections: WebSocket[]) {
   const worker = await addWorker(url, connections);
   await worker.open("current");
   return worker;
+}
+
+export async function agentChoice(url: string, connections: WebSocket[], agents: string[]) {
+  const claude = await addWorker(url, connections, "claude");
+  const pi = await addWorker(url, connections, "pi");
+  const claudeTags = { ...tags, agents: ["claude"] };
+  const piTags = { ...tags, agents: ["pi"] };
+  await claude.open("current", 1, claudeTags);
+  await pi.open("current", 1, piTags);
+  const { id } = take(await pi.admin.jobs.post({ ...spec, required_tags: { agents } }));
+  for (const [worker, offered] of [
+    [claude, claudeTags],
+    [pi, piTags],
+  ] as const) {
+    if (agents.includes(offered.agents[0] ?? "")) continue;
+    deepStrictEqual(take(await worker.api.leases.post({ ...bid, tags: offered })).leases, [], "unaccepted agent claimed the job");
+  }
+  const both = await register(url, connections);
+  const [grant] = take(await both.api.leases.post(bid)).leases;
+  ok(grant && grant.job.id === id);
+  const start = (agent: string) =>
+    both.api.executions({ execution_id: grant.execution_id })["agent-session"].put(
+      {
+        agent,
+        agent_session_id: session,
+        workspace: { driver: "jj", path: "/w", branch: "b", repoPath: "/m", baseSha: base, baseRef: "main" },
+      },
+      { headers: { "lease-id": grant.lease_id } },
+    );
+  for (const agent of tags.agents) {
+    if (!agents.includes(agent)) refused(await start(agent), "bad_request", "unaccepted job_started");
+  }
+  take(await start(must(agents[0], "selected agent")));
 }
 
 export async function tick(url: string, seconds = 1) {
@@ -287,8 +320,8 @@ async function publishing(url: string, connections: WebSocket[], targetPr?: stri
   );
   take(await route.publishing.put({}, { headers }));
   const endpoint = `${url}/executions/${grant.execution_id}`;
+  const body = await checkpointBytes({ "session.jsonl": "{}\n" }, base);
   async function checkpoint() {
-    const body = await checkpointBytes({ "session.jsonl": "{}\n" }, base);
     equal(
       (await fetch(`${endpoint}/checkpoint`, { method: "PUT", headers: { ...headers, authorization: `Bearer ${token}` }, body })).status,
       200,
@@ -322,6 +355,166 @@ async function publishing(url: string, connections: WebSocket[], targetPr?: stri
     finish: (outcome: Result = result) => route.result.put(outcome, { headers }),
     result,
   };
+}
+
+export async function adminArchiveAccess(url: string, connections: WebSocket[]) {
+  const { id, grant, checkpoint } = await publishing(url, connections);
+  await checkpoint();
+  const stored = await fetch(`${url}/fixture-checkpoint/${grant.execution_id}`);
+  equal(stored.status, 200, "access test needs a stored checkpoint");
+  await stored.body?.cancel();
+  for (const path of [
+    `jobs/${id}/transcript`,
+    `executions/${grant.execution_id}/transcript`,
+    `executions/${grant.execution_id}/checkpoint`,
+  ]) {
+    const response = await fetch(`${url}/${path}`, { headers: { authorization: "Bearer replay" }, redirect: "manual" });
+    await response.body?.cancel();
+    ok([401, 403, 404].includes(response.status), `admin read ${path}: HTTP ${response.status}`);
+  }
+}
+
+export async function invalidKeys(url: string, sockets: WebSocket[]) {
+  const job = await publishing(url, sockets);
+  await job.checkpoint();
+  const { agent, agent_session_id, usage } = job.result;
+  take(
+    await job.finish({
+      job: job.id,
+      agent,
+      agent_session_id,
+      usage,
+      reason: "input_required",
+      summary: "continue?",
+      question: { id: brand<QuestionId>("q"), text: "continue?", execution_id: job.grant.execution_id, commit: base },
+    }),
+  );
+  const { admin } = job;
+  const comments = admin.jobs({ id: job.id }).comments;
+  const create = await admin.jobs.post({ ...spec, key: "bad-create" });
+  const reply = await comments.post({ text: "yes", key: "bad-reply" });
+  const child = reply.data ?? take(await comments.post({ text: "yes" }));
+  const replyId = must(take(await admin.jobs({ id: child.id }).get()).job.reply_id, "reply id");
+  equal(take(await admin.jobs({ id: child.id }).patch({ status: "cancelled" })).status, "cancelled");
+  const resume = await admin.comments({ id: replyId }).jobs.post({ key: "bad-resume" });
+  const failures = [];
+  for (const [call, response] of [
+    ["create", create],
+    ["reply", reply],
+    ["resume", resume],
+  ] as const) {
+    if (response.status < 400 || response.status >= 500) failures.push(`${call}: HTTP ${response.status}`);
+  }
+  deepStrictEqual(failures, [], "§5.4 invalid request keys");
+  deepStrictEqual(
+    take(await admin.jobs.get()).jobs.map((entry) => entry.id),
+    [job.id, child.id],
+  );
+}
+
+export async function invalidPages(url: string) {
+  const { id } = take(await client(url, "replay").jobs.post(spec));
+  const failures = [];
+  const headers = { authorization: "Bearer replay" };
+  for (const path of ["jobs", "questions", `jobs/${id}/comments`, "workers"]) {
+    const endpoint = `${url}/${path}`;
+    const baseline = await fetch(endpoint, { headers });
+    await baseline.body?.cancel();
+    equal(baseline.status, 200, path);
+    for (const query of ["limit=0", "limit=-1", "limit=1.5", "after=not-a-uuid", "after=11111111-2222-4333-8444-555555555555"]) {
+      const response = await fetch(`${endpoint}?${query}`, { headers });
+      await response.body?.cancel();
+      if (response.status < 400 || response.status >= 500) failures.push(`${path}?${query}: HTTP ${response.status}`);
+    }
+  }
+  deepStrictEqual(failures, [], "§5.4 invalid list parameters");
+}
+
+type ListName = "jobs" | "workers" | "questions" | "comments";
+
+async function pages<K extends ListName>(url: string, name: K, ids: string[]) {
+  ids.forEach(idSequence());
+  const page = async (start: number, limit?: number) => {
+    const target = new URL(`${url}/${name}`);
+    if (start) target.searchParams.set("after", must(ids[start - 1], "page cursor"));
+    if (limit !== undefined) target.searchParams.set("limit", String(limit));
+    const response = await fetch(target, { headers: { authorization: "Bearer replay" } });
+    equal(response.status, 200, target.pathname + target.search);
+    const body: Record<K, { id: string }[]> & { next: string | null } = await response.json();
+    const end = start + (limit ?? 50);
+    deepStrictEqual(
+      body[name].map((row) => row.id),
+      ids.slice(start, end),
+      `${name} page ${target.search}`,
+    );
+    equal(body.next, end < ids.length ? ids[end - 1] : null, `${name} next ${target.search}`);
+  };
+  await page(0);
+  await page(0, 1);
+  await page(1);
+  if (ids.length > 1) {
+    await page(ids.length - 1, 1);
+    await page(ids.length);
+  }
+}
+
+export async function listPages(url: string, name: "jobs" | "workers") {
+  const admin = client(url, "replay");
+  const ids: string[] = [];
+  for (let i = 0; i < 51; i++) {
+    ids.push(name === "jobs" ? take(await admin.jobs.post(spec)).id : take(await admin.workers.post({ host: `host-${i}` })).id);
+  }
+  await pages(url, name, ids);
+}
+
+export async function questionPages(url: string, sockets: WebSocket[]) {
+  const admin = client(url, "replay");
+  const questions = [];
+  for (const text of ["first?", "second?"]) {
+    const job = await publishing(url, sockets);
+    await job.checkpoint();
+    const { agent, agent_session_id, usage } = job.result;
+    take(
+      await job.finish({
+        job: job.id,
+        agent,
+        agent_session_id,
+        usage,
+        reason: "input_required",
+        summary: text,
+        question: { id: brand<QuestionId>(text), text, execution_id: job.grant.execution_id, commit: base },
+      }),
+    );
+    const [question] = take(await admin.jobs({ id: job.id }).comments.get()).comments;
+    ok(question && question.text === text);
+    questions.push(question);
+  }
+  await pages(
+    url,
+    "questions",
+    questions.map((q) => q.id),
+  );
+  const [first, second] = questions;
+  ok(first && second);
+  const reply = take(await admin.jobs({ id: first.job_id }).comments.post({ text: "yes" }));
+  const replyId = take(await admin.jobs({ id: reply.id }).get()).job.reply_id;
+  ok(replyId);
+  await pages(`${url}/jobs/${first.job_id}`, "comments", [first.id, replyId]);
+  await pages(url, "questions", [second.id]);
+}
+
+export async function checkpointReplay(url: string, sockets: WebSocket[]) {
+  const job = await publishing(url, sockets);
+  await job.checkpoint();
+  const read = async () => take(await job.admin.jobs({ id: job.id }).get());
+  const first = (await read()).executions[0];
+  ok(first);
+  await tick(url);
+  await job.checkpoint();
+  const repeated = (await read()).executions[0];
+  ok(repeated);
+  equal(repeated.lease.expires_at, first.lease.expires_at + 1000, "checkpoint replay must renew the lease");
+  deepStrictEqual({ ...repeated, lease: first.lease }, first, "§5.4 repeated checkpoint had effects beyond renewal");
 }
 
 async function badTerminal(response: Response, label: string) {
@@ -398,7 +591,14 @@ export async function missingPush(url: string, sockets: WebSocket[], question: b
         question: { id: brand<QuestionId>("q"), text: "continue?", execution_id: job.grant.execution_id, branch: proof.branch, commit },
       })
     : job.finish();
-  refused(await finish, "bad_terminal", "finish without branch_pushed");
+  const response = await finish;
+  if (response.status === 200) {
+    const accepted = take(await job.admin.jobs({ id: job.id }).get());
+    equal(accepted.job.status, question ? "input_required" : "completed", "finish accepted without settlement");
+    equal(accepted.executions[0]?.lease.release_reason, "finished", "finish accepted without release");
+    if (!question) deepStrictEqual(accepted.executions[0]?.result, job.result, "accepted result was replaced");
+  }
+  refused(response, "bad_terminal", "finish without branch_pushed");
   const state = take(await job.admin.jobs({ id: job.id }).get());
   equal(state.job.status, "publishing");
   equal(state.executions[0]?.result, null);
@@ -446,6 +646,10 @@ export async function reportConflicts(url: string, sockets: WebSocket[], mode: "
     take(await route["agent-session"].put(started, { headers }));
     for (const patch of [...changed, { workspace: { ...workspace, path: "/other", baseSha: commit } }]) {
       refused(await route["agent-session"].put({ ...started, ...patch }, { headers }), "bad_request", "conflicting job_started");
+      const [recorded] = take(await admin.jobs({ id }).get()).executions;
+      equal(recorded?.agent, started.agent);
+      equal(recorded?.agent_session_id, session);
+      deepStrictEqual(recorded?.workspace, workspace);
     }
   } else {
     if (mode === "cancelled") equal(take(await admin.jobs({ id }).patch({ status: "cancelled" })).status, "cancelling");
@@ -540,7 +744,8 @@ export async function replyPR(url: string, sockets: WebSocket[]) {
   const source = admin.jobs({ id: job.id });
   const before = take(await source.comments.get()).comments;
   const blocker = take(await admin.jobs.post(target));
-  const reply = () => source.comments.post({ text: "continue", key: "answer" });
+  const answer = { text: "continue", key: crypto.randomUUID() };
+  const reply = () => source.comments.post(answer);
   conflict(await reply(), blocker.id, "refused reply names competing job");
   deepStrictEqual(take(await source.comments.get()).comments, before, "refused reply must roll back its comment");
   equal(take(await admin.questions.get()).questions[0]?.job_id, job.id);
@@ -549,17 +754,23 @@ export async function replyPR(url: string, sockets: WebSocket[]) {
   const socket = await watcher.open("continuation");
   await tick(url, 5);
   const child = take(await reply());
-  ok(child.reply_id);
+  const replyId = take(await admin.jobs({ id: child.id }).get()).job.reply_id;
+  ok(replyId);
   deepStrictEqual(await socket.frames(), ["job_available"], "reply notification");
   equal(take(await admin.jobs({ id: child.id }).get()).job.target_pr, proof.pr);
   conflict(await admin.jobs.post(target), child.id, "reply reserves the PR");
   equal(take(await admin.jobs({ id: child.id }).patch({ status: "cancelled" })).status, "cancelled");
   await tick(url, 5);
   deepStrictEqual(await socket.frames(), []);
-  const again = take(await admin.comments({ id: child.reply_id }).jobs.post({}));
+  const again = take(await admin.comments({ id: replyId }).jobs.post({}));
   deepStrictEqual(await socket.frames(), ["job_available"], "resume-again notification");
   equal(take(await admin.jobs({ id: again.id }).get()).job.target_pr, proof.pr);
   conflict(await admin.jobs.post(target), again.id, "resumed job reserves the PR");
+  const claim = take(await watcher.api.leases.post(bid));
+  const [grant] = claim.leases;
+  ok(grant && grant.job.id === again.id && grant.resume);
+  deepStrictEqual(Object.keys(claim).sort(), ["lease_ttl", "leases", "notify_interval"], "§5.4 lease_acquire response");
+  deepStrictEqual(Object.keys(grant).sort(), ["execution_id", "expires_at", "job", "lease_id", "resume"], "§5.4 reply grant fields");
 }
 
 export async function openPR(url: string, sockets: WebSocket[]) {
@@ -567,10 +778,10 @@ export async function openPR(url: string, sockets: WebSocket[]) {
   await job.checkpoint();
   equal((await job.push()).status, 200, "record push before opening PR");
   equal((await job.publish()).status, 200, "register opened PR");
-  const target = { ...spec, target_pr: proof.pr, key: "target-opened-pr" };
+  const target = { ...spec, target_pr: proof.pr, key: crypto.randomUUID() };
   conflict(await job.admin.jobs.post(target), job.id, "publication must occupy its PR before settlement");
   equal(take(await job.admin.jobs({ id: job.id }).get()).job.status, "publishing");
   take(await job.finish());
   const created = take(await job.admin.jobs.post(target));
-  ok(created.created && created.id > job.id, "settlement releases the opened PR");
+  ok(created.id > job.id, "settlement releases the opened PR");
 }

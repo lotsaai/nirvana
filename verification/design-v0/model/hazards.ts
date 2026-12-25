@@ -70,6 +70,8 @@ const suites = [
         'responsive: false, confirmed: false, pending: false, wire: "idle"',
       ],
       ["workerPushTest", "writer: w.worker", "writer: 0"],
+      ["mergeResetTest", 'stage: "built", attempts: 0, checkpoint: false', 'stage: "built", checkpoint: false'],
+      ["publicationRetriesTest", "retry == (w.attempts < 3)", "retry == (w.attempts < 4)"],
       [
         "pushReportOrderTest",
         'else if (w.stage == "pr" and w.changed and not(w.pushAck)) Pushed',
@@ -106,6 +108,7 @@ const suites = [
       ["singleReplyTest", "m == Reply and s.replies != 0", "false"],
       ["narrowTest", "childAgents: Set(q.harness)", "childAgents: Set(q.harness,2)"],
       ["atomicLinkTest", "link: rid", "link: 0"],
+      ["requestScopeTest", "original.text == text", "true"],
     ],
   ],
   [
@@ -114,6 +117,7 @@ const suites = [
     [
       ["exclusiveTest", "p != 0 and not(absent(s.slots,p))", "false"],
       ["keyPriorityTest", "k != 0 and s.lookup.keys().contains(k)", "k != 0 and s.lookup.keys().contains(k) and absent(s.slots,p)"],
+      ["changedTargetTest", "original.target == p", "true"],
     ],
   ],
   [

@@ -5,7 +5,9 @@
 module Registry {
   const targets: Set[int]
   const supplied: Set[int]
-  type Index = { slots: int -> int, lookup: int -> int, last: int, claimed: Set[int] }
+  // Nonzero keys are opaque. This projection observes the original target, not the PR opened later.
+  type Creation = { id: int, target: int }
+  type Index = { slots: int -> int, lookup: int -> Creation, last: int, claimed: Set[int] }
   type Result = { code: str, id: int }
   var index: Index
   var prev: Index
@@ -17,7 +19,10 @@ module Registry {
   pure def response(c: str,i: int): Result = { code: c, id: i }
   pure def absent(m: int -> int,p: int): bool = m.keys().forall(j => m.get(j) != p)
   pure def lookup(s: Index,p: int,k: int): Result =
-    if (k != 0 and s.lookup.keys().contains(k)) response("repeat",s.lookup.get(k))
+    if (k != 0 and s.lookup.keys().contains(k)) {
+      val original = s.lookup.get(k)
+      if (original.target == p) response("repeat",original.id) else response("refused",0)
+    }
     else if (p != 0 and not(absent(s.slots,p)))
       response("busy",s.slots.keys().filter(j => s.slots.get(j) == p).fold(0,(_,j) => j))
     else response("created",s.last+1)
@@ -25,7 +30,7 @@ module Registry {
     val a = lookup(s,p,k)
     if (a.code == "created") {
       ...s, slots: s.slots.put(a.id,p), last: a.id,
-      lookup: if (k == 0) s.lookup else s.lookup.put(k,a.id)
+      lookup: if (k == 0) s.lookup else s.lookup.put(k,{ id: a.id, target: p })
     } else s
   }
   action init = all {
@@ -41,7 +46,7 @@ module Registry {
     index' = { ...index, slots: index.slots.put(i,0),
       claimed: index.claimed.union(Set(i)),
       lookup: if (deleted)
-        index.lookup.keys().filter(k => index.lookup.get(k) != i).mapBy(k => index.lookup.get(k))
+        index.lookup.keys().filter(k => index.lookup.get(k).id != i).mapBy(k => index.lookup.get(k))
         else index.lookup },
     prev' = index, delivered' = true, askedKey' = 0, askedPR' = 0, answer' = response("ended",i)
   }
@@ -71,7 +76,9 @@ module Registry {
   invariant singlePR = index.slots.keys().forall(i => index.slots.keys().forall(j =>
     (index.slots.get(i) != 0 and index.slots.get(i) == index.slots.get(j)) implies i == j))
   invariant keyFirst = (askedKey != 0 and prev.lookup.keys().contains(askedKey)) implies
-    (index == prev and answer.id == prev.lookup.get(askedKey) and answer.code == "repeat")
+    (index == prev and
+      (prev.lookup.get(askedKey).target == askedPR implies answer == response("repeat",prev.lookup.get(askedKey).id)) and
+      (prev.lookup.get(askedKey).target != askedPR implies answer == response("refused",0)))
   invariant namesConflict = (answer.code == "busy") implies
     (index == prev and index.slots.get(answer.id) == askedPR and askedPR != 0)
   invariant freshOrder = (answer.code == "created") implies

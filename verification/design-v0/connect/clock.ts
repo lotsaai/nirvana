@@ -48,6 +48,12 @@ export class ControlObject extends Control {
 export default {
   async fetch(request: Request) {
     const path = new URL(request.url).pathname;
+    const fixture = /^\/fixture-checkpoint\/([0-9a-f-]+)$/u.exec(path)?.[1];
+    if (fixture) {
+      const stored = await env.TRANSCRIPTS.get(fixture);
+      if (!stored) return new Response(null, { status: 404 });
+      return new Response(await stored.arrayBuffer());
+    }
     if (path === "/checkpoints" && request.method === "GET") {
       const page = await env.TRANSCRIPTS.list();
       if (page.truncated) throw new Error("Replay exceeded checkpoint list limit");

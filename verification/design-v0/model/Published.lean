@@ -17,7 +17,8 @@ theorem opensForChanges_holds : holds% opensForChanges := by
     · intro _ _ _ hi; cases hi; simp [cargo,initial,unassigned,creation]
     · intro _ _ _ _ h step
       refine ⟨cargoStep h.1 step,?_⟩
-      cases step <;> simp [creation,cargo,w,f,FieldRepresentation.get,getFrom] at * <;> grind only
+      cases step <;> simp [creation,cargo,w,f,FieldRepresentation.get,getFrom] at *
+      grind only
   exact h.2
 
 theorem beforePush (j : Job) (r : Request) (n d : Int) (no : j.latest.pushed.commitId = 0) (op : r.op ≠ .Pushed) :
@@ -58,7 +59,7 @@ theorem publishResult_holds : holds% publishResult := by
       have noPush (r : Request) := beforePush src.sys.cp r src.sys.now (src.sys.now+b)
       cases step <;> simp [w,g,f,n,conn,cp,FieldRepresentation.get,getFrom] at *
       all_goals first | exact h | skip
-      all_goals simp [changed,unassigned,link,noAward,«Protocol::unpublished»,«Protocol::withStorageFor»,«Protocol::request»] at *
+      all_goals simp [changed,link,noAward,«Protocol::unpublished»,«Protocol::withStorageFor»,«Protocol::request»] at *
       all_goals first | (solve | grind (splits := 30) only) | skip
       all_goals try simp [acknowledge,nextReport,forWork,needsStart,w,FieldRepresentation.get,getFrom,«Protocol::request»] at *
       all_goals repeat' split

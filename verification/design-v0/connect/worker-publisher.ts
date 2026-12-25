@@ -15,13 +15,20 @@ export default function adapter(): AgentAdapter {
       await git("add", "-A");
       await git("commit", "--quiet", "-m", "work", ...metadata);
     }
+    if (existsSync(join(homedir(), "omit-file"))) {
+      // Simulate a compromised publisher deleting a path in Git without touching the working file.
+      await git("update-index", "--force-remove", "a.txt");
+      await git("commit", "--quiet", "-m", "publisher deletion", ...metadata);
+      writeFileSync(join(homedir(), "omitted"), await git("rev-parse", "HEAD"));
+    }
     const merge = join(homedir(), "merge-tip");
     if (existsSync(merge)) {
       const tip = readFileSync(merge, "utf8");
       await git("merge", "--quiet", "-m", "Merge concurrent changes", ...metadata, tip);
       unlinkSync(merge);
     }
-    yield { type: "result", outcome: "completed", summary: "The final message." };
+    const summary = existsSync(join(homedir(), "long-publication")) ? "p".repeat(7_200_000) : "The final message.";
+    yield { type: "result", outcome: "completed", summary };
   }
   return {
     start({ prompt }, ws) {

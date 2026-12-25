@@ -1,4 +1,4 @@
-import { env } from "cloudflare:workers";
+import { Buffer } from "node:buffer";
 import { REQUEST_BODY_LIMIT } from "./worker-limit.ts";
 import clock from "./clock.ts";
 export { ControlObject } from "./clock.ts";
@@ -29,12 +29,6 @@ const workers = new Map<string, string>();
 export default {
   async fetch(request: Request) {
     const path = new URL(request.url).pathname;
-    const fixture = /^\/fixture-checkpoint\/([0-9a-f-]+)$/u.exec(path)?.[1];
-    if (fixture) {
-      const stored = await env.TRANSCRIPTS.get(fixture);
-      if (!stored) return new Response(null, { status: 404 });
-      return new Response(await stored.arrayBuffer());
-    }
     if (path === "/events") return Response.json(events);
     if (path === "/fault") {
       const fault: Fault = await request.json();
@@ -68,7 +62,9 @@ export default {
       return unavailable();
     }
     if (method === "PUT" && path.endsWith("/checkpoint")) {
-      call.uploaded = (await request.clone().arrayBuffer()).byteLength;
+      const bytes = await request.clone().arrayBuffer();
+      call.uploaded = bytes.byteLength;
+      if (worker.startsWith("local-") && bytes.byteLength <= REQUEST_BODY_LIMIT) call.body = Buffer.from(bytes).toString("base64");
       if (call.uploaded > REQUEST_BODY_LIMIT) return answer(new Response(null, { status: 413 }));
     }
     if (fault?.mode === "delay-ack") {

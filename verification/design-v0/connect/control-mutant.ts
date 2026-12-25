@@ -46,11 +46,11 @@ export class ControlObject extends Control {
     }
   }
 
-  override jobFinished(...[worker, held, result]: Parameters<Control["jobFinished"]>) {
+  override async jobFinished(...[worker, held, result]: Parameters<Control["jobFinished"]>) {
     if (mutation === "publication-verification" && result.reason === "completed" && result.commit !== undefined) {
       // Apply the no-push settlement path to an unverified pushed commit.
       const { commit: _commit, pr: _pr, ...withoutCommit } = result;
-      const reply = super.jobFinished(worker, held, withoutCommit);
+      const reply = await super.jobFinished(worker, held, withoutCommit);
       if (!("refusal" in reply)) {
         this.ctx.storage.sql.exec("UPDATE executions SET result = ? WHERE id = ?", JSON.stringify(result), held.execution_id);
       }
@@ -61,7 +61,7 @@ export class ControlObject extends Control {
       const now = Date.now;
       Date.now = () => now() - 1;
       try {
-        return super.jobFinished(worker, held, result);
+        return await super.jobFinished(worker, held, result);
       } finally {
         Date.now = now;
       }
@@ -99,7 +99,7 @@ export class ControlObject extends Control {
 
   override createJob(request: Parameters<Control["createJob"]>[0]) {
     const original = super.createJob(request);
-    if (mutation === "notify-throttle" && "created" in original && original.created && ++this.creations === 2) {
+    if (mutation === "notify-throttle" && "id" in original && ++this.creations === 2) {
       for (const socket of this.ctx.getWebSockets()) socket.send("job_available");
     }
     if (mutation !== "pr-exclusivity" || !("job_id" in original) || !original.job_id) return original;

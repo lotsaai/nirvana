@@ -4,6 +4,9 @@ import { join } from "node:path";
 import type { AgentSessionId, CommitId, Grant, JobId, QuestionId, WorkerTags } from "../../../packages/nirvanad/src/features/contract";
 import {
   acquisition,
+  adminArchiveAccess,
+  agentChoice,
+  checkpointReplay,
   foreignClaim,
   reportConflicts,
   queueNotifications,
@@ -14,7 +17,11 @@ import {
   connection,
   disconnectedClaim,
   notifications,
+  invalidKeys,
+  invalidPages,
   inventedPR,
+  listPages,
+  questionPages,
   missingPush,
   openPR,
   register,
@@ -98,27 +105,44 @@ async function fleet(url: string, dir: string, connections: WebSocket[], role: N
   }
 }
 
+function refusedReuse(status: number) {
+  ok(status >= 400 && status < 500 && status !== 419 && status !== 429, `request UUID reused: HTTP ${status}`);
+}
+
+async function requestIdentity(url: string) {
+  const admin = client(url, "replay");
+  const request = { ...spec, key: crypto.randomUUID() };
+  const first = take(await admin.jobs.post(request));
+  equal(take(await admin.jobs.post(request)).id, first.id);
+  equal(take(await admin.jobs.post(request)).id, first.id);
+  refusedReuse((await admin.jobs.post({ ...request, title: "a different job" })).status);
+  deepStrictEqual(
+    take(await admin.jobs.get()).jobs.map((job) => job.id),
+    [first.id],
+  );
+}
+
 async function registry(url: string) {
   const admin = client(url, "replay");
   const target_pr = "https://example.org/a/pull/1";
-  const job = { ...spec, target_pr, key: "first" };
+  const job = { ...spec, target_pr, key: crypto.randomUUID() };
   const first = take(await admin.jobs.post(job));
-  deepStrictEqual(take(await admin.jobs.post({ ...job, title: "retry" })), { id: first.id, created: false });
-  conflict(await admin.jobs.post({ ...job, key: "second" }), first.id, "target PR exclusivity");
+  equal(take(await admin.jobs.post(job)).id, first.id);
+  conflict(await admin.jobs.post({ ...job, key: crypto.randomUUID() }), first.id, "target PR exclusivity");
   equal((await admin.jobs({ id: first.id }).delete()).status, 204);
   const second = take(await admin.jobs.post(job));
-  ok(second.created && second.id > first.id);
+  ok(second.id > first.id);
   equal(take(await admin.jobs({ id: second.id }).patch({ status: "cancelled" })).status, "cancelled");
-  const third = take(await admin.jobs.post({ ...job, key: "second" }));
-  ok(third.created && third.id > second.id);
+  const third = take(await admin.jobs.post({ ...job, key: crypto.randomUUID() }));
+  ok(third.id > second.id);
   equal(take(await admin.jobs.post(job)).id, second.id);
   const a = take(await admin.jobs.post(spec));
   const b = take(await admin.jobs.post(spec));
   ok(a.id < b.id);
-  const listed = take(await admin.jobs.get({ query: { status: "queued" } })).jobs;
+  const listed = take(await admin.jobs.get()).jobs;
   deepStrictEqual(
     listed.map((j) => j.id),
-    [third.id, a.id, b.id],
+    [second.id, third.id, a.id, b.id],
     "jobs in UUID order",
   );
 }
@@ -187,11 +211,18 @@ async function dialogue(url: string, connections: WebSocket[], takeover = false)
     const [open] = take(await admin.questions.get()).questions;
     ok(open && open.job_id === job.id && open.text === prompt);
     issued(open.id);
-    const reply = take(await admin.jobs({ id: job.id }).comments.post({ text: "answer", key: prompt }));
-    ok(reply.reply_id);
-    issued(reply.reply_id);
+    const answer = { text: "answer", key: crypto.randomUUID() };
+    const commentsRoute = admin.jobs({ id: job.id }).comments;
+    const reply = take(await commentsRoute.post(answer));
+    const child = take(await admin.jobs({ id: reply.id }).get()).job;
+    const replyId = child.reply_id;
+    ok(replyId);
+    issued(replyId);
     issued(reply.id);
-    equal(take(await admin.jobs({ id: job.id }).comments.post({ text: "changed", key: prompt })).id, reply.id);
+    equal(take(await commentsRoute.post(answer)).id, reply.id);
+    equal(take(await commentsRoute.post(answer)).id, reply.id);
+    refusedReuse((await commentsRoute.post({ ...answer, text: "changed" })).status);
+    refusedReuse((await admin.jobs.post({ ...spec, key: answer.key })).status);
     equal((await admin.jobs({ id: job.id }).comments.post({ text: "second" })).status, 409);
     const comments = take(await admin.jobs({ id: job.id }).comments.get()).comments;
     deepStrictEqual(
@@ -202,8 +233,7 @@ async function dialogue(url: string, connections: WebSocket[], takeover = false)
       ],
     );
     equal(take(await admin.questions.get()).questions.length, 0);
-    const child = take(await admin.jobs({ id: reply.id }).get()).job;
-    equal(child.reply_id, reply.reply_id);
+    equal(comments[1]?.id, replyId);
     deepStrictEqual(child.required_tags.agents, ["pi"], "continuation agent restriction");
     const claude = await register(url, connections);
     deepStrictEqual(
@@ -239,19 +269,34 @@ async function dialogue(url: string, connections: WebSocket[], takeover = false)
           .executions({ execution_id: grant.execution_id })
           .result.put({ ...common, job: grant.job.id, reason: "failed", summary: "failed" }, { headers: { "lease-id": grant.lease_id } }),
       );
-      const again = take(await admin.comments({ id: reply.reply_id }).jobs.post({ key: "again" }));
+      const request = { key: crypto.randomUUID() };
+      const resume = admin.comments({ id: replyId }).jobs;
+      refusedReuse((await resume.post({ key: answer.key })).status);
+      const again = take(await resume.post(request));
+      equal(take(await resume.post(request)).id, again.id);
+      equal(take(await resume.post(request)).id, again.id);
       issued(again.id);
       equal((await claim(again.id)).resume?.execution_id, execution_id);
-      equal((await admin.comments({ id: reply.reply_id }).jobs.post({})).status, 409);
+      equal((await admin.comments({ id: replyId }).jobs.post({})).status, 409);
     }
   }
 }
 
 const scenarios = {
+  "explicit-claude": (url, _dir, sockets) => agentChoice(url, sockets, ["claude"]),
+  "explicit-pi": (url, _dir, sockets) => agentChoice(url, sockets, ["pi"]),
+  "either-agent": (url, _dir, sockets) => agentChoice(url, sockets, ["claude", "pi"]),
+  "admin-archive-access": (url, _dir, sockets) => adminArchiveAccess(url, sockets),
   neutral: (url, dir, sockets) => fleet(url, dir, sockets, "neutral"),
   heavy: (url, dir, sockets) => fleet(url, dir, sockets, "heavy"),
   light: (url, dir, sockets) => fleet(url, dir, sockets, "light"),
   registry,
+  "request-identity": requestIdentity,
+  "invalid-keys": (url, _dir, sockets) => invalidKeys(url, sockets),
+  "invalid-pages": invalidPages,
+  "job-pages": (url) => listPages(url, "jobs"),
+  "worker-pages": (url) => listPages(url, "workers"),
+  "question-and-comment-pages": (url, _dir, sockets) => questionPages(url, sockets),
   dialogue: (url, _dir, sockets) => dialogue(url, sockets),
   "continuation-takeover": (url, _dir, sockets) => dialogue(url, sockets, true),
   "missing-push-completed": (url, _dir, sockets) => missingPush(url, sockets, false),
@@ -263,6 +308,7 @@ const scenarios = {
   connection: (url, _dir, sockets) => connection(url, sockets),
   notifications: (url, _dir, sockets) => notifications(url, sockets),
   "publication-stages": (url, _dir, sockets) => stagedPublication(url, sockets),
+  "checkpoint-replay": (url, _dir, sockets) => checkpointReplay(url, sockets),
   "unverified-settlement": (url, _dir, sockets) => unverifiedSettlement(url, sockets),
   "foreign-claim": (url, _dir, sockets) => foreignClaim(url, sockets),
   "start-conflicts": (url, _dir, sockets) => reportConflicts(url, sockets, "start"),

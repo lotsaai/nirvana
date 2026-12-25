@@ -59,6 +59,15 @@ module SmallFleet {
   val multi = tx.msg.op == Claim and tx.targets.size() > 1
   val missed = multi and not(gotAnswer)
   val empty = tx.msg.op == Claim and reply == "empty"
+  run agentTagsTest = {
+    val claude = { ...offer(1,"neutral",4), tags: linux.put("agents",Set("claude")) }
+    val pi = { ...offer(2,"neutral",4), tags: linux.put("agents",Set("pi")) }
+    val onlyClaude = { ...spec(50,1), required: Map("agents" -> Set("claude")) }
+    val either = { ...spec(50,1), required: Map("agents" -> Set("claude","pi")) }
+    init.then(acquire(claude,0,true)).expect(tx.targets == Set(4) and prefixCheck and
+        matchTags(onlyClaude,claude) and not(matchTags(onlyClaude,pi)) and
+        matchTags(either,claude) and matchTags(either,pi))
+  }
   run releasedTest = init.then(acquire(offer(1,"neutral",1),0,true))
     .expect(watched and bid.slots == 1 and not(won) and tx.targets == Set())
     .then(acquire(offer(1,"neutral",1),0,true)).expect(watched and not(room) and not(won))

@@ -3,7 +3,6 @@
 module Joined {
   import Protocol as API from "./Protocol"
   const question: API::Publication
-  const openedForQuestion: bool
   const reply: int
   const answerText: int
   const period: int
@@ -21,7 +20,7 @@ module Joined {
   var attempt: T::Wire
   import Pipeline(lifetime = duration,idleLimit = limit,workerIds = Set(worker,other),
     target = { explicit: 0, baseBranch: 8, defaultBranch: 9, existing: question.pr != 0,
-               originalDraft: question.pr != 0, questionDraft: openedForQuestion, source: question.origin }) as P from "./Pipeline"
+               originalDraft: question.pr != 0, source: question.origin }) as P from "./Pipeline"
   pure val backoffs = 2
   var attached: bool
   action init = all { peer != reply+3, R::init, C::init, D::init, T::init, attempt' = T::empty, P::init, attached' = false }

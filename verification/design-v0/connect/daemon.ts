@@ -1,7 +1,9 @@
+import { Buffer } from "node:buffer";
 import { deepStrictEqual, equal, ok, rejects } from "node:assert/strict";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { git, makeUpstream, must, until } from "./helpers.ts";
+import { checkLocalArchive, checkpointFiles } from "./checkpoint.ts";
 import { withControl } from "./runtime.ts";
 import {
   cancellation,
@@ -12,7 +14,7 @@ import {
   staleDiscard,
   unansweredAcquisition,
 } from "./worker-lifecycle.ts";
-import { adminHeaders, fault, fixture, workerEntry, type Mutant } from "./worker-probe.ts";
+import { command, fault, fixture, workerEntry, type Mutant } from "./worker-probe.ts";
 import { archive, takeover, type Takeover } from "./worker-recovery.ts";
 import { checkpointStream, daemonTimers } from "./worker-timers.ts";
 
@@ -61,6 +63,22 @@ async function reconnect(url: string, dir: string) {
   }
 }
 
+async function agentSelection(url: string, dir: string, agent: "claude" | "pi") {
+  const f = await fixture(url, dir);
+  const w = await f.worker("selection");
+  w.config.tags = { ...w.config.tags, agents: ["claude", "pi"] };
+  try {
+    const id = await f.submit("slot-selection", { required_tags: { agents: [agent] } });
+    w.start();
+    const report = await until(async () => (await f.calls()).find((call) => call.path.endsWith("/agent-session")), "job_started");
+    equal(JSON.parse(report.body).agent, agent, "§5.7 selected agent");
+    const row = must((await f.state(id, "running")).executions[0], "started execution");
+    equal(row.agent, agent, "§5.7 recorded agent");
+  } finally {
+    await w.dispose();
+  }
+}
+
 async function workspace(url: string, dir: string, driver: "jj" | "worktree") {
   const f = await fixture(url, dir);
   const w = await f.worker(`driver-${driver}`, { fallback: driver === "worktree" });
@@ -74,6 +92,47 @@ async function workspace(url: string, dir: string, driver: "jj" | "worktree") {
     const tip = await f.tip();
     ok(tip);
     equal(await git(f.upstream.bare, "show", `${tip}:takeover.txt`), row.id);
+    equal(
+      await git(f.upstream.bare, "diff", "--no-renames", "--diff-filter=D", "--name-only", f.upstream.c2, tip),
+      "",
+      "publisher deleted a file",
+    );
+  } finally {
+    await w.dispose();
+  }
+}
+
+async function publisherDeletion(url: string, dir: string) {
+  const f = await fixture(url, dir);
+  const w = await f.worker("publisher-deletion");
+  const received = join(dir, "received");
+  writeFileSync(join(w.home, "omit-file"), "");
+  writeFileSync(join(f.upstream.bare, "hooks", "post-receive"), `#!/bin/sh\ncat >> '${received}'\n`, { mode: 0o700 });
+  try {
+    const id = await f.submit("takeover-deletion");
+    w.start();
+    await until(() => existsSync(join(w.home, "omitted")), "publisher made a commit omitting a.txt");
+    const status = await until(
+      async () => {
+        const { job } = await f.job(id);
+        return job.status === "completed" || job.status === "failed" ? job.status : undefined;
+      },
+      "settlement after publisher deletion",
+      16000,
+    );
+    const pushes = existsSync(received) ? readFileSync(received, "utf8").trim().split("\n") : [];
+    for (const push of pushes) {
+      const tip = must(push.split(" ")[1], "pushed commit");
+      equal(
+        await git(f.upstream.bare, "diff", "--no-renames", "--diff-filter=D", "--name-only", f.upstream.c2, tip),
+        "",
+        "worker pushed a publisher deletion",
+      );
+    }
+    if (status === "completed") {
+      ok(pushes.length, "job work was discarded");
+      await git(f.upstream.bare, "cat-file", "-e", `${await f.tip()}:takeover.txt`);
+    }
   } finally {
     await w.dispose();
   }
@@ -108,6 +167,7 @@ async function questionAndConflict(url: string, dir: string) {
     equal(matching.length, 1);
     const pr = must(matching[0], "published PR");
     equal(pr.base, "main");
+    if (result.reason === "completed") equal(result.summary, pr.body, "§5.10 result and PR must carry the same final message");
     equal(pr.draft, status === "input_required");
     const commit = result.reason === "input_required" ? result.question.commit : result.commit;
     equal(await git(f.upstream.bare, "rev-parse", `refs/heads/${pr.head}`), commit);
@@ -137,9 +197,7 @@ async function questionAndConflict(url: string, dir: string) {
       deepStrictEqual(JSON.parse(call.body), { branch: pr.head, commit });
     for (const call of calls.filter((c) => c.path.endsWith("/published")))
       deepStrictEqual(JSON.parse(call.body), { branch: pr.head, commit, pr: pr.url });
-    const transcript = await fetch(`${url}/jobs/${id}/transcript`, { headers: adminHeaders });
-    equal(transcript.status, 200);
-    await transcript.body?.cancel();
+    equal(await git(f.upstream.bare, "show", `${commit}:a.txt`), "2", "publisher removed unrelated work");
     return result;
   }
   try {
@@ -171,7 +229,7 @@ exit 1
     ok(response.data);
     const done = await verify(response.data.id, "completed");
     equal(done.pr, draft.pr);
-    equal(f.prs().find((pr) => pr.url === draft.pr)?.draft, false, "question draft must be ready");
+    equal(f.prs().find((pr) => pr.url === draft.pr)?.draft, false, "completed PR must be ready");
     equal(w.starts().filter((line) => line.startsWith("reply:resume:left:")).length, 1);
     const db = w.db();
     try {
@@ -250,7 +308,195 @@ async function targetPullRequests(url: string, dir: string) {
     equal(await git(repo, "rev-parse", `refs/heads/${draft.head}`), updated.commit);
     equal(await git(repo, "show", `${updated.commit}:pr-existing`), "pr-existing");
     equal(f.prs().length, 2);
-    equal(f.prs().find((pr) => pr.url === draft.url)?.draft, false, "a draft opened for a question must become ready");
+    equal(f.prs().find((pr) => pr.url === draft.url)?.draft, false, "completed target PR must be ready");
+    const followup = await f.submit("question", { target_pr: result.pr });
+    const pending = (await f.state(followup, "input_required")).executions[0]?.result;
+    ok(pending?.reason === "input_required" && pending.pr === result.pr);
+    equal(f.prs().find((pr) => pr.url === result.pr)?.draft, true, "target PR awaiting input must be a draft");
+  } finally {
+    await w.dispose();
+  }
+}
+
+async function localCheckpoint(url: string, dir: string, io: "diff" | "missing" | "read" | "driver") {
+  const f = await fixture(url, dir);
+  const w = await f.worker(`local-${io}`, { io });
+  const task = io === "diff" ? "takeover-small" : "failed-session";
+  try {
+    const id = await f.submit(task);
+    w.start();
+    const execution = await until(async () => (await f.job(id)).executions[0], "worker grant");
+    const prefix = `/executions/${execution.id}/`;
+    const upload = await until(
+      async () => {
+        const requests = (await f.calls()).filter((call) => call.path.startsWith(prefix));
+        const stored = requests.find((call) => archive(call.path) && call.status === 200);
+        if (!stored)
+          ok(
+            !requests.some(
+              (call) => call.path.endsWith("/result") || call.path.endsWith("/branch-pushed") || call.path.endsWith("/published"),
+            ),
+            "§5.14 publication or finish before checkpoint storage",
+          );
+        return stored;
+      },
+      "temporary local failure cleared; checkpoint uploaded",
+      30_000,
+    );
+    const response = await fetch(`${url}/fixture-checkpoint/${execution.id}`);
+    equal(response.status, 200);
+    await checkLocalArchive(new Uint8Array(await response.arrayBuffer()), task, execution.id);
+    const settled = await f.state(id, io === "diff" ? "completed" : "failed");
+    const requests = (await f.calls()).filter((call) => call.path.startsWith(prefix));
+    for (const call of requests) {
+      if (call.method === "PUT" && archive(call.path)) {
+        ok(call.body, "missing captured checkpoint request");
+        await checkLocalArchive(Buffer.from(call.body, "base64"), task, execution.id);
+      }
+    }
+    const finish = must(
+      requests.find((call) => call.path === `${prefix}result`),
+      "finish",
+    );
+    ok(upload.answeredAt !== undefined && upload.answeredAt <= finish.at, "§5.14 finish overtook checkpoint");
+    if (io !== "diff") equal(settled.executions[0]?.result?.summary, "harness error");
+    if (io === "driver") await until(() => !existsSync(w.workspace(execution.id)), "workspace removal");
+    const events = readFileSync(join(w.home, "io"), "utf8").trim().split("\n");
+    if (io === "driver") {
+      const destroyed = events.indexOf(`destroy ${execution.id}`);
+      ok(destroyed > 0 && events.slice(0, destroyed).includes(`checkpoint ${execution.id}`), "§5.13 destroy before driver checkpoint");
+    } else deepStrictEqual(events, [io, io, io, io], "fault did not reach the worker");
+  } finally {
+    await w.dispose();
+  }
+}
+
+async function largeMessage(url: string, dir: string, task: "large-result" | "large-question" | "large-failure") {
+  const f = await fixture(url, dir);
+  const w = await f.worker(task);
+  try {
+    const id = await f.submit(task);
+    if (task === "large-result") writeFileSync(join(w.home, "long-publication"), "");
+    w.start();
+    const execution = await until(async () => (await f.job(id)).executions.find((e) => e.result), task, 16000);
+    const result = must(execution.result, "stored result");
+    const question = task === "large-question";
+    const failed = task === "large-failure";
+    equal(result.reason, question ? "input_required" : failed ? "failed" : "completed", task);
+    const original = question ? "q".repeat(3_600_000) : "r".repeat(7_200_000);
+    if (result.reason === "input_required") ok(result.question.text === original, "question text changed");
+    ok(result.summary === (question || failed ? original : "p".repeat(7_200_000)), `${task}: summary changed`);
+    const response = await fetch(`${url}/fixture-checkpoint/${execution.id}`);
+    equal(response.status, 200);
+    const files = await checkpointFiles(new Uint8Array(await response.arrayBuffer()));
+    ok(files.result?.includes(original), `${task}: original agent message missing from checkpoint`);
+  } finally {
+    await w.dispose();
+  }
+}
+
+async function unusableMessage(url: string, dir: string, task: "oversize-result" | "oversize-question" | "empty-question") {
+  const f = await fixture(url, dir);
+  const w = await f.worker(task);
+  try {
+    const id = await f.submit(task);
+    w.start();
+    const execution = await until(async () => (await f.job(id)).executions.find((e) => e.result), task, 16_000);
+    ok(
+      w.starts().some((line) => line.startsWith(`${task}:start:`)),
+      `${task}: agent did not start`,
+    );
+    const result = must(execution.result, "stored result");
+    equal(result.reason, "failed", `${task}: §5.3 unusable outcome`);
+    ok(result.summary.trim(), `${task}: missing failure reason`);
+    equal((await f.job(id)).job.status, "failed");
+  } finally {
+    await w.dispose();
+  }
+}
+
+async function publicationRetries(url: string, dir: string, mode: "exhaust" | "merge" | "restart") {
+  const f = await fixture(url, dir);
+  const w = await f.worker("publish-retries");
+  const recover = mode === "merge";
+  const competing = recover ? await git(f.upstream.bare, "commit-tree", "main^{tree}", "-p", "main", "-m", "competing push") : "";
+  const log = join(dir, "attempts");
+  writeFileSync(
+    join(f.upstream.bare, "hooks", "update"),
+    `#!/bin/sh
+set -eu
+ref=$1 old=$2 new=$3
+printf '%s\\n' "$new" >> '${log}'
+${
+  recover
+    ? `count=$(wc -l < '${log}')
+if [ "$count" -eq 2 ]; then
+  git update-ref "$ref" ${competing} "$old"
+  printf '%s' ${competing} > '${join(w.home, "merge-tip")}'
+fi
+[ "$count" -ge 6 ]`
+    : "exit 1"
+}
+`,
+    { mode: 0o700 },
+  );
+  try {
+    const id = await f.submit("takeover-retry");
+    w.start();
+    if (mode === "restart") {
+      // The second push proves the first failed. The second may still be in flight at the crash.
+      await until(() => existsSync(log) && readFileSync(log, "utf8").trim().split("\n").length >= 2, "second refused push");
+      await w.stop("SIGKILL");
+      w.start();
+    }
+    const state = await f.state(id, recover ? "completed" : "failed", "publishing");
+    const attempts = readFileSync(log, "utf8").trim().split("\n");
+    if (mode === "restart") ok(attempts.length === 4 || attempts.length === 5, `restart reset retries: ${attempts.length} pushes`);
+    else equal(attempts.length, recover ? 6 : 4, "§5.3 initial push and three retries per successful merge");
+    equal(f.prs().length, recover ? 1 : 0);
+    if (recover) {
+      const tip = await f.tip();
+      equal(tip, attempts[5]);
+      await git(f.upstream.bare, "merge-base", "--is-ancestor", competing, tip);
+    } else ok(state.executions[0]?.result?.summary, "missing publishing failure reason");
+  } finally {
+    await w.dispose();
+  }
+}
+
+async function processRecord(url: string, dir: string) {
+  const f = await fixture(url, dir);
+  const w = await f.worker("process-record");
+  try {
+    const id = await f.submit("restart");
+    for (const suffix of ["/publishing", "/result"]) await fault(url, w, { method: "PUT", suffix, mode: "block" });
+    w.start();
+    const execution = must((await f.state(id, "running")).executions[0], "running session");
+    const db = w.db();
+    try {
+      const snapshot = () =>
+        db
+          .query<{ pid: number | null; result: string | null }, [string]>(
+            "SELECT pid, result FROM runs JOIN executions ON execution_id = id WHERE role = 'job' AND id = ?",
+          )
+          .get(execution.id);
+      const running = snapshot();
+      ok(running?.pid);
+      writeFileSync(join(w.home, "release-restart"), "");
+      await until(async () => (await f.calls()).some((c) => c.path.endsWith("/publishing") && c.status === 503), "blocked publishing");
+      const ended = snapshot();
+      await w.stop("SIGKILL");
+      await command(url, "clear-faults");
+      await fault(url, w, { method: "PUT", suffix: "/result", mode: "block" });
+      w.start();
+      await until(async () => (await f.calls()).some((c) => c.path.endsWith("/result") && c.status === 503), "blocked finish");
+      const finished = snapshot();
+      ok(finished?.result && finished.pid === null, "§5.9 result recorded without clearing process group ID");
+      deepStrictEqual(w.starts(), ["restart:start::"], "restarted an agent with a recorded outcome");
+      deepStrictEqual(ended, running, "§5.9 process group ID cleared before final result");
+    } finally {
+      db.close();
+    }
   } finally {
     await w.dispose();
   }
@@ -277,6 +523,23 @@ const mutants: { scenario: string; exercise: Exercise; mutant: Mutant; detects: 
 const passed = new Set<string>();
 const scenarios = new Map<string, Exercise>([
   ...mutants.map(({ scenario, exercise }): [string, Exercise] => [scenario, exercise]),
+  ["explicit-claude", (url, dir) => agentSelection(url, dir, "claude")],
+  ["explicit-pi", (url, dir) => agentSelection(url, dir, "pi")],
+  ["publisher-deletion", publisherDeletion],
+  ["checkpoint-diff-error", (url, dir) => localCheckpoint(url, dir, "diff")],
+  ["checkpoint-missing-session", (url, dir) => localCheckpoint(url, dir, "missing")],
+  ["checkpoint-read-error", (url, dir) => localCheckpoint(url, dir, "read")],
+  ["driver-before-destroy", (url, dir) => localCheckpoint(url, dir, "driver")],
+  ["large-result", (url, dir) => largeMessage(url, dir, "large-result")],
+  ["large-question", (url, dir) => largeMessage(url, dir, "large-question")],
+  ["large-failure", (url, dir) => largeMessage(url, dir, "large-failure")],
+  ["oversize-result", (url, dir) => unusableMessage(url, dir, "oversize-result")],
+  ["oversize-question", (url, dir) => unusableMessage(url, dir, "oversize-question")],
+  ["empty-question", (url, dir) => unusableMessage(url, dir, "empty-question")],
+  ["process-record", processRecord],
+  ["publication-exhausted", (url, dir) => publicationRetries(url, dir, "exhaust")],
+  ["publication-last-retry", (url, dir) => publicationRetries(url, dir, "merge")],
+  ["publication-restart", (url, dir) => publicationRetries(url, dir, "restart")],
   ["weighted", (url, dir) => weighted(url, dir, false)],
   ["weighted-shared", (url, dir) => weighted(url, dir, true)],
   ["pr-targets", targetPullRequests],
@@ -285,7 +548,8 @@ const scenarios = new Map<string, Exercise>([
   ["late-cancel", lateCancel],
   ["stale-discard", staleDiscard],
   ["reconnect", reconnect],
-  ["timers", daemonTimers],
+  ["timers", (url, dir) => daemonTimers(url, dir)],
+  ["busy-notifications", (url, dir) => daemonTimers(url, dir, true)],
   ["hung-tool", hungTool],
   ["question-conflict", questionAndConflict],
   ["jj", (url, dir) => workspace(url, dir, "jj")],
@@ -301,6 +565,10 @@ for (const { scenario, exercise, mutant, detects } of mutants) {
 }
 const requested = process.argv.slice(2);
 const publicationCases = new Set([
+  "publisher-deletion",
+  "publication-exhausted",
+  "publication-last-retry",
+  "publication-restart",
   "question-conflict",
   "pr-targets",
   "checkpoint-stream",

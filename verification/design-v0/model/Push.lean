@@ -32,11 +32,11 @@ theorem prepareStep {th : Theory a ids b t} {src dst : State (FieldAbstractType 
   cases step <;> simp [w,g,f,n,conn,cp,FieldRepresentation.get,getFrom] at *
   all_goals first | exact h | skip
   all_goals simp [preparing,backing,«Transfer::ready»,«Transfer::applyIO»,link,unassigned,«Transfer::initialIO»,
-    «Runtime::idle»,«Runtime::quiet»,«Runtime::spawn»,«Runtime::resume»,«Runtime::stopGroup»,«Runtime::progress»,«Protocol::success»] at *
+    «Runtime::idle»,«Runtime::quiet»,«Runtime::spawn»,«Runtime::resume»,«Protocol::success»] at *
   all_goals first | (solve | grind (splits := 30) only) | skip
   all_goals try simp [nextReport,needsStart,w,FieldRepresentation.get,getFrom,forWork,«Protocol::request»,acknowledge,refOf] at *
   all_goals repeat' split
-  all_goals try simp [«Transfer::applyIO»,refOf]
+  all_goals try simp [«Transfer::applyIO»]
   all_goals grind (splits := 36) only
 
 def pushed (_ : Theory a ids b t) (s : State (FieldAbstractType a ids b t)) :=
@@ -51,7 +51,8 @@ theorem pushedByWorker_holds : holds% pushedByWorker := by
     · intro _ _ _ hi; cases hi; simp [preparing,initial,unassigned,link,pushed]
     · intro th src dst _ h step
       refine ⟨prepareStep h.1 step,?_⟩
-      cases step <;> simp [pushed,preparing,w,conn,cp,n,g,FieldRepresentation.get,getFrom] at * <;> grind only
+      cases step <;> simp [pushed,preparing,w,conn,cp,n,g,FieldRepresentation.get,getFrom] at *
+      grind only
   exact allSafe.2
 #print axioms pushedByWorker_holds
 end Pipeline

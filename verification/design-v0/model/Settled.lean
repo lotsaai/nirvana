@@ -67,16 +67,16 @@ def locked (w : World) :=
     w.worker.stage ≠ "ready" ∧ (w.net.pending = true → w.net.msg.op ≠ .Read) ∧
     (w.net.wire = "grant" → w.net.code ≠ "granted"))
 
-def good (p : Target) (w : World) := win w.cp →
-  posted p w.forge w.cp.latest.reason w.worker.changed w.worker.verified w.cp.finalData.commitId ∧
+def good (w : World) := win w.cp →
+  posted w.forge w.cp.latest.reason w.worker.changed w.worker.verified w.cp.finalData.commitId ∧
   w.cp.phase = .Ended w.cp.latest.reason ∧
   (w.worker.changed = true → w.cp.latest.published.commitId = w.worker.verified)
 
-def frozen (p : Target) (w : World) := locked w ∧ good p w
+def frozen (w : World) := locked w ∧ good w
 
 theorem frozenStep {th : Theory a ids b t} {src dst : State (FieldAbstractType a ids b t)}
-    (summary : summaryOK t src.sys) (m : receipt src.sys) (old : frozen t src.sys)
-    (step : Step th src dst) : frozen t dst.sys := by
+    (summary : summaryOK t src.sys) (m : receipt src.sys) (old : frozen src.sys)
+    (step : Step th src dst) : frozen dst.sys := by
   have effects (r : Request) := settlement src.sys.cp r src.sys.now (src.sys.now+b)
   have refusal (online : Bool) (final : win src.sys.cp) :
       let r := { («Protocol::request» Op.Claim src.sys.net.requesting 0) with socket := online }
@@ -99,16 +99,16 @@ theorem frozenStep {th : Theory a ids b t} {src dst : State (FieldAbstractType a
   all_goals try simp [acknowledge,«Protocol::request»,forWork,nextReport,needsStart,w,FieldRepresentation.get,getFrom,refOf,
     posted,draftOK,doneOK,success,«Protocol::success»] at *
   all_goals repeat' split
-  all_goals first | (solve | grind (splits := 42) only) | skip
+  all_goals grind (splits := 42) only
 
 theorem storedPublication_holds : holds% storedPublication := by
   intro a ids b t th s hr
-  have h : summaryOK t s.sys ∧ shape s.sys ∧ receipt s.sys ∧ frozen t s.sys := by
+  have h : summaryOK t s.sys ∧ shape s.sys ∧ receipt s.sys ∧ frozen s.sys := by
     apply reachable_induction (fun _ (s : State (FieldAbstractType a ids b t)) =>
-      summaryOK t s.sys ∧ shape s.sys ∧ receipt s.sys ∧ frozen t s.sys) _ _ th s hr
+      summaryOK t s.sys ∧ shape s.sys ∧ receipt s.sys ∧ frozen s.sys) _ _ th s hr
     · intro _ _ _ hi; cases hi
       simp [summaryOK,layout,prepared,validJournal,initial,unassigned,link,finishedWork,shape,receipt,openRow,noAward,
-        frozen,locked,good,win,«Protocol::fresh»,«Protocol::emptyAttempt»] <;> grind
+        frozen,locked,good,win,«Protocol::fresh»,«Protocol::emptyAttempt»]; grind
     · intro _ _ _ _ h step
       exact ⟨summaryStep h.1 step,shapeStep h.2.1 step,receiptStep h.2.1 h.2.2.1 step,
         frozenStep h.1 h.2.2.1 h.2.2.2 step⟩

@@ -4,7 +4,7 @@ import { rmSync } from "node:fs";
 import { idSequence, withControl } from "./runtime.ts";
 import { join } from "node:path";
 import type { Transcript } from "../../../packages/agents/src/index.ts";
-import { checkpointBytes, checkTranscript } from "./checkpoint.ts";
+import { checkpointBytes, storedCheckpoint } from "./checkpoint.ts";
 import { brand, must } from "./helpers.ts";
 import { treaty } from "@elysiajs/eden";
 import type { App } from "../../../packages/nirvanad/src/worker.ts";
@@ -108,7 +108,6 @@ type Snapshot = {
 
 const outcomes = { completed: "Completed", failed: "Failed", cancelled: "Cancelled", input_required: "InputRequired" };
 const workspace = { driver: "jj", path: "/w", branch: "b", repoPath: "/m", baseSha: brand<CommitId>("a".repeat(40)), baseRef: "main" };
-const authorization = { authorization: "Bearer replay" };
 const pr = "https://example.org/repo/pull/1";
 
 async function observe(url: string): Promise<Snapshot> {
@@ -184,10 +183,9 @@ async function application(url: string, dir: string, connections: WebSocket[]): 
       const job = data(detail);
       equal(job.job.id, id);
       equal(job.executions.length, grants.size);
-      const response = await fetch(`${url}/jobs/${id}/transcript`, { headers: authorization });
       const latest = [...uploads.keys()].sort().at(-1);
-      equal(response.status, latest ? 200 : 404);
-      if (latest) await checkTranscript(response, must(uploads.get(latest), "latest checkpoint").transcript);
+      if (latest)
+        deepStrictEqual((await storedCheckpoint(url, latest)).transcript, must(uploads.get(latest), "latest checkpoint").transcript);
       return "ok";
     }
     if (input.op === "Delete") {
@@ -265,10 +263,8 @@ async function application(url: string, dir: string, connections: WebSocket[]): 
       if (response.status !== 200) return reportRefusal(response, "checkpoint");
       if (input.op === "Read") deepStrictEqual(new Uint8Array(await response.arrayBuffer()), uploads.get(source)?.archive);
       else {
-        const stored = await fetch(`${url}/executions/${source}/transcript`, { headers: authorization });
-        equal(stored.status, 200);
         ok(bytes);
-        await checkTranscript(stored, transcript);
+        deepStrictEqual((await storedCheckpoint(url, source)).transcript, transcript);
         uploads.set(source, { archive: bytes, transcript });
       }
       return "ok";

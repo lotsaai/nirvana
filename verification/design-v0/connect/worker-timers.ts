@@ -41,10 +41,10 @@ export async function checkpointStream(url: string, dir: string) {
   }
 }
 
-export async function daemonTimers(url: string, dir: string) {
+export async function daemonTimers(url: string, dir: string, busy = false) {
   const f = await fixture(url, dir);
   // A transport peer can withhold pong without changing control-object behavior or waiting 5 minutes.
-  const scale = 40;
+  const scale = busy ? 10 : 40;
   const slack = 40; // Wall-clock scheduling and local socket overhead, in milliseconds.
   const leaseTtl = 2;
   const attempts: number[] = [];
@@ -59,7 +59,7 @@ export async function daemonTimers(url: string, dir: string) {
   const peer = Bun.serve<undefined>({
     hostname: "127.0.0.1",
     port: 0,
-    fetch(request, server) {
+    async fetch(request, server) {
       const path = new URL(request.url).pathname;
       if (path === "/socket") {
         attempts.push(performance.now());
@@ -68,6 +68,11 @@ export async function daemonTimers(url: string, dir: string) {
       }
       if (path === "/leases" && request.method === "POST") {
         claims.push(performance.now());
+        if (busy && claims.length === 2) {
+          socket?.send("job_available");
+          await Bun.sleep(80);
+          socket?.send("job_available");
+        }
         return Response.json({ lease_ttl: leaseTtl, notify_interval: 5, leases: [] });
       }
       return new Response(null, { status: 404 });
@@ -99,6 +104,14 @@ export async function daemonTimers(url: string, dir: string) {
     await until(() => claims.length > initial, "delayed notification claim");
     const notified = must(claims[initial], "notification claim");
     ok(notified - notice >= 5000 / scale - slack, "claim before notify_interval");
+    if (busy) {
+      await until(() => claims.length > initial + 1, "coalesced follow-up claim");
+      ok(must(claims[initial + 1], "follow-up") - notified >= 80, "overlapping lease_acquire calls");
+      // Observe through both notification deadlines but before any periodic claim.
+      await until(() => pingTimes.length >= 2, "next keepalive");
+      equal(claims.length, initial + 2, "§5.4 more than one follow-up for notices during a claim");
+      return;
+    }
     await until(() => claims.length > initial + 1, "periodic claim without another notification");
     const periodic = must(claims[initial + 1], "periodic claim");
     ok(periodic - notified <= 300_000 / scale + slack, "more than five minutes between claims");

@@ -7,7 +7,7 @@ variable {a b : Int} {ids : Quint.Set Int} {t : Target}
 def basic (_ : Theory a ids b t) (s : State (FieldAbstractType a ids b t)) :=
   (s.verb = "resume" ∨ s.verb = "launch" → «Runtime::idle» s.prev.worker.group = true) ∧
   (s.sys.worker.group.groupSignal = true → s.sys.worker.group.sameIdentity = true ∧ s.sys.worker.group.leader = false) ∧
-  s.sys.worker.group.resumes ≤ 5 ∧
+  (s.sys.worker.group.resumes ≤ 5 ∧ s.sys.worker.attempts ≤ 3) ∧
   ((s.prev.net.pending = true ∧ s.verb ≠ "deliver") ∧ s.verb ≠ "obtain" →
     s.sys.net.pending = true ∧ s.sys.net.msg = s.prev.net.msg)
 

@@ -2,9 +2,9 @@ import { deepStrictEqual, equal, ok } from "node:assert/strict";
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { git, must, until } from "./helpers.ts";
-import { checkpointFiles, checkTranscript } from "./checkpoint.ts";
+import { checkpointFiles } from "./checkpoint.ts";
 import { REQUEST_BODY_LIMIT } from "./worker-limit.ts";
-import { adminHeaders, fault, fixture, type Mutant } from "./worker-probe.ts";
+import { fault, fixture, type Mutant } from "./worker-probe.ts";
 
 export const archive = (path: string) => path.endsWith("/checkpoint");
 export type Takeover = "diff-present" | "diff-absent" | "archive-absent" | "pushed" | "push-unreported" | "pr-unreported";
@@ -55,8 +55,8 @@ export async function takeover(url: string, dir: string, mode: Takeover, mutant?
     const hasPushRecord = originalCalls.some((c) => c.path.startsWith(prefix) && c.path.endsWith("/branch-pushed") && c.status === 200);
     if (mode === "push-unreported") equal(hasPushRecord, false, "fixture acknowledged the original push");
     equal(!!originalPr, mode === "pr-unreported");
-    const archiveResponse = await fetch(`${url}/jobs/${id}/transcript`, { headers: adminHeaders });
-    equal(archiveResponse.status, mode === "archive-absent" ? 404 : 200, "original archive presence");
+    const stored = await fetch(`${url}/fixture-checkpoint/${origin.id}`);
+    equal(stored.status, mode === "archive-absent" ? 404 : 200, "original archive presence");
     if (mode !== "archive-absent") {
       const uploads = originalCalls.filter((c) => c.path === `${prefix}checkpoint` && c.method === "PUT");
       deepStrictEqual(
@@ -64,8 +64,6 @@ export async function takeover(url: string, dir: string, mode: Takeover, mutant?
         [200],
         "choose the diff before the first upload",
       );
-      const stored = await fetch(`${url}/fixture-checkpoint/${origin.id}`);
-      equal(stored.status, 200);
       const compressed = new Uint8Array(await stored.arrayBuffer());
       equal(uploads[0]?.uploaded, compressed.length);
       ok(compressed.length > 0 && compressed.length <= REQUEST_BODY_LIMIT);
@@ -76,7 +74,6 @@ export async function takeover(url: string, dir: string, mode: Takeover, mutant?
         "checkpoint missing transcript",
       );
       ok(files.result?.includes("work complete"), "checkpoint missing agent result");
-      await checkTranscript(archiveResponse, files.transcript);
       if (mode === "diff-absent") equal(files.diff, undefined, "oversized diff must be omitted entirely");
       else {
         const diff = must(files.diff, "small changes must include their diff");
@@ -123,7 +120,11 @@ export async function takeover(url: string, dir: string, mode: Takeover, mutant?
     const prs = f.prs().filter((p) => p.head === branch);
     equal(prs.length, 1, "exactly one PR");
     equal(winner.result?.reason === "completed" && winner.result.pr, prs[0]?.url);
-    if (originalPr) equal(prs[0]?.url, originalPr.url);
+    equal(winner.result?.summary, prs[0]?.body, "§5.10 recovered summary differs from PR text");
+    if (originalPr) {
+      equal(prs[0]?.url, originalPr.url);
+      equal(prs[0]?.body, originalPr.body, "takeover replaced the published final message");
+    }
     const calls = await f.calls();
     if (prePush)
       ok(

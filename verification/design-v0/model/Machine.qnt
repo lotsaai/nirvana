@@ -1,7 +1,7 @@
 module Machine {
   import Journey(lifetime = 6, idleLimit = 3, workerIds = Set(1,2),
     target = { source: 0, explicit: 7, baseBranch: 8, defaultBranch: 9, existing: false,
-               originalDraft: false, questionDraft: false }).* from "./Journey"
+               originalDraft: false }).* from "./Journey"
   run working = init.then(startWork).expect(cp.phase == Running and w.io.file)
   run announcedWork = working.then(ended(Completed,true)).then(kill).then(stopped).then(reportHead)
     .expect(w.announced and cp.phase == Publishing and cp.latest.publishing and not(persisted))
@@ -62,6 +62,11 @@ module Machine {
     .then(reportHead).then(ensurePR).then(disconnect(true,false)).then(reconnect)
     .then(ensurePR).then(prAnswered).then(verifyPR).then(reportHead).then(finishWork)
     .expect(pipelineSafe and f.opened == 1 and cp.finalData.commitId == 12)
+  run mergeResetsRetriesTest = preparedPush.then(push).then(forgeError(true)).then(push).then(conflict(11))
+    .expect(w.attempts == 1).then(buildCommit(12)).expect(w.attempts == 0)
+    .then(3.reps(_ => push.then(forgeError(true)))).then(push).then(pushed).expect(w.attempts == 0)
+    .then(reportHead).then(3.reps(_ => forgeError(true))).then(ensurePR).then(prAnswered).expect(w.attempts == 0)
+    .then(verifyPR).then(reportHead).then(finishWork).expect(cp.phase == Ended(Completed) and cp.finalData.commitId == 12)
   run takePushedTest = merged.then(push).then(disconnect(true,false)).then(elapse(6))
     .then(pushed).then(obtain(2)).expect(takeoverData and w.origin == 3)
     .then(fetch).then(remoteAdvance(13)).then(recoverPush)
@@ -110,9 +115,12 @@ module Machine {
     .then(recoverMessage(72)).then(verify).then(storeResult).then(reportHead)
     .expect(cp.comment and cp.finalData.origin == 3 and cp.latest.eid == 5 and
       sys.r2.keys().contains(3) and not(sys.r2.keys().contains(5)))
-  run pushFailureTest = preparedPush.then(push).then(forgeError(true)).then(push).then(forgeError(true))
-    .then(push).then(forgeError(true)).expect(w.attempts == 3 and w.data.commitId == 10)
-    .then(push).then(forgeError(true)).expect(w.attempts == 4).then(push).then(forgeError(false)).then(finishWork)
+  run finalPush = preparedPush.then(3.reps(_ => push.then(forgeError(true))))
+    .expect(w.attempts == 3 and w.data.commitId == 10)
+    .then(disconnect(true,false)).then(reconnect).then(push)
+  run lastPushSucceedsTest = finalPush.then(pushed).then(verify).then(finishWork)
+    .expect(cp.phase == Ended(Completed) and cp.settlements == 1 and f.pushed == 10)
+  run pushFailureTest = finalPush.then(forgeError(false)).then(finishWork)
     .expect(cp.phase == Ended(Failed) and cp.settlements == 1 and cp.latest.published == unpublished and not(f.pr))
   run lostUploadTest = working.then(ended(Failed,false)).then(kill).then(stopped)
     .then(enqueue).then(send).then(transaction).then(retryableFailure)
@@ -204,15 +212,18 @@ module Machine {
 module TargetPR {
   import Journey(lifetime = 6, idleLimit = 3, workerIds = Set(1,2),
     target = { source: 0, explicit: 0, baseBranch: 8, defaultBranch: 9, existing: true,
-               originalDraft: true, questionDraft: false }).* from "./Journey"
-  run targetDraftTest = init.then(startWork).then(toPublisher(Completed,true))
+               originalDraft: false }).* from "./Journey"
+  run targetNeedsInputTest = init.then(startWork).then(toPublisher(InputRequired,true))
     .then(buildCommit(10)).then(push).then(pushed).then(verify)
     .then(finishWork).expect(publishResult and f.draft and f.base == 8 and f.opened == 0)
 }
-module PriorQuestion {
+module DraftPR {
   import Journey(lifetime = 6, idleLimit = 3, workerIds = Set(1,2),
     target = { source: 0, explicit: 0, baseBranch: 0, defaultBranch: 9, existing: true,
-               originalDraft: true, questionDraft: true }).* from "./Journey"
+               originalDraft: true }).* from "./Journey"
+  run targetReadyTest = init.then(startWork).then(toPublisher(Completed,true))
+    .then(buildCommit(10)).then(push).then(pushed).then(verify)
+    .then(finishWork).expect(publishResult and not(f.draft) and f.opened == 0)
   run noChangeCancelExpiryTest = init.then(startWork).then(toPublisher(Completed,false))
     .then(buildCommit(10)).then(ensurePR).then(prAnswered).then(verifyPR)
     .then(requestCancel).then(elapse(6)).then(renew)

@@ -72,7 +72,7 @@ module DispatchHazard {
 module PipelineHazard {
   import Journey(lifetime = 6, idleLimit = 3, workerIds = Set(1,2),
     target = { explicit: 7, baseBranch: 8, defaultBranch: 9, existing: false,
-               originalDraft: false, questionDraft: false, source: 0 }).* from "./Journey"
+               originalDraft: false, source: 0 }).* from "./Journey"
   run detectTest = init.then(startWork).then(elapse(3)).then(detect).expect(g.stop == "hang" and timedOut)
   run sessionIsolationTest = init.then(startWork).then(toPublisher(Completed,true)).then(publisher)
     .then(childCrash(false)).then(any { exhausted, restartRun }).expect(failedRecovery and w.io.file)
@@ -80,6 +80,12 @@ module PipelineHazard {
     .then(enqueue).then(disconnect(true,false)).expect(durable and conn.pending and conn.msg.op == Publish)
   run workerPushTest = init.then(startWork).then(toPublisher(Completed,true)).then(buildCommit(10)).then(push)
     .expect(pushedByWorker and f.writer == 1)
+  run publicationRetriesTest = init.then(startWork).then(toPublisher(Completed,true)).then(buildCommit(10))
+    .then(4.reps(_ => push.then(any { forgeError(true), forgeError(false) })))
+    .expect(attemptLimit and w.outcome == Failed and w.stage == "cleanup")
+  run mergeResetTest = init.then(startWork).then(toPublisher(Completed,true)).then(buildCommit(10))
+    .then(push).then(forgeError(true)).then(push).then(conflict(11)).then(buildCommit(12))
+    .expect(w.attempts == 0 and w.data.commitId == 12)
   run pushReportOrderTest = init.then(startWork).then(toPublisher(Completed,true)).then(buildCommit(10))
     .then(push).then(pushed).then(enqueue)
     .expect(conn.msg.op == Pushed and not(f.pr) and cp.latest.pushed == unpublished)
@@ -125,14 +131,18 @@ module QuestionHazard {
   run narrowTest = asked.then(submit(Reply,0,7)).then(advance(false,{ ...request(Claim,2,0), agent: 2 },0))
     .expect(inherited and thread.child.phase == Queued)
   run atomicLinkTest = asked.then(submit(Reply,10,7)).expect(atomicReply and replyLink and inherited)
+  run requestScopeTest = asked.then(submit(Reply,10,7)).then(submit(Reply,10,8))
+    .expect(result.code == "refused" and thread == old)
 }
 
 module RegistryHazard {
   import Registry(targets = Set(0,10,20), supplied = Set(0,1,2)).* from "./Registry"
   run exclusiveTest = init.then(submit(10,0,true)).then(submit(10,0,true))
     .expect(singlePR and namesConflict and answer.code == "busy" and answer.id == 1)
-  run keyPriorityTest = init.then(submit(10,1,false)).then(submit(20,2,true)).then(submit(20,1,true))
+  run keyPriorityTest = init.then(submit(10,1,false)).then(submit(10,1,true))
     .expect(keyFirst and answer.code == "repeat" and answer.id == 1)
+  run changedTargetTest = init.then(submit(10,1,false)).then(submit(20,1,true))
+    .expect(keyFirst and answer.code == "refused" and index == prev)
 }
 
 module ResumeHazard {

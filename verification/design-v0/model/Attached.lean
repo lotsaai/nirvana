@@ -2,9 +2,9 @@ import Quint
 import JoinedSteps
 quint_module "Joined.qnt"
 set_option maxHeartbeats 6000000
-variable {d p l w tip r a period : Int} {q : Publication} {opened : Bool}
-local notation "S" => State (FieldAbstractType d p l w tip r opened a period q)
-local notation "T" => Theory d p l w tip r opened a period q
+variable {d p l w tip r a period : Int} {q : Publication}
+local notation "S" => State (FieldAbstractType d p l w tip r a period q)
+local notation "T" => Theory d p l w tip r a period q
 
 def messageOK (x : Work) (f : Forge) (r : Request) :=
   (r.op = .Finish → x.group.leader = false ∧ x.storedResult = true ∧ x.io.ack = true) ∧
@@ -16,7 +16,8 @@ def messageOK (x : Work) (f : Forge) (r : Request) :=
 def runningOK (s : World) :=
   let x := s.worker
   x.stage ≠ "read" ∧ x.io.file = true ∧ x.startedAck = true ∧ x.workspaceBase = x.tip ∧ x.tip ∈ x.fetched ∧
-  x.group.resumes ≤ 5 ∧ (x.group.groupSignal = true → x.group.sameIdentity = true ∧ x.group.leader = false) ∧
+  x.group.resumes ≤ 5 ∧ x.attempts ≤ 3 ∧
+  (x.group.groupSignal = true → x.group.sameIdentity = true ∧ x.group.leader = false) ∧
   (x.io.ack = true → x.io.object = true ∧ x.id ∈ Quint.Map.keys s.r2) ∧
   (x.io.accepted = true → x.io.ack = true) ∧
   (x.stage = "finish" → x.group.leader = false ∧ x.storedResult = true) ∧
@@ -59,10 +60,10 @@ theorem recorded {th : T} {src dst : S} (h : journal src) (step : Step th src ds
     «Runtime::stopGroup»,«Runtime::resume»,«Runtime::idle»,«Pipeline::applyIO»,«Transfer::initialIO»,«Protocol::success»,«Protocol::withStorageFor»] at *
   all_goals first | (solve | grind (splits := 32) only) | skip
   all_goals try simp [«Pipeline::acknowledge»,«Pipeline::forWork»,«Protocol::request»,«P::nextReport»,«P::needsStart»,
-    «P::w»,«P::conn»,«Transfer::ready»,FieldRepresentation.get,getFrom] at *
+    «P::w»,«Transfer::ready»,FieldRepresentation.get,getFrom] at *
   all_goals first | (solve | grind (splits := 35) only) | skip
   all_goals repeat' split
   all_goals try simp [«Pipeline::applyIO»,«Pipeline::refOf»]
-  all_goals try simp [decide_eq_true_eq] at *
+  all_goals try simp at *
   all_goals try grind (splits := 44) only
 end Joined

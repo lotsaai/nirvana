@@ -39,9 +39,10 @@ exercise() {
   "$root/model/measure" bun run "$file"
 }
 if [[ $phase == all || $phase == conformance || $phase == replay ]]; then exercise application || status=1; fi
-if [[ $phase == all || $phase == conformance || $phase == daemon ]]; then exercise adapters || status=1; fi
+if [[ $phase == all || $phase == conformance || $phase == daemon ]]; then exercise adapters "$root/connect/publisher-tools.ts" || status=1; fi
 if [[ $phase == all || $phase == conformance || $phase == domains ]]; then exercise domains "$root/connect/control-mutant.ts" || status=1; fi
 if [[ $phase == all || $phase == conformance || $phase == daemon ]]; then
+  exercise worker-commands || status=1
   if "$root/model/measure" bun check packages/nirvanad/src/lib/cloudflare.d.ts "$root/connect/"{clock,daemon,boot,agent,worker-entry,worker-mutant,checkpoint,fake-gt,worker-probe,worker-lifecycle,worker-recovery,worker-timers,worker-publisher,worker-forge}.ts; then
     for group in --lifecycle --publication; do
       "$root/model/measure" bun run "$root/connect/daemon.ts" "$group" || status=1

@@ -2,9 +2,9 @@ import Quint
 import JoinedSteps
 quint_module "Joined.qnt"
 set_option maxHeartbeats 6000000
-variable {d p l w tip r a period : Int} {q : Publication} {opened : Bool}
-local notation "S" => State (FieldAbstractType d p l w tip r opened a period q)
-local notation "T" => Theory d p l w tip r opened a period q
+variable {d p l w tip r a period : Int} {q : Publication}
+local notation "S" => State (FieldAbstractType d p l w tip r a period q)
+local notation "T" => Theory d p l w tip r a period q
 
 def renewSafe (s : S) :=
   let u := s.attempt
@@ -15,14 +15,14 @@ def renewSafe (s : S) :=
     (s.«P::sys».net.wire = "renew" ∨ s.«P::sys».net.wire = "renewReply"))
 
 theorem renewBound_holds : holds% renewBound := by
-  intro d p l w tip r opened a period q th s hr
+  intro d p l w tip r a period q th s hr
   have safe : renewSafe s := by
     apply reachable_induction (fun _ s => renewSafe s) _ _ th s hr
     · intro _ _ _ hi; cases hi; simp [renewSafe,«Transport::empty»]
     · intro _ src _ _ h st
       cases st <;> first | exact h | skip
-      all_goals simp [renewSafe,renewing,renewCutoff,backoffs,«Transport::empty»,«Transport::retried»,
-        «Transport::onSecond»,«Transport::advanceRequest»,«Transport::failed»,«Transport::offline»,«P::conn»,«P::w»,«P::n»,«P::cp»,«Pipeline::link»,
+      all_goals simp [renewSafe,backoffs,«Transport::empty»,«Transport::retried»,
+        «Transport::onSecond»,«Transport::advanceRequest»,«Transport::failed»,«Transport::offline»,«P::conn»,«P::w»,«P::n»,«P::cp»,
         FieldRepresentation.get,getFrom] at *
       all_goals try grind (splits := 24) only
   refine ⟨⟨safe.1, ?_⟩, ?_⟩

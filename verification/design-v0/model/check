@@ -61,7 +61,7 @@ quick() {
   simulate Machine 0x918 360 90 --step publication --invariant pipelineSafe --witnesses pushedOnce recovered rerunning finished
   scenario Machine 0x911
   scenario Machine 0x912 --main TargetPR
-  scenario Machine 0x913 --main PriorQuestion
+  scenario Machine 0x913 --main DraftPR
   simulate Conversation 0x153 800 48 --invariants oneReply atomicReply firstRule resumeRule replyLink \
     prExclusive inherited keyed --witnesses publishedQuestion publishedCompletion contested inheritedPr \
     issued reissued answeredTwice repeated
