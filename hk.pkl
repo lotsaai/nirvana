@@ -4,11 +4,12 @@ local linters = new Mapping<String, Step> {
   ["betterleaks"] = new Step {
     glob = List("**/*")
     exclude = List("mise.local.toml", ".agents/**")
-    check = "betterleaks dir --redact --no-banner --verbose {{files}}"
+    check = "betterleaks --redact --no-banner {{files}}"
   }
   ["oxfmt"] = new Step {
     glob = List("**/*.ts", "**/*.tsx", "**/*.json", "**/*.jsonc", "**/*.md", "**/*.mdx", "**/*.yml", "**/*.yaml", "**/*.toml")
-    exclude = List("**/.agents/skills/**")
+    // drizzle-kit writes the migrations and mise its locks, and nothing changes them afterwards.
+    exclude = List("**/.agents/skills/**", "**/drizzle/**", ".mise/locks/**")
     depends = "oxlint"
     check = "node_modules/.bin/oxfmt --check {{files}}"
     fix = "node_modules/.bin/oxfmt {{files}}"
@@ -30,10 +31,6 @@ local linters = new Mapping<String, Step> {
   ["pkl"] {
     glob = "*.pkl"
     check = "pkl eval {{files}}"
-  }
-  ["design-pins"] {
-    glob = List("docs/design/v0.md", "verification/design-v0/**", ".mise/tasks/test/design", ".mise/tasks/verify", ".agents/skills/nirvana-lifecycle/**")
-    check = "mise run test:design pins"
   }
 }
 

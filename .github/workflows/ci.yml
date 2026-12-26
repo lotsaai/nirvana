@@ -34,21 +34,5 @@ jobs:
           git config --global user.email "ci@nirvana.invalid"
 
       - run: bun install --frozen-lockfile
-
-      # Building Veil and Lean can take most of an hour; reuse them while mise.lock is unchanged.
-      # Saved right after the install, so a failing verify cannot stop the cache from being written.
-      - id: veil-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.quint
-          key: quint-veil-${{ runner.os }}-${{ hashFiles('mise.lock') }}
-
-      - run: quint veil install
-
-      - if: steps.veil-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.quint
-          key: ${{ steps.veil-cache.outputs.cache-primary-key }}
-
-      - run: mise run verify
+      - run: mise run check
+      - run: mise run test

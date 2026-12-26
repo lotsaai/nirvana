@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+
+#MISE description="Generate the migrations of a package from its Drizzle schema: nirvanad or workspaced"
+#MISE dir="{{config_root}}"
+
+set -euo pipefail
+
+cd "packages/${1:?name the package: nirvanad or workspaced}"
+bun run generate

@@ -8,7 +8,7 @@
   "scripts": {
     "typecheck": "bun check",
     "test": "bun test",
-    "test:integration": "NIRVANA_INTEGRATION=1 bun test ./packages/agents/test/integration",
+    "test:integration": "NIRVANA_INTEGRATION=1 bun test --bail=1 ./packages/agents/test/integration",
     "db:generate": "bun run --cwd packages/nirvanad generate && bun run --cwd packages/workspaced generate",
     "nirvanad": "bun run --cwd packages/nirvanad dev",
     "nirvana": "bun packages/cli/src/cli.ts",
@@ -20,9 +20,8 @@
   },
   "devDependencies": {
     "@elysiajs/eden": "^1.4.9",
-    "@firfi/quint-connect": "^4.0.0",
-    "@types/bun": "latest",
-    "oxfmt": "^0.83.0",
-    "oxlint": "^1.98.0"
+    "@types/bun": "^1.5.0",
+    "oxfmt": "^0.84.0",
+    "oxlint": "^1.99.0"
   }
 }

@@ -8,3 +8,5 @@ dist/
 !.env.example
 .tmp/
 __pycache__/
+.cloudflare
+.wrangler

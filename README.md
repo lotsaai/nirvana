@@ -34,15 +34,14 @@ NIRVANA_WORKER_TOKEN=<worker token> bun run workspaced
 # 4. a job, and what became of it
 bun run nirvana job create --title T --prompt "..." --repo git@github.com:owner/repo.git --base-ref main
 bun run nirvana job get <job-id>
-bun run nirvana transcript <job-id>
 bun run nirvana questions                    # answer one with: nirvana job reply <job-id> --text "..."
 ```
 
 ## Deploying the control plane
 
-`bun run --cwd packages/nirvanad deploy` deploys to the `smoke` environment, runs the smoke test against it, and deploys the
+`bun run --cwd packages/nirvanad deploy` deploys the mode `smoke`, a Worker of its own, runs the smoke test against it, and deploys the
 version that receives traffic only if the test has passed. It needs `NIRVANA_SMOKE_URL` and `NIRVANA_SMOKE_ADMIN_TOKEN`. Both
-environments need their R2 bucket (`wrangler.jsonc`) and the secret `ADMIN_TOKEN`.
+Workers need their R2 bucket (`packages/nirvanad/wrangler.jsonc`) and the secret `ADMIN_TOKEN`.
 
 ## Development
 
@@ -53,8 +52,6 @@ mise install              # bun, jj, hk, pkl, betterleaks, pinned in mise.toml a
 bun install
 hk install --mise         # git hooks: fix on commit, check on push
 mise run check            # oxfmt, oxlint, tsc, betterleaks, pkl (hk check --all)
-mise run verify           # check + bun test + v0 design verification and strict application replay
-mise run test:design      # v0 design verification and application replay; add "design" for design only
-bun test                  # offline, whole jobs included; suites skip with a warning without git or jj
-bun run test:integration  # the real Claude and Pi, costs money (see packages/agents/README.md)
+mise run test             # package tests, including live tests when NIRVANA_INTEGRATION=1
+mise run test:integration # real Claude Code and Pi on OpenRouter (see packages/agents/README.md)
 ```

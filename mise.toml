@@ -4,6 +4,8 @@ min_version = "2026.10.4"
 experimental = true
 lockfile = true
 
+[secrets.fnox]
+
 [tools]
 node = "24"
 bun = "latest"
@@ -11,8 +13,8 @@ jj = "latest"
 hk = "latest"
 pkl = "latest"
 betterleaks = "latest"
-"npm:@informalsystems/quint" = "latest"
-# Quint's TLC backend runs on the JVM.
-java = "latest"
 python = "latest"
-lean = "latest"
+cloudflare-cf = "latest"
+
+[env]
+NIRVANA_INTEGRATION = 1
