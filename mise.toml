@@ -15,6 +15,7 @@ pkl = "latest"
 betterleaks = "latest"
 python = "latest"
 cloudflare-cf = "latest"
+"npm:@informalsystems/quint" = "latest"
 
 [env]
 NIRVANA_INTEGRATION = 1

@@ -324,6 +324,12 @@ url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip"
 checksum = "sha256:97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc"
 url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip"
 
+[[tools."npm:@informalsystems/quint"]]
+version = "0.35.1"
+aube = { path = ".mise/locks/npm-informalsystems-quint/0.35.1", digest = "sha256:f241406dc718317ceeeae1b9c96b92802a6bc5a0bf08432ad1a297dbe6121869" }
+backend = "npm:@informalsystems/quint"
+specifiers = ["latest"]
+
 [[tools.pkl]]
 version = "0.33.2"
 backend = "aqua:apple/pkl"

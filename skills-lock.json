@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "quint": {
+      "commit": "2cc1e378af2d6099e952de647182488c54e7d4be",
+      "computedHash": "254fe07f4d629c4d732e30ca5094c3008778c7029ba73114d87603b0ac88f32f",
+      "skillPath": "skills/quint/SKILL.md",
+      "source": "quint-co/quint",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
