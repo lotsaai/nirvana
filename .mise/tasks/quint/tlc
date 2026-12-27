@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+
+#MISE description="Run exhaustive TLC verification on one or all Quint models"
+#MISE dir="{{config_root}}"
+#MISE depends=["quint"]
+
+set -euo pipefail
+
+SPEC_DIR=".quint/specs/nirvana"
+MODELS=(control_plane dispatch connection supervision publication)
+
+if [[ $# -eq 0 ]]; then
+  echo "Usage: mise run quint:tlc <control_plane|dispatch|connection|supervision|publication|all>" >&2
+  exit 2
+fi
+
+invariants_for() {
+  case "$1" in
+    control_plane) echo "exclusivePr pairedGrants lifecycle publicationEvidence continuation startReplay checkOrder" ;;
+    dispatch) echo "exclusive capacityRespected orderedClaims" ;;
+    connection) echo "confirmationGate cleanup" ;;
+    supervision) echo "processSafety resumeSafety durableOutcome" ;;
+    publication) echo "preservedHistory safeDeletions evidence continuation retryBound" ;;
+    *) echo "Unknown model: $1" >&2; exit 2 ;;
+  esac
+}
+
+port_for() {
+  case "$1" in
+    control_plane) echo 59907 ;;
+    dispatch) echo 44691 ;;
+    connection) echo 39419 ;;
+    supervision) echo 49149 ;;
+    publication) echo 55301 ;;
+  esac
+}
+
+run_tlc_one() {
+  local m="$1"
+  local log_dir="$2"
+  local invs
+  local port
+  local log_file="$log_dir/tlc-${m}.log"
+
+  invs=$(invariants_for "$m")
+  port=$(port_for "$m")
+
+  echo "==> Exhaustive TLC: $m (cap 120s, log: $log_file)"
+  # shellcheck disable=SC2086
+  timeout --kill-after=5s 120s quint verify "$SPEC_DIR/$m.qnt" \
+    --main "$m" \
+    --backend tlc \
+    --server-endpoint "localhost:${port}" \
+    --invariants $invs \
+    >"$log_file" 2>&1
+
+  grep -q "Model checking completed. No error has been found." "$log_file" || {
+    echo "FAIL: $m did not report clean TLC completion. See $log_file" >&2
+    exit 1
+  }
+  grep -q "0 states left on queue." "$log_file" || {
+    echo "FAIL: $m left unexplored states on queue. See $log_file" >&2
+    exit 1
+  }
+  grep -E "states generated|depth of the complete|Finished in" "$log_file"
+}
+
+run_id=$(date +"%Y-%m-%d-%H%M%S")
+log_dir=".quint/verification/${run_id}"
+mkdir -p "$log_dir"
+
+if [[ "$1" == "all" ]]; then
+  for m in "${MODELS[@]}"; do
+    run_tlc_one "$m" "$log_dir"
+  done
+else
+  for m in "$@"; do
+    run_tlc_one "$m" "$log_dir"
+  done
+fi

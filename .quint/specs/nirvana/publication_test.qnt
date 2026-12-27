@@ -47,30 +47,43 @@ module publication_test {
     .then(send(A))
     .expect(finished and forge.commits.get(C1).trailer == G1)
 
-  run takeoverWithoutCheckpointTest = uploading
+  run uncheckpointedExpiryTest = uploading
     .then(expire)
+    .expect(job.stage == BeforePublication)
     .then(claim(B, true))
-    .expect(takeover and b.phase == Rerun and job.work == G1)
-    // A defective upload by B must not advance A's work. No state is injected.
-    .expect(accept(job, { ...b, phase: Upload }, Changes) == job)
+    .expect(b.phase == Continue and job.work == Unassigned and not(takeover))
     .then(send(B))
-    .expect(job.work == G2 and job.stage == BeforePublication)
+    .expect(b.phase == Begin and b.session == AnsweredQuestion)
     .then(send(B))
     .then(report(B, Changes, false, true))
-    .expect(job.stage == CheckpointUploaded and job.checkpoint.execution == G2)
+    .expect(job.stage == CheckpointUploaded and job.work == G2 and job.checkpoint.execution == G2)
+
+  // Renewal restores publication only if the holder had begun it.
+  run revivePublicationTest = begin(Base, false)
+    .then(send(A))
+    .then(expire)
+    .then(renew(A))
+    .expect(job.stage == BeforePublication and job.lease == Active)
+    .then(send(A))
+    .then(expire)
+    .expect(job.stage == BeforePublication)
+    .then(renew(A))
+    .expect(job.stage == Publishing)
+    .then(report(A, Changes, false, true))
+    .expect(job.stage == CheckpointUploaded and job.checkpoint.execution == G1)
 
   run restoring = checkpointed
     .then(expire)
     .then(claim(B, true))
-    .expect(b.phase == InspectCheckpoint)
+    .expect(takeover and b.phase == InspectCheckpoint)
     .then(inspectForge(B))
     .expect(b.phase == Restore)
 
   run missingCheckpointTest = restoring
     .then(report(B, NotStored, true, true))
-    .expect(b.phase == Rerun)
+    .expect(unrecoverable)
     .then(send(B))
-    .expect(job.work == G2 and job.checkpoint == absentCheckpoint)
+    .expect(job.lease == Failed and forge.tip == Base)
 
   run lostReadIsNotAbsenceTest = restoring
     .then(report(B, NotStored, true, false))
@@ -85,13 +98,18 @@ module publication_test {
     .then(claim(B, true))
     .then(inspectForge(B))
     .then(send(B))
-    .expect(b.phase == Rerun)
+    .expect(unrecoverable)
     .then(send(B))
-    .then(send(B))
-    .then(report(B, Changes, false, true))
-    .then(build(B, Set(AgentDeletion)))
-    .then(push(B, true))
-    .expect(job.checkpoint.execution == G2 and forge.commits.get(C2).trailer == G2)
+    .expect(job.lease == Failed and forge.tip == Base and forge.pr == Missing)
+
+  run omittedDiffAfterPushTest = uploading
+    .then(report(A, Omitted, false, true))
+    .then(build(A, Set(AgentDeletion)))
+    .then(push(A, false))
+    .then(expire)
+    .then(claim(B, true))
+    .then(inspectForge(B))
+    .expect(recovered and b.commit == C1)
 
   run emptyDiffTest = uploading
     .then(report(A, Empty, false, true))

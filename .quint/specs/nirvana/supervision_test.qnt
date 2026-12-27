@@ -301,6 +301,54 @@ module supervision_test {
     .then(report(A, true))
     .expect(authority.publishing and agent.workspace == Saved)
 
+  run recorded = working.then(outcome(A, Usable)).then(stopped(A))
+
+  run uncheckpointedExpiryTest = recorded
+    .then(expire)
+    .then(claim(B, true))
+    .expect(local.get(B).phase == Preparing and not(authority.publishing))
+    .then(start(B, Ready))
+    .expect(local.get(B).child == Running)
+
+  run savedExpiry = recorded
+    .then(report(A, true))
+    .then(expire)
+    .expect(authority.lease == Expired and authority.publishing)
+
+  run recovering = savedExpiry
+    .then(claim(B, true))
+    .expect(takeover and local.get(B).grant == G2 and authority.publishing)
+
+  run takeoverCannotStartTest = recovering.then(start(B, Ready).fail())
+  run takeoverBlocksCancelTest = recovering.then(cancel.fail())
+
+  run recoverPublicationTest = recovering
+    .then(recover(B, true))
+    .expect(local.get(B).phase == Finishing and local.get(B).child == Absent)
+    .then(cleanup(B))
+    .then(report(B, true))
+    .expect(authority.lease == Released and local.get(B).phase == Idle)
+    .then(renew(A, true))
+    .expect(agent.phase == Discarded)
+
+  run recoverWithoutDiffTest = recovering
+    .then(recover(B, false))
+    .expect(local.get(B).phase == Failing and local.get(B).workspace == Empty)
+    .then(report(B, true))
+    .expect(authority.lease == Released)
+
+  run lostTakeoverTest = savedExpiry
+    .then(claim(B, false))
+    .then(expire)
+    .then(claim(B, true))
+    .expect(takeover and local.get(B).grant == G3 and authority.publishing)
+
+  run restartRecoveringTest = recovering
+    .then(change(B, loseLink(local.get(B), DaemonDown)))
+    .then(restart(B))
+    .then(renew(B, true))
+    .expect(local.get(B).phase == Recovering and local.get(B).child == Absent and local.get(B).link == Online)
+
   run staleExecution = working
     .then(expire)
     .then(claim(B, true))

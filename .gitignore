@@ -12,3 +12,4 @@ __pycache__/
 .wrangler
 /.quint/*
 !/.quint/specs/
+/_apalache-out/

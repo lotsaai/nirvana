@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+
+#MISE description="Typecheck all Quint specs and run all deterministic Quint test suites"
+#MISE dir="{{config_root}}"
+
+set -euo pipefail
+
+SPEC_DIR=".quint/specs/nirvana"
+MODELS=(control_plane dispatch connection supervision publication)
+
+echo "==> Typechecking all 10 Quint files"
+for m in "${MODELS[@]}"; do
+  quint typecheck "$SPEC_DIR/$m.qnt"
+  quint typecheck "$SPEC_DIR/${m}_test.qnt"
+done
+echo "Typecheck passed (10/10)."
+
+echo "==> Running all 5 deterministic Quint test suites"
+for m in "${MODELS[@]}"; do
+  echo "--- ${m}_test ---"
+  quint test "$SPEC_DIR/${m}_test.qnt" --main "${m}_test"
+done
+
+echo "==> File digests"
+sha256sum docs/design/v0.md "$SPEC_DIR"/*.qnt

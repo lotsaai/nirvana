@@ -1,14 +1,15 @@
-// docs/design/v0.md 784–821, 850–982, 1116–1146, 1234–1243, 1251–1260.
+// docs/design/v0.md 800–836, 865–997, 1075–1094, 1143–1173, 1261–1272, 1280–1289.
 module supervision {
   type Worker = A | B
   type Grant = Free | G1 | G2 | G3
   type Lease = Active | Expired | Cancelling | Released
+  // publishing means a checkpoint is saved. Before that, expiry requeues the job.
   type Authority = { holder: Worker, grant: Grant, lease: Lease, publishing: bool }
   // Unlike a network outage, startup must drain residuals and reconfirm before recovery.
   type Link = Online | Offline | DaemonDown | Restarting
   type Child = Absent | Running | Stopping
   type Workspace = Empty | Created | Saved
-  type Phase = Idle | Preparing | Executing | HungAgent | HungTool | Steering
+  type Phase = Idle | Preparing | Recovering | Executing | HungAgent | HungTool | Steering
              | CrashWaiting | CrashConfirmed | Finishing | Failing | CancellingCleanup | Discarded
   type Outcome = NoneRecorded | Usable | Unusable | HarnessError
   type Preparation = Ready | UnsupportedModel | PrepFailed
@@ -29,7 +30,9 @@ module supervision {
 
   pure def canResume(count: int, limit: int): bool = count < limit
 
-  pure def assigned(g: Grant): Local = { ...idle, grant: g, phase: Preparing }
+  // 958–959, 1075–1083. A takeover recovers publication; any other claim prepares a run.
+  pure def assigned(g: Grant, publishing: bool): Local =
+    { ...idle, grant: g, phase: if (publishing) Recovering else Preparing }
 
   pure def prepare(l: Local, result: Preparation): Local = match result {
     | Ready => { ...l, phase: Executing, child: Running, workspace: Created }
@@ -37,7 +40,7 @@ module supervision {
     | PrepFailed => { ...l, phase: Failing }
   }
 
-  // 870–880, 925–937. Record the reason before waiting for every process to exit.
+  // 885–895, 940–952. Record the reason before waiting for every process to exit.
   pure def stop(l: Local, reason: Phase): Local = {
     ...l, phase: reason,
     child: if (l.child == Absent) Absent else Stopping,
@@ -51,7 +54,7 @@ module supervision {
     else if (cause == IdleTool) stop(l, HungTool)
     else stop(l, HungAgent)
 
-  // 899–909, 931. A result or question can win the race with a stop request.
+  // 914–924, 946. A result or question can win the race with a stop request.
   pure def record(l: Local, outcome: Outcome): Local = {
     val reason = if (outcome == Usable) Finishing else Failing
     stop({ ...l, outcome: outcome }, reason)
@@ -72,7 +75,7 @@ module supervision {
 
   pure def operational(l: Local): bool = l.link == Online or l.link == Offline
 
-  // 892–897, 954–955. A socket loss leaves the run alone; daemon loss ends it.
+  // 907–912, 969–970. A socket loss leaves the run alone; daemon loss ends it.
   pure def loseLink(l: Local, link: Link): Local = {
     val lost = { ...l, link: link }
     if (link == DaemonDown and inRun(l)) interrupt(lost, ChildCrash)
@@ -101,6 +104,17 @@ module supervision {
     local.get(w).link == Online,
     local.get(w).phase == Preparing,
     change(w, prepare(local.get(w), result)),
+  }
+
+  // 988–989, 1087–1091. Recovery continues publication or fails for lack of a
+  // diff. It never starts an execution agent.
+  action recover(w: Worker, ready: bool): bool = {
+    val l = local.get(w)
+    all {
+      l.link == Online,
+      l.phase == Recovering,
+      change(w, if (ready) { ...l, phase: Finishing, workspace: Saved } else { ...l, phase: Failing }),
+    }
   }
 
   action interruption(w: Worker, cause: Interruption): bool = {
@@ -147,7 +161,7 @@ module supervision {
     }
   }
 
-  // 803–821. A worker sends from its own record. Only the receiver compares
+  // 817–836. A worker sends from its own record. Only the receiver compares
   // the grant. Lost answers can leave a renewed lease and an offline worker.
   action renew(w: Worker, delivered: bool): bool = {
     val l = local.get(w)
@@ -165,7 +179,7 @@ module supervision {
     }
   }
 
-  // 903–909, 1141–1146. Publication itself belongs to publication.qnt.
+  // 918–924, 1168–1173. Publication itself belongs to publication.qnt.
   // Only after stopping and checkpointing may the workspace disappear.
   action cleanup(w: Worker): bool = {
     val l = local.get(w)
@@ -212,7 +226,7 @@ module supervision {
     }
   }
 
-  // 413–416, 787–800. Reassignment changes no state of the displaced worker.
+  // 415–418, 803–814. Reassignment changes no state of the displaced worker.
   action claim(w: Worker, delivered: bool): bool = {
     val g = if (authority.grant == G1) G2 else G3
     all {
@@ -220,8 +234,8 @@ module supervision {
       local.get(w).link == Online,
       authority.lease == Expired,
       authority.grant != G3,
-      authority' = { holder: w, grant: g, lease: Active, publishing: false },
-      local' = if (delivered) local.set(w, assigned(g)) else local,
+      authority' = { ...authority, holder: w, grant: g, lease: Active },
+      local' = if (delivered) local.set(w, assigned(g, authority.publishing)) else local,
     }
   }
 
@@ -231,6 +245,8 @@ module supervision {
         nondet result = Set(Ready, UnsupportedModel, PrepFailed).oneOf()
         start(w, result)
       },
+      recover(w, true),
+      recover(w, false),
       {
         nondet cause = Set(IdleAgent, IdleTool, ChildCrash, AgentError).oneOf()
         interruption(w, cause)
@@ -306,7 +322,7 @@ module supervision {
 
   action init = all {
     authority' = { holder: A, grant: G1, lease: Active, publishing: false },
-    local' = Map(A -> assigned(G1), B -> idle),
+    local' = Map(A -> assigned(G1, false), B -> idle),
   }
 
   action cancel = all {
@@ -335,6 +351,9 @@ module supervision {
       l.child != Absent implies (l.workspace == Created and l.grant != Free),
       (l.child == Running) iff inRun(l),
       not(operational(l)) implies l.child != Running,
+      (l.grant == authority.grant and authority.publishing) implies
+        (l.child == Absent and Set(Recovering, Finishing, Failing).contains(l.phase)),
+      (l.grant == authority.grant and l.phase == Recovering) implies authority.publishing,
     }
   })
 
@@ -372,4 +391,5 @@ module supervision {
   observation cancelRace = local.get(authority.holder).outcome == Usable and authority.lease == Cancelling
   observation displaced = workers.exists(w => local.get(w).child == Running and local.get(w).grant != authority.grant)
   observation staleStop = workers.exists(w => local.get(w).phase == Discarded and local.get(w).child == Stopping)
+  observation takeover = workers.exists(w => local.get(w).phase == Recovering)
 }
