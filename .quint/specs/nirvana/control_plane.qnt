@@ -1,4 +1,4 @@
-// docs/design/v0.md 319–421, 528–626, 800–814, 1075–1094, 1146–1158, 1310–1345.
+// docs/design/v0.md 291–336, 338–429, 494–521, 533–635, 815–828, 1109–1142, 1211–1221, 1375–1409.
 module control_plane {
   type Worker = A | B
   type JobId = First | Second
@@ -9,60 +9,50 @@ module control_plane {
   type Status = Unissued | Queued | Leased | Running | Publishing | Cancelling
               | Completed | Failed | Cancelled | InputRequired
   type Lease = Unclaimed | Active | Expired | Settled | Revoked
-  type Stage = NoPublication | PublishingWork | CheckpointUploaded | BranchPushed | PrCreated
-  type Call = Renew | Start | Publish | Upload | Read | Push | Verify
-            | Finish | Ask | Fail | ConfirmCancel
-  type Answer = Ok | CancelPending | Absent | BadRequest | NotConnected
+  type Call = Start | Publish | Finish | Ask | Fail | ConfirmCancel
+  type Answer = Ok | CancelPending | Stale | BadRequest | NotConnected
               | NoSuchExecution | StaleLease | LeaseExpired | BadTerminal
 
   // One grant names the lease/execution pair. A superseded grant is released as reassigned.
   type Allocation = { owner: Worker, job: JobId, recover: Grant, resume: Grant }
   type Job = {
     origin: Origin, status: Status, grant: Grant, lease: Lease,
-    started: Set[Grant], checkpoints: Set[Grant],
-    work: Grant, stage: Stage, inherited: Stage,
+    started: Set[Grant], work: Grant, pr: bool, targetBranch: bool,
   }
   type Request = {
     sender: Worker, lease: Grant, execution: Grant, op: Call, key: Key,
-    valid: bool, acceptedAgent: bool, matchingPr: bool,
+    valid: bool, acceptedAgent: bool, hasCommit: bool, hasPr: bool, matchingPr: bool,
   }
   type Decision = { answer: Answer, job: Job, renewed: bool }
+  type Entry = { status: Answer, download: Grant }
+  type Batch = { answer: Answer, entries: Grant -> Entry, updated: JobId -> Job }
 
   pure val jobs = Set(First, Second)
   pure val workers = Set(A, B)
   pure val finishes = Set(Finish, Ask, Fail, ConfirmCancel)
-  pure val steps = Set(Start, Publish, Upload, Push, Verify)
 
-  pure def fresh(origin: Origin): Job = {
+  pure def fresh(origin: Origin, target: bool): Job = {
     origin: origin, status: Queued, grant: NoneYet, lease: Unclaimed,
-    started: Set(), checkpoints: Set(), work: NoneYet,
-    stage: NoPublication, inherited: NoPublication,
+    started: Set(), work: NoneYet, pr: target, targetBranch: not(target),
   }
 
-  pure val unissued = { ...fresh(NewBranch), status: Unissued }
+  pure val unissued = { ...fresh(NewBranch, false), status: Unissued }
 
   pure def terminal(j: Job): bool =
     Set(Completed, Failed, Cancelled, InputRequired).contains(j.status)
 
-  pure def pushed(s: Stage): bool = s == BranchPushed or s == PrCreated
-
   pure def continues(j: Job): bool = j.origin == Reply or j.origin == Resume
 
-  // 325–332, 562–564. After failure or cancellation, only the terminal
-  // decision, creation key and grant can affect a later request in this model.
-  pure def closeJob(j: Job, result: Status, release: Lease): Job = {
-    val evidence = if (result == Failed or result == Cancelled) fresh(j.origin) else j
-    { ...evidence, grant: j.grant, status: result, lease: release, inherited: NoPublication }
-  }
+  pure def closeJob(j: Job, result: Status, release: Lease): Job =
+    { ...j, status: result, lease: release }
 
-  // 369–370, 1075–1078. Only a stored checkpoint keeps an expired job publishing.
-  // The stage is retained, so a renewal before reassignment revives publication.
+  // 366–380. An upload alone never makes publication durable.
   pure def expire(j: Job): Job =
     if (j.lease != Active) j
     else if (j.status == Cancelling) closeJob(j, Cancelled, Revoked)
     else {
       ...j, lease: Expired,
-      status: if (j.status == Publishing and j.stage != PublishingWork) Publishing else Queued,
+      status: if (j.status == Publishing) Publishing else Queued,
     }
 
   pure def cancel(j: Job): Job =
@@ -70,112 +60,84 @@ module control_plane {
     else if (j.status == Leased or j.status == Running) { ...j, status: Cancelling }
     else j
 
-  // 591–598. Equality is scoped to one execution and operation. Rename its first
+  // 594–601. Equality is scoped to one execution and operation. Rename its first
   // accepted key Original; every different key represents a new request.
   pure def recorded(j: Job, op: Call): bool = match op {
     | Start => j.started.contains(j.grant)
     | Publish => j.work == j.grant and j.work != NoneYet
-    | Upload => j.checkpoints.contains(j.grant)
-    | Push => pushed(j.stage) and not(pushed(j.inherited))
-    | Verify => j.stage == PrCreated and j.inherited != PrCreated
     | _ => false
   }
 
   pure def replyFor(j: Job, op: Call): Answer =
-    if ((op == Renew or op == Start) and j.status == Cancelling) CancelPending else Ok
+    if (op == Start and j.status == Cancelling) CancelPending else Ok
 
-  // 616–626. The result's question is present exactly for Ask; malformed pairs
-  // fail content validation. A read names the grant authorized in the claim.
+  // 625–635. Ask includes a question; malformed envelopes fail check 1.
   pure def checkStep(j: Job, r: Request, conflict: bool, stored: bool): Answer = {
     val started = j.started.contains(j.grant)
-    val ready = j.status == Publishing and j.checkpoints.contains(j.work)
     if (recorded(j, r.op)) {
       if (r.key != Original) BadRequest else replyFor(j, r.op)
     } else match r.op {
-      | Renew => replyFor(j, Renew)
-      | Read => if (stored) Ok else Absent
-      | Upload => Ok
       | Start =>
           if (not(r.acceptedAgent)) BadRequest
           else if (j.status == Publishing) BadTerminal
           else replyFor(j, Start)
-      | Publish => if (started) Ok else BadTerminal
-      | Push => if (ready and not(pushed(j.stage))) Ok else BadTerminal
-      | Verify =>
-          if (j.stage != BranchPushed) BadTerminal
-          else if (conflict or not(r.matchingPr)) BadRequest else Ok
-      | Fail => if (started or r.acceptedAgent) Ok else BadRequest
-      | ConfirmCancel =>
-          if (not(started or r.acceptedAgent)) BadRequest
-          else if (j.status == Cancelling) Ok else BadTerminal
-      | _ => if (ready and j.stage != BranchPushed) Ok else BadTerminal
+      | Publish =>
+          if (started and stored and (j.status == Running or j.status == Cancelling)) Ok
+          else BadTerminal
+      | _ =>
+          if (r.op == Fail or r.op == ConfirmCancel) {
+            if (r.hasCommit or r.hasPr or not(started or r.acceptedAgent)) BadRequest
+            else if (r.op == ConfirmCancel and j.status != Cancelling) BadTerminal
+            else Ok
+          } else if (j.status != Publishing) BadTerminal
+          else if (r.hasCommit and not(r.hasPr)) BadRequest
+          else if (r.hasPr and (conflict or not(r.matchingPr))) BadRequest
+          else Ok
     }
   }
 
-  pure def advance(j: Job, op: Call): Job = match op {
-    | Renew => {
-        val prior = if (j.stage != NoPublication) Publishing
-                    else if (j.started.contains(j.grant)) Running else Leased
-        { ...j, lease: Active, status: if (j.lease == Expired) prior else j.status }
-      }
-    | Read => j
+  pure def advance(j: Job, r: Request): Job = match r.op {
     | Start => {
         ...j, status: if (j.status == Cancelling) Cancelling else Running,
         started: Set(j.grant),
       }
-    | Publish => {
-        ...j, status: Publishing, work: j.grant,
-        stage: if (j.checkpoints.contains(j.grant)) CheckpointUploaded else PublishingWork,
-      }
-    | Upload => {
-        ...j, checkpoints: j.checkpoints.union(Set(j.grant)),
-        stage: if (j.stage == PublishingWork) CheckpointUploaded else j.stage,
-      }
-    | Push => { ...j, stage: BranchPushed }
-    | Verify => { ...j, stage: PrCreated }
-    | Finish => closeJob(j, Completed, Settled)
-    | Ask => closeJob(j, InputRequired, Settled)
+    | Publish => { ...j, status: Publishing, work: j.grant }
     | Fail => closeJob(j, Failed, Settled)
     | ConfirmCancel => closeJob(j, Cancelled, Settled)
+    | _ => closeJob({ ...j, pr: j.pr or r.hasPr },
+        if (r.op == Ask) InputRequired else Completed, Settled)
   }
 
   var queue: JobId -> Job
   var issued: Grant -> Allocation
   var sockets: Set[Worker]
+  var checkpoints: Set[Grant]
   // The answer belongs to the question, not to the deletable continuation.
   var reply: { execution: Grant, pr: bool }
 
   pure def peer(id: JobId): JobId = if (id == First) Second else First
 
-  def ownsPr(j: Job): bool =
-    j.origin == TargetPr or j.stage == PrCreated or (continues(j) and reply.pr)
+  pure def ownsPr(j: Job): bool = j.pr
 
   def reserved(id: JobId): bool = {
     val other = queue.get(peer(id))
     ownsPr(other) and not(terminal(other))
   }
 
-  // 1310–1345. The second entry point has an answered question from before
+  // 1375–1409. The second entry point has an answered question from before
   // this two-job window. Its archived checkpoint occupies the first grant.
   def source(id: JobId): Grant =
     if (not(continues(queue.get(id)))) NoneYet
     else if (id == First) G1 else reply.execution
 
-  pure def authorized(r: Request, a: Allocation): bool = and {
-    a.owner == r.sender,
-    if (r.op == Read) r.execution != NoneYet and
-      (r.execution == a.recover or r.execution == a.resume)
-    else r.op == Renew or r.lease == r.execution,
-  }
-
   def preflight(r: Request): Answer =
     if (not(r.valid)) BadRequest
     else if (not(sockets.contains(r.sender))) NotConnected
     else if (not(issued.keys().contains(r.lease))) NoSuchExecution
-    else if (not(authorized(r, issued.get(r.lease)))) NoSuchExecution
+    else if (issued.get(r.lease).owner != r.sender or r.lease != r.execution) NoSuchExecution
     else Ok
 
-  // 581–589, 802–808. Check 4 observes a due deadline only after checks 1–3.
+  // 582–590, 815–821. Check 4 observes a due deadline only after checks 1–3.
   // The renew effect survives a refusal at 7, even on a repeated report.
   def decide(r: Request, due: bool): Decision = {
     val a = issued.get(r.lease)
@@ -183,20 +145,19 @@ module control_plane {
     val gate = preflight(r)
     val j = if (gate == Ok and due) expire(before) else before
     val current = j.grant == r.lease
-    val stored = j.checkpoints.contains(r.execution) or r.execution == a.resume
     val answer =
       if (gate != Ok) gate
       else if (current and j.lease == Settled and finishes.contains(r.op)) {
         if (r.key == Original) Ok else BadRequest
       } else if (not(current) or terminal(j)) StaleLease
-      else if (j.lease == Expired and r.op != Renew) LeaseExpired
-      else checkStep(j, r, reserved(a.job), stored)
+      else if (j.lease == Expired) LeaseExpired
+      else checkStep(j, r, reserved(a.job), checkpoints.contains(j.grant))
     val live = gate == Ok and current and not(terminal(j))
     val apply = live and (answer == Ok or answer == CancelPending) and not(recorded(j, r.op))
     {
       answer: answer,
-      renewed: live and (j.lease == Active or r.op == Renew),
-      job: if (apply) advance(j, r.op) else j,
+      renewed: live and j.lease == Active,
+      job: if (apply) advance(j, r) else j,
     }
   }
 
@@ -205,13 +166,66 @@ module control_plane {
 
   pure def request(w: Worker, g: Grant, op: Call, key: Key): Request = {
     sender: w, lease: g, execution: g, op: op, key: key,
-    valid: true, acceptedAgent: true, matchingPr: true,
+    valid: true, acceptedAgent: true, hasCommit: false, hasPr: false, matchingPr: true,
+  }
+
+  pure def download(a: Allocation): Grant =
+    if (a.recover != NoneYet) a.recover else a.resume
+
+  pure def revive(j: Job): Job =
+    if (j.lease != Expired) j
+    else { ...j, lease: Active, status: if (j.status == Publishing) Publishing
+      else if (j.started.contains(j.grant)) Running else Leased }
+
+  // 495, 574–593. Validate the entire batch before applying any deadline.
+  def batch(w: Worker, ids: Set[Grant], due: Set[Grant]): Batch = {
+    val gate = if (ids == Set()) BadRequest
+      else if (not(sockets.contains(w))) NotConnected
+      else if (not(ids.subseteq(issued.keys()))) NoSuchExecution
+      else if (ids.exists(g => issued.get(g).owner != w)) NoSuchExecution
+      else Ok
+    val updated = if (gate != Ok) queue else jobs.mapBy(id => {
+      val j = queue.get(id)
+      if (not(ids.contains(j.grant))) j
+      else revive(if (due.contains(j.grant)) expire(j) else j)
+    })
+    val entries = (if (gate == Ok) ids else Set()).mapBy(g => {
+      val a = issued.get(g)
+      val j = updated.get(a.job)
+      if (j.grant != g or terminal(j)) { status: Stale, download: NoneYet }
+      else { status: if (j.status == Cancelling) CancelPending else Ok, download: download(a) }
+    })
+    { answer: gate, entries: entries, updated: updated }
+  }
+
+  action renew(w: Worker, ids: Set[Grant]): bool = {
+    val b = batch(w, ids, Set())
+    all {
+      b.answer == Ok,
+      queue' = b.updated,
+      issued' = issued,
+      checkpoints' = checkpoints,
+      sockets' = sockets,
+      reply' = reply,
+    }
+  }
+
+  // 306–312, 591–593. A previously issued upload may land after reassignment.
+  action upload(g: Grant): bool = all {
+    issued.keys().contains(g),
+    not(checkpoints.contains(g)),
+    checkpoints' = checkpoints.union(Set(g)),
+    queue' = queue,
+    issued' = issued,
+    sockets' = sockets,
+    reply' = reply,
   }
 
   action update(id: JobId, j: Job): bool = all {
     j != queue.get(id),
     queue' = queue.set(id, j),
     issued' = issued,
+    checkpoints' = checkpoints,
     sockets' = sockets,
     reply' = reply,
   }
@@ -236,7 +250,7 @@ module control_plane {
     }
   }
 
-  // 338, 372, 1075–1083. A takeover keeps the work and reads only its checkpoint.
+  // 494, 1109–1119. A takeover keeps the work and reads only its checkpoint.
   // A queued job starts over and reads only the execution that asked.
   action acquire(id: JobId, w: Worker): bool = {
     val j = queue.get(id)
@@ -246,11 +260,10 @@ module control_plane {
       sockets.contains(w),
       not(issued.keys().contains(g)),
       j.status == Queued or j.lease == Expired,
-      queue' = queue.set(id, if (recovering) {
-        ...j, grant: g, lease: Active,
-        inherited: if (pushed(j.stage)) j.stage else NoPublication,
-        checkpoints: j.checkpoints.intersect(Set(j.work)),
-      } else { ...fresh(j.origin), grant: g, lease: Active, status: Leased }),
+      queue' = queue.set(id, { ...j, grant: g, lease: Active,
+        status: if (recovering) Publishing else Leased,
+        started: if (recovering) j.started else Set() }),
+      checkpoints' = checkpoints,
       issued' = issued.put(g, {
         owner: w, job: id,
         recover: if (recovering) j.work else NoneYet,
@@ -261,7 +274,7 @@ module control_plane {
     }
   }
 
-  // 323–324, 340. Expiry can requeue a job, but cannot make it unclaimed.
+  // 342–344, 359. Expiry can requeue a job, but cannot make it unclaimed.
   action delete(id: JobId): bool = all {
     queue.get(id).status == Queued,
     queue.get(id).lease == Unclaimed,
@@ -271,10 +284,10 @@ module control_plane {
   pure def resumable(j: Job): bool =
     continues(j) and (j.status == Failed or j.status == Cancelled)
 
-  // 510–515. Creating a job is one method, whether or not it names a PR.
+  // 516–521. Creating a job is one method, whether or not it names a PR.
   pure def method(origin: Origin): Origin = if (origin == TargetPr) NewBranch else origin
 
-  // 511–516, 1312–1317. Keys are canonical while their jobs exist. Fresh
+  // 516–521, 1375–1382. Keys are canonical while their jobs exist. Fresh
   // tests admission independently of the two slots available for creation.
   def admission(origin: Origin, key: Key): Admission = {
     val first = queue.get(First)
@@ -300,10 +313,12 @@ module control_plane {
   action create(origin: Origin): bool = {
     val first = queue.get(First)
     val id = if (origin == NewBranch or (origin == Resume and first.status == Unissued)) First else Second
+    val target = origin == TargetPr or (origin == Reply and ownsPr(first)) or (origin == Resume and reply.pr)
     all {
       queue.get(id).status == Unissued,
       admission(origin, if (id == First) Original else Other) == Create,
-      queue' = queue.set(id, fresh(origin)),
+      queue' = queue.set(id, fresh(origin, target)),
+      checkpoints' = checkpoints,
       reply' = if (origin == Reply) { execution: first.work, pr: ownsPr(first) } else reply,
       issued' = issued,
       sockets' = sockets,
@@ -313,12 +328,14 @@ module control_plane {
   action socket(w: Worker): bool = all {
     sockets' = if (sockets.contains(w)) sockets.exclude(Set(w)) else sockets.union(Set(w)),
     queue' = queue,
+    checkpoints' = checkpoints,
     issued' = issued,
     reply' = reply,
   }
 
   action begin(origin: Origin, archivedPr: bool): bool = all {
-    queue' = Map(First -> fresh(origin), Second -> unissued),
+    queue' = Map(First -> fresh(origin, archivedPr), Second -> unissued),
+    checkpoints' = if (origin == Resume) Set(G1) else Set(),
     reply' = { execution: if (origin == Resume) G1 else NoneYet, pr: archivedPr },
     issued' = (if (origin == Resume) Set(G1) else Set()).mapBy(g =>
       { owner: A, job: First, recover: NoneYet, resume: NoneYet }),
@@ -336,16 +353,41 @@ module control_plane {
       acquire(id, A),
       acquire(id, B),
       all {
-        j.lease == Active or j.lease == Expired,
-        nondet op = (if (j.lease == Expired) Set(Renew) else steps.union(finishes)).oneOf()
-        deliver(request(issued.get(j.grant).owner, j.grant, op, Original)),
+        j.lease == Active,
+        nondet op = Set(Start, Publish, Finish, Ask, Fail, ConfirmCancel).oneOf()
+        val r = request(issued.get(j.grant).owner, j.grant, op, Original)
+        any {
+          deliver(r),
+          all {
+            op == Finish or op == Ask,
+            deliver({ ...r, hasPr: true }),
+          },
+        },
       },
+    }
+  }
+
+  def owned(w: Worker): Set[Grant] = issued.keys().filter(g => issued.get(g).owner == w)
+
+  // Only batches that revive a lease change the untimed graph. Other answers
+  // are checked on the same snapshot by checkOrder and directed runs.
+  action renewExpired(w: Worker): bool = {
+    val mine = owned(w)
+    val expired = jobs.filter(id => queue.get(id).lease == Expired).map(id => queue.get(id).grant)
+    all {
+      sockets.contains(w),
+      mine.intersect(expired) != Set(),
+      nondet ids = mine.powerset().oneOf()
+      all { ids.intersect(expired) != Set(), renew(w, ids) },
     }
   }
 
   action step = any {
     socket(A),
     socket(B),
+    { nondet g = issued.keys().exclude(checkpoints).oneOf() upload(g) },
+    renewExpired(A),
+    renewExpired(B),
     create(NewBranch),
     create(TargetPr),
     create(Reply),
@@ -366,7 +408,7 @@ module control_plane {
     and {
       terminal(j) == (j.lease == Settled or j.lease == Revoked),
       j.lease == Expired implies
-        (j.status == (if (j.stage == NoPublication or j.stage == PublishingWork) Queued else Publishing)),
+        (j.status == (if (j.work == NoneYet) Queued else Publishing)),
       j.status == Cancelling implies j.lease == Active,
       j.status == Running implies j.started.contains(j.grant),
       j.status == Publishing implies j.work != NoneYet,
@@ -378,11 +420,10 @@ module control_plane {
   invariant publicationEvidence = jobs.forall(id => {
     val j = queue.get(id)
     and {
-      j.stage != NoPublication implies j.started.contains(j.work),
-      j.stage == PublishingWork implies (j.work == j.grant and not(j.checkpoints.contains(j.work))),
-      (j.stage == CheckpointUploaded or pushed(j.stage)) implies j.checkpoints.contains(j.work),
-      (j.status == Completed or j.status == InputRequired) implies
-        (j.stage == CheckpointUploaded or j.stage == PrCreated),
+      checkpoints.subseteq(issued.keys()),
+      j.work != NoneYet implies (j.started.contains(j.work) and checkpoints.contains(j.work)),
+      Set(Publishing, Completed, InputRequired).contains(j.status) implies j.work != NoneYet,
+      j.status == Publishing implies cancel(j) == j,
     }
   })
 
@@ -401,7 +442,10 @@ module control_plane {
       },
       jobs.forall(id => {
         val j = queue.get(id)
-        continues(j) and reply.pr implies ownsPr(j) and (terminal(j) or admission(TargetPr, Fresh) == PrConflict)
+        (continues(j) and source(id) == reply.execution) implies and {
+          j.targetBranch == not(reply.pr),
+          reply.pr implies ownsPr(j) and (terminal(j) or admission(TargetPr, Fresh) == PrConflict),
+        }
       }),
     }
   }
@@ -419,48 +463,55 @@ module control_plane {
   pure def noEffect(d: Decision, j: Job, reason: Answer): bool =
     d.answer == reason and not(d.renewed) and d.job == j
 
-  // 1340–1345. Compare every requested execution with the one named in this
-  // claim, including after reassignment. A live holder always finds it stored.
-  def readAccess(g: Grant, a: Allocation, j: Job): bool = {
-    val r = request(a.owner, g, Read, Original)
-    val other = if (a.owner == A) B else A
-    val target = if (a.resume != NoneYet) a.resume else a.recover
-    val foreign = decide({ ...r, sender: other, execution: target }, false)
+  // 1114–1119, 1400–1409. A continuation that begins its own publication
+  // still has its original claim. Only the replacement gets a recovery grant.
+  def claimScope(g: Grant, a: Allocation, j: Job): bool = {
+    val recovering = j.work != NoneYet and j.work != g
+    val target = if (recovering) j.work else source(a.job)
     and {
-      a.resume == NoneYet or a.recover == NoneYet,
-      noEffect(foreign, j, if (sockets.contains(other)) NoSuchExecution else NotConnected),
-      if (not(sockets.contains(a.owner)))
-        noEffect(decide({ ...r, execution: target }, false), j, NotConnected)
-      else Set(NoneYet, G1, G2, G3, G4).forall(x => {
-        val d = decide({ ...r, execution: x }, false)
-        if (x == NoneYet or (x != a.resume and x != a.recover)) noEffect(d, j, NoSuchExecution)
-        else if (j.grant != g or terminal(j)) noEffect(d, j, StaleLease)
-        else if (j.lease == Expired) noEffect(d, j, LeaseExpired)
+      a.resume == (if (recovering) NoneYet else target),
+      a.recover == (if (recovering) target else NoneYet),
+      download(a) == target,
+      target == NoneYet or checkpoints.contains(target),
+      (recovering and j.lease == Active and sockets.contains(a.owner)) implies
+        Set(Start, Publish).forall(op => {
+          val d = decide(request(a.owner, g, op, Original), false)
+          d.answer == BadTerminal and d.renewed and d.job == j
+        }),
+    }
+  }
+
+  def batchScope(w: Worker): bool = {
+    val ids = owned(w)
+    val b = batch(w, ids, Set())
+    if (ids == Set() or not(sockets.contains(w)))
+      b.answer == (if (ids == Set()) BadRequest else NotConnected) and b.updated == queue and b.entries.keys() == Set()
+    else and {
+      b.answer == Ok and b.entries.keys() == ids,
+      ids != issued.keys() implies {
+        val refused = batch(w, issued.keys(), ids)
+        refused.answer == NoSuchExecution and refused.entries.keys() == Set() and refused.updated == queue
+      },
+      ids.forall(g => {
+        val a = issued.get(g)
+        val j = queue.get(a.job)
+        val entry = b.entries.get(g)
+        if (j.grant != g or terminal(j)) entry == { status: Stale, download: NoneYet }
         else and {
-          d.renewed,
-          d.job == j,
-          d.answer == Ok,
+          b.updated.get(a.job).lease == Active,
+          entry.status == (if (j.status == Cancelling) CancelPending else Ok),
+          entry.download == (if (a.resume != NoneYet) a.resume else a.recover),
         }
+      }),
+      jobs.forall(id => {
+        val j = queue.get(id)
+        (not(ids.contains(j.grant)) or j.lease != Expired) implies b.updated.get(id) == j
       }),
     }
   }
 
-  // 546, 1080–1083. A takeover names only the work it recovers and never starts
-  // an agent. Any other claim names only the execution that asked.
-  def claimScope(g: Grant, a: Allocation, j: Job): bool =
-    if (j.work == NoneYet or j.work == g) a.recover == NoneYet and a.resume == source(a.job)
-    else {
-      val start = decide(request(a.owner, g, Start, Original), false)
-      and {
-        a.recover == j.work,
-        a.resume == NoneYet,
-        j.lease == Active implies (start.answer == BadTerminal and start.renewed and start.job == j),
-      }
-    }
-
-  // 581–589. A deadline competes with validation; an out-of-order result
-  // competes with expiry. Neither a refusal nor a replay is a state variable.
-  invariant checkOrder = issued.keys().forall(g => {
+  // 582–590. Compare refusal precedence and renewal on the same snapshot.
+  invariant checkOrder = workers.forall(w => batchScope(w)) and issued.keys().forall(g => {
     val a = issued.get(g)
     val j = queue.get(a.job)
     val other = if (a.owner == A) B else A
@@ -469,16 +520,14 @@ module control_plane {
     and {
       noEffect(decide({ ...finish, valid: false }, true), j, BadRequest),
       noEffect(decide({ ...finish, sender: other }, true), j, wrong),
-      readAccess(g, a, j),
+      g == j.grant implies claimScope(g, a, j),
       if (not(sockets.contains(a.owner))) noEffect(decide(finish, true), j, NotConnected)
       else if (g != j.grant or j.lease == Revoked) noEffect(decide(finish, false), j, StaleLease)
       else and {
-        // A failed job no longer records which work its last grant recovered.
-        j.status == Failed or claimScope(g, a, j),
         if (j.lease == Settled) and {
           noEffect(decide(finish, true), j, Ok),
           noEffect(decide({ ...finish, key: Other }, true), j, BadRequest),
-          noEffect(decide({ ...finish, op: Renew }, false), j, StaleLease),
+          noEffect(decide({ ...finish, op: Publish }, false), j, StaleLease),
         }
         else {
           val cancelling = j.status == Cancelling
@@ -506,10 +555,6 @@ module control_plane {
   observation takeover = jobs.exists(id => {
     val j = queue.get(id)
     j.status == Publishing and j.work != j.grant and j.lease == Active
-  })
-  observation requeuedPublication = jobs.exists(id => {
-    val j = queue.get(id)
-    j.status == Queued and j.stage == PublishingWork
   })
   observation cancellingStart = jobs.exists(id => {
     val j = queue.get(id)

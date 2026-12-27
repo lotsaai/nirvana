@@ -57,7 +57,7 @@ module supervision_test {
     .expect(exhausted and agent.child == Stopping)
     .then(stopped(A))
     .then(renew(A, true))
-    .then(report(A, true))
+    .then(uploadCheckpoint(A, true))
     .then(cleanup(A))
     .then(report(A, true))
     .expect(authority.lease == Released)
@@ -134,8 +134,8 @@ module supervision_test {
     .expect(agent.link == DaemonDown and agent.child == Absent)
     .then(restart(A))
     .then(renew(A, true))
-    .then(report(A, true))
-    .expect(agent.phase == Failing and agent.workspace == Saved and not(authority.publishing))
+    .then(uploadCheckpoint(A, true))
+    .expect(agent.phase == Failing and agent.checkpoint == Stored and not(authority.publishing))
     .then(cleanup(A))
     .then(report(A, true))
     .expect(authority.lease == Released)
@@ -212,11 +212,20 @@ module supervision_test {
   run unusableResultTest = working
     .then(outcome(A, Unusable))
     .then(stopped(A))
-    .then(report(A, true))
-    .expect(agent.phase == Failing and agent.workspace == Saved and not(authority.publishing))
+    .then(uploadCheckpoint(A, true))
+    .expect(agent.phase == Failing and agent.checkpoint == Stored and not(authority.publishing))
     .then(cleanup(A))
     .then(report(A, true))
     .expect(authority.lease == Released)
+
+  run failedCheckpointDoesNotChangeFailureTest = unsolicitedError
+    .then(stopped(A))
+    .then(uploadCheckpoint(A, false))
+    .expect(agent.outcome == HarnessError and agent.link == Online and not(authority.publishing))
+    .then(cleanup(A))
+    .expect(failedWithoutCheckpoint)
+    .then(report(A, true))
+    .expect(authority.lease == Released and authority.settlement == Failed)
 
   run resultDuringHangStopTest = working
     .then(interruption(A, IdleTool))
@@ -236,7 +245,7 @@ module supervision_test {
     .expect(agent.phase == CancellingCleanup and agent.child == Stopping)
     .then(stopped(A))
     .then(renew(A, true))
-    .then(report(A, true))
+    .then(uploadCheckpoint(A, true))
     .then(cleanup(A))
     .expect(agent.phase == CancellingCleanup and not(authority.publishing))
     .then(report(A, true))
@@ -244,17 +253,26 @@ module supervision_test {
 
   run cancelCleanupTest = cancelWithoutResult
     .then(stopped(A))
-    .then(report(A, true))
-    .expect(agent.workspace == Saved and authority.lease == Cancelling and not(authority.publishing))
+    .then(uploadCheckpoint(A, true))
+    .expect(agent.checkpoint == Stored and authority.lease == Cancelling and not(authority.publishing))
     .then(cleanup(A))
     .then(report(A, true))
-    .expect(authority.lease == Released and agent.phase == Idle)
+    .expect(authority.lease == Released and authority.settlement == Cancelled and agent.phase == Idle)
+
+  run failedCheckpointDoesNotChangeCancellationTest = cancelWithoutResult
+    .then(stopped(A))
+    .then(uploadCheckpoint(A, false))
+    .expect(agent.link == Online and authority.lease == Cancelling and not(authority.publishing))
+    .then(cleanup(A))
+    .expect(cancelledWithoutCheckpoint)
+    .then(report(A, true))
+    .expect(authority.lease == Released and authority.settlement == Cancelled)
 
   run cancelExpiryTest = cancelWithoutResult
     .then(stopped(A))
-    .then(report(A, true))
+    .then(uploadCheckpoint(A, true))
     .then(expire)
-    .expect(authority.lease == Released)
+    .expect(authority.lease == Released and authority.settlement == Cancelled)
 
   run resultWins = cancelWithoutResult
     .then(outcome(A, Usable))
@@ -262,15 +280,16 @@ module supervision_test {
     .then(stopped(A))
 
   run publishBeforeExpiryTest = resultWins
-    .then(report(A, true))
-    .expect(authority.lease == Active and authority.publishing and agent.workspace == Saved)
+    .then(uploadCheckpoint(A, true))
+    .then(publish(A, true))
+    .expect(authority.lease == Active and authority.publishing and agent.checkpoint == Verified)
     .then(expire)
     .expect(authority.lease == Expired and authority.publishing)
     .then(renew(A, true))
     .expect(authority.lease == Active and agent.phase == Finishing)
     .then(cleanup(A))
     .then(report(A, true))
-    .expect(authority.lease == Released)
+    .expect(authority.lease == Released and authority.settlement == Succeeded)
 
   run recordedBeforeCancelTest = working
     .then(outcome(A, Usable))
@@ -283,14 +302,16 @@ module supervision_test {
     .then(stopped(A))
     .then(renew(A, true))
     .expect(agent.phase == Finishing and agent.outcome == Usable and agent.resumes == 0)
-    .then(report(A, true))
-    .expect(authority.publishing and agent.workspace == Saved)
+    .then(uploadCheckpoint(A, true))
+    .then(publish(A, true))
+    .expect(authority.publishing and agent.checkpoint == Verified)
     .then(cancel.fail())
 
   run lostPublicationReply = resultWins
-    .then(report(A, false))
+    .then(uploadCheckpoint(A, true))
+    .then(publish(A, false))
     .expect(authority.lease == Active and authority.publishing)
-    .expect(agent.link == Offline and agent.workspace == Created)
+    .expect(agent.link == Offline and agent.checkpoint == Stored)
 
   run lostReplyStillBlocksCancelTest = lostPublicationReply.then(cancel.fail())
 
@@ -298,12 +319,38 @@ module supervision_test {
     .then(expire)
     .expect(authority.lease == Expired)
     .then(renew(A, true))
-    .then(report(A, true))
-    .expect(authority.publishing and agent.workspace == Saved)
+    .then(publish(A, true))
+    .expect(authority.publishing and agent.checkpoint == Verified)
 
   run recorded = working.then(outcome(A, Usable)).then(stopped(A))
 
-  run uncheckpointedExpiryTest = recorded
+  run checkpointStored = recorded.then(uploadCheckpoint(A, true)).expect(storedBeforePublication)
+
+  run publishRequiresStoredCheckpointTest = recorded.then(publish(A, true).fail())
+
+  run cleanupRequiresAcceptedPublicationTest = checkpointStored.then(cleanup(A).fail())
+
+  run offlinePublicationCleanupTest = checkpointStored
+    .then(publish(A, true))
+    .then(disconnect)
+    .then(cleanup(A).fail())
+
+  run finishRequiresCleanupTest = checkpointStored.then(report(A, true).fail())
+
+  run finishAfterPublicationTest = checkpointStored
+    .then(publish(A, true))
+    .then(cleanup(A))
+    .then(report(A, true))
+    .expect(authority.settlement == Succeeded)
+
+  run requiredUploadFailureFinishesFailedTest = recorded
+    .then(uploadCheckpoint(A, false))
+    .expect(agent.outcome == Usable and not(authority.publishing))
+    .then(cleanup(A))
+    .then(report(A, true))
+    .expect(authority.lease == Released and authority.settlement == Failed)
+
+  run storedButUnpublishedExpiryTest = checkpointStored
     .then(expire)
     .then(claim(B, true))
     .expect(local.get(B).phase == Preparing and not(authority.publishing))
@@ -311,7 +358,8 @@ module supervision_test {
     .expect(local.get(B).child == Running)
 
   run savedExpiry = recorded
-    .then(report(A, true))
+    .then(uploadCheckpoint(A, true))
+    .then(publish(A, true))
     .then(expire)
     .expect(authority.lease == Expired and authority.publishing)
 
@@ -323,19 +371,25 @@ module supervision_test {
   run takeoverBlocksCancelTest = recovering.then(cancel.fail())
 
   run recoverPublicationTest = recovering
-    .then(recover(B, true))
+    .then(recover(B, Restored))
     .expect(local.get(B).phase == Finishing and local.get(B).child == Absent)
     .then(cleanup(B))
     .then(report(B, true))
-    .expect(authority.lease == Released and local.get(B).phase == Idle)
+    .expect(authority.lease == Released and authority.settlement == Succeeded and local.get(B).phase == Idle)
     .then(renew(A, true))
     .expect(agent.phase == Discarded)
 
-  run recoverWithoutDiffTest = recovering
-    .then(recover(B, false))
+  run recoverWithoutBaseTest = recovering
+    .then(recover(B, BaseUnavailable))
     .expect(local.get(B).phase == Failing and local.get(B).workspace == Empty)
     .then(report(B, true))
-    .expect(authority.lease == Released)
+    .expect(authority.lease == Released and authority.settlement == Failed)
+
+  run recoverFailedDownloadTest = recovering
+    .then(recover(B, DownloadFailed))
+    .expect(local.get(B).phase == Failing and local.get(B).child == Absent)
+    .then(report(B, true))
+    .expect(authority.lease == Released and authority.settlement == Failed)
 
   run lostTakeoverTest = savedExpiry
     .then(claim(B, false))
@@ -378,6 +432,7 @@ module supervision_test {
     .expect(displaced and authority.grant == G3)
     .then(outcome(A, Usable))
     .then(stopped(A))
-    .then(report(A, true))
+    .then(uploadCheckpoint(A, true))
+    .then(publish(A, true))
     .expect(agent.phase == Discarded and agent.outcome == NoneRecorded and not(authority.publishing))
 }

@@ -4,316 +4,301 @@ module publication_test {
   val a = locals.get(A)
   val b = locals.get(B)
 
-  action send(w: Worker): bool = report(w, NotStored, false, true)
+  action send(w: Worker): bool = control(w, true)
+  action download(w: Worker): bool = inspect(w, Stored, true)
 
-  // Choose the inspection and composition alternatives of workerStep explicitly.
-  action inspectForge(w: Worker): bool = {
-    val l = locals.get(w)
-    all {
-      l.online,
-      Set(InspectCheckpoint, InspectBranch, InspectPr, CheckPush).contains(l.phase),
-      install(w, inspect(l, forge), job, forge),
-    }
-  }
+  run prepared = begin(Base, false).then(resumeWork(A, Changes))
+    .expect(a.session == AnsweredQuestion and a.base == Base and job.stored.bundle == NotStored)
+    .then(compose(A, Clean))
+    .expect(a.phase == Upload and job.stored.bundle == NotStored and forge.tip == NoCommit)
+  run stored = prepared.then(upload(A, Stored))
+    .expect(a.phase == Publish and not(durable) and job.stored.bundle == Changes)
+  run publishing = stored.then(send(A))
+    .expect(a.phase == Pushing and durable and job.work == G1 and job.result.commit == NoCommit)
+  run pushed = publishing.then(push(A, PushAck))
+    .expect(pushedStage and a.phase == OpenPr and job.result.commit == NoCommit)
 
-  action build(w: Worker, deleted: Set[File]): bool = {
-    val l = locals.get(w)
-    all {
-      l.online,
-      l.phase == Publisher or l.phase == Merge,
-      install(w, compose(l, forge, deleted), job, forge),
-    }
-  }
-
-  run uploading = begin(Base, false)
+  run normalPublicationTest = pushed.then(pr(A, PrAck))
+    .expect(a.phase == Finish and forge.pr.status == Open and forge.pr.body == Formatted(PublisherMessage))
     .then(send(A))
-    .expect(a.session == AnsweredQuestion and a.base == Base)
+    .expect(finished and job.result.commit == C1 and job.result.pr == forge.pr and evidence)
+
+  run unpublishedExpiryTest = stored
+    .then(expire).then(claim(B, true))
+    .expect(b.phase == Continue and not(takeover) and job.work == Unassigned)
     .then(send(A))
-    .expect(a.phase == Upload and job.stage == Publishing)
+    .expect(a.phase == Idle and not(durable) and forge.tip == NoCommit)
+    .then(resumeWork(B, Changes)).then(compose(B, Clean)).then(upload(B, Stored)).then(send(B))
+    .expect(job.work == G2 and job.stored.revision.id == C2)
 
-  run checkpointed = uploading.then(report(A, Changes, false, true))
-  run prepared = checkpointed.then(build(A, Set(AgentDeletion)))
-  run pushed = prepared.then(push(A, true)).then(send(A))
-    .expect(pushedStage and job.stage == BranchPushed and job.commit == C1)
+  run reviveUnpublishedLeaseTest = stored
+    .then(expire).then(send(A))
+    .expect(not(a.online) and not(durable))
+    .then(renew(A)).then(send(A))
+    .expect(a.phase == Pushing and job.work == G1 and job.stored.work == G1)
 
-  run readyToOpen = pushed.then(pr(A, true)).expect(a.phase == OpenPr)
+  run lostPublishReplyTest = stored
+    .then(control(A, false))
+    .expect(durable and not(a.online) and forge.tip == NoCommit)
+    .then(renew(A)).then(send(A))
+    .expect(a.phase == Pushing and job.work == G1 and job.stored.revision.id == C1)
 
-  run normalPublicationTest = readyToOpen
-    .then(pr(A, true))
-    .expect(forge.pr == Open and a.phase == VerifyPr)
-    .then(pr(A, true))
+  run lostClaimReplyTest = publishing
+    .then(expire).then(claim(B, false))
+    .expect(job.grant == G2 and b.phase == Idle and takeover)
+    .then(expire).then(renew(A)).then(claim(A, true))
+    .expect(twice and a.phase == InspectState and a.work == G1)
+
+  run lostUploadReplyTest = prepared
+    .then(upload(A, StoreReplyLost))
+    .expect(a.phase == Upload and a.online and a.retries == 1 and not(durable) and job.stored.bundle == Changes)
+    .then(upload(A, Stored)).then(send(A))
+    .expect(a.phase == Pushing and a.retries == 0 and job.stored.revision.id == C1)
+
+  run uploadTransportExhaustionTest = prepared
+    .then(upload(A, TransferExhausted))
+    .expect(a.phase == Upload and a.online and a.retries == 1 and job.stored.bundle == NotStored)
+    .then(upload(A, TransferExhausted))
+    .expect(storageExhausted and a.online)
     .then(send(A))
-    .expect(job.stage == PrCreated and job.lease == Active)
+    .expect(job.lease == Failed and not(durable) and forge.tip == NoCommit and forge.pr.status == Missing)
+
+  run uploadNonretryableTest = prepared
+    .then(upload(A, StorageError))
+    .expect(a.phase == Fail(StorageRejected) and a.retries == 0)
     .then(send(A))
-    .expect(finished and forge.commits.get(C1).trailer == G1)
+    .expect(job.lease == Failed and not(durable) and job.result.commit == NoCommit)
 
-  run uncheckpointedExpiryTest = uploading
-    .then(expire)
-    .expect(job.stage == BeforePublication)
-    .then(claim(B, true))
-    .expect(b.phase == Continue and job.work == Unassigned and not(takeover))
-    .then(send(B))
-    .expect(b.phase == Begin and b.session == AnsweredQuestion)
-    .then(send(B))
-    .then(report(B, Changes, false, true))
-    .expect(job.stage == CheckpointUploaded and job.work == G2 and job.checkpoint.execution == G2)
-
-  // Renewal restores publication only if the holder had begun it.
-  run revivePublicationTest = begin(Base, false)
+  run continuationDownloadFailureTest = begin(Draft, false)
+    .then(resumeDownloadFailed(A))
+    .expect(a.session == NotRestored and a.retries == 0)
     .then(send(A))
-    .then(expire)
-    .then(renew(A))
-    .expect(job.stage == BeforePublication and job.lease == Active)
+    .expect(job.lease == Failed and not(durable) and forge.tip == Draft)
+
+  run inspecting = publishing.then(expire).then(claim(B, true))
+    .expect(takeover and b.phase == InspectState and b.session == NotRestored and b.work == G1)
+
+  run downloadTransportExhaustionTest = inspecting
+    .then(inspect(B, TransferExhausted, true))
+    .expect(b.phase == InspectState and b.online and b.retries == 1)
+    .then(inspect(B, TransferExhausted, true))
+    .expect(storageExhausted)
+    .then(send(B))
+    .expect(job.lease == Failed and job.stored.bundle == Changes and job.stored.revision.id == C1 and evidence)
+
+  run downloadNonretryableTest = inspecting
+    .then(inspect(B, StorageError, true))
+    .expect(b.phase == Fail(StorageRejected) and b.retries == 0)
+    .then(send(B))
+    .expect(job.lease == Failed and job.work == G1 and job.stored.revision.id == C1)
+
+  run missingBaseTest = inspecting
+    .then(inspect(B, Stored, false))
+    .expect(baseUnavailable and b.retries == 0 and forge.tip == NoCommit)
+    .then(send(B))
+    .expect(job.lease == Failed and job.stored.bundle == Changes and job.stored.base == Base)
+
+  run absentBranchImportsExactBundleTest = inspecting
+    .then(inspect(B, TransferExhausted, true)).then(download(B))
+    .expect(b.phase == Pushing and b.retries == 0 and b.revision == job.stored.revision and forge.tip == NoCommit)
+    .then(push(B, PushAck)).then(pr(B, PrAck)).then(send(B))
+    .expect(finished and job.grant == G2 and job.work == G1 and job.result.commit == C1)
+    .expect(forge.commits.get(C1) == job.stored.revision and history(forge) == Set(Base, C1))
+
+  run twiceReplacedTest = inspecting
+    .then(renew(A)).then(expire).then(claim(A, true))
+    .expect(twice and job.stored.work == G1)
+    .then(download(A)).then(push(A, PushAck)).then(pr(A, PrAck)).then(send(A))
+    .expect(finished and job.grant == G3 and job.result.commit == C1)
+    .expect(forge.commits.get(C1).trailer == G1)
+
+  run publisher = begin(Base, false).then(resumeWork(A, Changes))
+  run publisherRejectsDirtyWorkTest = publisher
+    .then(compose(A, Dirty))
+    .expect(a.phase == Publisher and a.retries == 1 and job.stored.bundle == NotStored)
+    .then(compose(A, Clean))
+    .expect(a.phase == Upload and a.retries == 0)
+    .then(upload(A, Stored))
+    .expect(job.stored.revision.clean)
+
+  run publisherRejectsExtraDeletionTest = publisher
+    .then(compose(A, ExtraDeleted)).then(compose(A, ExtraDeleted))
+    .expect(exhausted and job.stored.bundle == NotStored)
     .then(send(A))
-    .then(expire)
-    .expect(job.stage == BeforePublication)
-    .then(renew(A))
-    .expect(job.stage == Publishing)
-    .then(report(A, Changes, false, true))
-    .expect(job.stage == CheckpointUploaded and job.checkpoint.execution == G1)
+    .expect(job.lease == Failed and forge.tip == NoCommit)
 
-  run restoring = checkpointed
-    .then(expire)
-    .then(claim(B, true))
-    .expect(takeover and b.phase == InspectCheckpoint)
-    .then(inspectForge(B))
-    .expect(b.phase == Restore)
-
-  run missingCheckpointTest = restoring
-    .then(report(B, NotStored, true, true))
-    .expect(unrecoverable)
-    .then(send(B))
-    .expect(job.lease == Failed and forge.tip == Base)
-
-  run lostReadIsNotAbsenceTest = restoring
-    .then(report(B, NotStored, true, false))
-    .expect(b.phase == Restore and not(b.online))
-    .then(renew(B))
-    .then(send(B))
-    .expect(b.phase == Publisher and b.work == G1 and b.base == Base)
-
-  run omittedDiffTest = uploading
-    .then(report(A, Omitted, false, true))
-    .then(expire)
-    .then(claim(B, true))
-    .then(inspectForge(B))
-    .then(send(B))
-    .expect(unrecoverable)
-    .then(send(B))
-    .expect(job.lease == Failed and forge.tip == Base and forge.pr == Missing)
-
-  run omittedDiffAfterPushTest = uploading
-    .then(report(A, Omitted, false, true))
-    .then(build(A, Set(AgentDeletion)))
-    .then(push(A, false))
-    .then(expire)
-    .then(claim(B, true))
-    .then(inspectForge(B))
-    .expect(recovered and b.commit == C1)
-
-  run emptyDiffTest = uploading
-    .then(report(A, Empty, false, true))
-    .then(expire)
-    .then(claim(B, true))
-    .then(inspectForge(B))
-    .then(send(B))
-    .expect(b.phase == Finish)
-    .then(send(B))
-    .expect(finished and forge.tip == Base and forge.pr == Missing)
-
-  run lostUploadReplyTest = uploading
-    .then(report(A, Omitted, false, false))
-    .expect(a.pending == Omitted and job.checkpoint.diff == Omitted and not(a.online))
-    .then(renew(A))
+  run publisherErrorsTest = publisher
+    .then(compose(A, ToolError)).then(compose(A, ResumeLimit))
+    .expect(exhausted)
     .then(send(A))
-    .expect(a.pending == NotStored and a.phase == Publisher and job.checkpoint.diff == Omitted)
+    .expect(job.lease == Failed and not(durable) and job.stored.bundle == NotStored)
 
-  run twiceReplacedTest = checkpointed
-    .then(expire)
-    .then(claim(B, true))
-    .then(renew(A))
-    .then(expire)
-    .then(claim(A, true))
-    .expect(twice and job.stage == CheckpointUploaded)
-    .then(inspectForge(A))
-    .then(send(A))
-    .then(build(A, Set(AgentDeletion)))
-    .then(push(A, true))
-    .then(send(A))
-    .expect(job.commit == C3 and forge.commits.get(C3).trailer == G1)
-
-  run recoverUnreportedPushTest = prepared
-    .then(push(A, false))
-    .then(externalPush)
-    .then(expire)
-    .then(claim(B, true))
-    .then(inspectForge(B))
-    .expect(recovered and b.commit == C1 and forge.tip == External)
-    .then(send(B))
-    .expect(job.commit == C1 and job.stage == BranchPushed)
-
-  run unrelatedPushTest = checkpointed
-    .then(externalPush)
-    .then(expire)
-    .then(claim(B, true))
-    .then(inspectForge(B))
-    .expect(b.phase == Restore and job.stage == CheckpointUploaded)
-
-  run lostPushResponseTest = prepared
-    .then(push(A, false))
-    .expect(a.phase == CheckPush and job.stage == CheckpointUploaded)
-    .then(inspectForge(A))
-    .expect(a.phase == ReportPush and a.commit == C1)
-    .then(send(A))
-    .expect(job.commit == C1 and job.stage == BranchPushed)
-
-  run lostPushReportTest = prepared
-    .then(push(A, true))
-    .then(report(A, NotStored, false, false))
-    .expect(job.stage == BranchPushed and not(a.online))
-    .then(renew(A))
-    .then(send(A))
-    .expect(a.phase == ReadPr and job.commit == C1)
-
-  run branchTakeoverTest = pushed
-    .then(expire)
-    .then(claim(B, true))
-    .expect(b.phase == InspectBranch)
-    .then(inspectForge(B))
-    .expect(b.phase == ReadPr)
-    .then(pr(B, true))
-    .then(pr(B, true))
-    .then(pr(B, true))
-    .then(send(B))
-    .then(send(B))
-    .expect(finished and job.commit == C1 and history(forge) == Set(Base, C1))
-
-  run verifiedTakeoverTest = readyToOpen
-    .then(pr(A, true))
-    .then(pr(A, true))
-    .then(send(A))
-    .then(expire)
-    .then(claim(B, true))
-    .expect(b.phase == InspectPr)
-    .then(inspectForge(B))
-    .expect(b.phase == Finish)
-    .then(send(B))
-    .expect(finished and forge.pr == Open and job.commit == C1)
-
-  run livePublisherRaceTest = prepared
-    .then(expire)
-    .then(claim(B, true))
-    .then(inspectForge(B))
-    .then(send(B))
-    .then(build(B, Set(AgentDeletion)))
-    .then(push(A, true))
-    .expect(competing and b.phase == Pushing)
-    .then(push(B, true))
-    .expect(b.phase == Merge and b.retries == 1)
-    .then(build(B, Set(AgentDeletion)))
-    .expect(b.retries == 0)
-    .then(push(B, true))
-    .expect(history(forge) == Set(Base, C1, C2) and forge.commits.get(C2).trailer == G1)
-    .then(send(A))
-    .expect(a.phase == Idle and job.grant == G2 and job.stage == CheckpointUploaded)
-    .then(send(B))
-    .expect(job.commit == C2)
-
-  run operatorMergeTest = prepared
-    .then(externalPush)
+  run refused = publishing.then(externalPush)
     .expect(competing)
-    .then(push(A, true))
-    .expect(a.phase == Merge and a.retries == 1)
-    .then(build(A, Set(AgentDeletion)))
-    .expect(a.retries == 0 and a.parents.contains(External))
-    .then(push(A, true))
-    .expect(history(forge) == Set(Base, External, C1))
-    .expect(forge.commits.get(C1).deleted == Set(AgentDeletion))
+    .then(push(A, PushAck))
+    .expect(a.phase == ResolveConflict and a.retries == 0 and forge.tip == External)
 
-  run rejectExtraDeletionTest = checkpointed
-    .then(build(A, Set(AgentDeletion, ExtraDeletion)))
-    .expect(a.retries == 1 and forge.tip == Base)
-    .then(build(A, Set(AgentDeletion, ExtraDeletion)))
+  run mergeRetriesTest = refused
+    .then(compose(A, Dirty))
+    .expect(a.phase == ResolveConflict and a.retries == 1 and job.stored.revision.id == C1)
+    .then(compose(A, Clean))
+    .expect(a.phase == Pushing and a.retries == 0)
+    .then(push(A, PushAck)).then(pr(A, PrAck)).then(send(A))
+    .expect(finished and job.result.commit == M1 and job.stored.revision.id == C1)
+    .expect(history(forge) == Set(Base, C1, External, M1) and safeDeletions and preservedHistory)
+
+  run mergeRejectsMissingMessageAndDeletionTest = refused
+    .then(compose(A, BadMessage))
+    .expect(a.phase == ResolveConflict and a.retries == 1)
+    .then(compose(A, ExtraDeleted))
     .expect(exhausted)
     .then(send(A))
-    .expect(job.lease == Failed and forge.tip == Base and forge.pr == Missing)
+    .expect(job.lease == Failed and job.stored.bundle == Changes and forge.tip == External)
 
-  run concurrentOpenTest = readyToOpen
-    .then(expire)
-    .then(claim(B, true))
-    .then(inspectForge(B))
-    .then(pr(B, true))
-    .expect(a.phase == OpenPr and b.phase == OpenPr and forge.pr == Missing)
-    .then(pr(A, true))
+  run refusalAtCapTest = publishing
+    .then(push(A, PushError))
+    .expect(a.phase == Pushing and a.retries == 1)
+    .then(externalPush).then(push(A, PushAck))
+    .expect(exhausted and forge.tip == External)
+    .then(send(A))
+    .expect(job.lease == Failed and job.stored.revision.id == C1 and evidence)
+
+  run unrelatedTipTest = publishing
+    .then(externalPush).then(expire).then(claim(B, true)).then(download(B))
+    .expect(not(recovered) and b.revision == job.stored.revision and b.phase == Pushing)
+    .then(push(B, PushAck))
+    .expect(b.phase == ResolveConflict and forge.tip == External)
+
+  run lostPushReplyTest = publishing
+    .then(push(A, PushReplyLost))
+    .expect(a.phase == Pushing and a.retries == 1 and forge.tip == C1)
+    .then(push(A, PushAck)).then(pr(A, PrAck)).then(send(A))
+    .expect(finished and job.result.commit == C1 and history(forge) == Set(Base, C1))
+
+  run recoverUnacknowledgedPushTest = publishing
+    .then(push(A, PushReplyLost)).then(externalPush)
+    .then(expire).then(claim(B, true)).then(inspect(B, Stored, false))
+    .expect(recovered and b.phase == OpenPr and b.revision.id == C1 and forge.tip == External)
+    .then(pr(B, PrAck)).then(send(B))
+    .expect(finished and job.result.commit == C1 and job.result.pr.head == External)
+
+  run originalAndReplacement = inspecting.then(download(B))
+    .then(push(A, PushAck))
+    .expect(a.phase == OpenPr and b.phase == Pushing)
+
+  run identicalPushRaceTest = originalAndReplacement
+    .then(push(B, PushAck))
+    .expect(b.phase == OpenPr and history(forge) == Set(Base, C1))
+    .then(pr(A, PrAck))
     .expect(collision)
-    .then(pr(B, true))
-    .expect(b.phase == ReadPr and b.retries == 1)
-    .then(pr(B, true))
-    .expect(b.phase == UpdatePr)
-    .then(pr(B, true))
-    .then(pr(B, true))
-    .expect(b.retries == 0)
+    .then(pr(B, PrAck))
+    .expect(b.phase == UpdatePr and b.retries == 1)
+    .then(pr(B, PrAck))
+    .expect(b.phase == Finish and b.retries == 0)
+    .then(send(A))
+    .expect(a.phase == Idle and job.lease == Active)
     .then(send(B))
-    .expect(job.stage == PrCreated and forge.pr == Open)
+    .expect(finished and job.result.commit == C1 and forge.pr.status == Open)
 
-  run closedPrTest = readyToOpen
-    .then(pr(A, true))
-    .then(closePr)
-    .then(pr(A, true))
-    .expect(a.retries == 1 and a.phase == ReadPr)
-    .then(pr(A, true))
+  run refusedReplacement = originalAndReplacement.then(externalPush).then(push(B, PushAck))
+    .expect(b.phase == ResolveConflict)
+
+  run replacementRejectsItsOwnTrailerTest = refusedReplacement
+    .then(compose(B, BadTrailer))
+    .expect(b.phase == ResolveConflict and b.retries == 1 and job.stored.work == G1)
+    .then(compose(B, Clean))
+    .expect(b.retries == 0)
+    .then(push(B, PushAck))
+    .expect(forge.commits.get(M2).trailer == G1 and forge.commits.get(M2).message == MergeMessage)
+
+  run recoversNewestMergeBelowExternalTipTest = refusedReplacement
+    .then(pr(A, PrAck))
+    .then(compose(B, Clean)).then(push(B, PushAck)).then(externalPush)
+    .expect(forge.tip == LaterExternal and history(forge) == Set(Base, C1, External, M2, LaterExternal))
+    .then(renew(A)).then(expire).then(claim(A, true)).then(inspect(A, Stored, false))
+    .expect(twice and recovered and a.phase == UpdatePr and a.revision.id == M2 and evidence)
+    .then(pr(A, PrAck)).then(send(A))
+    .expect(finished and job.grant == G3 and job.work == G1 and job.result.commit == M2)
+    .expect(normalized(job.result.pr.body) == MergeMessage and job.result.pr.head == LaterExternal)
+    .expect(job.stored.revision.id == C1 and job.stored.revision.message == PublisherMessage)
+
+  run invalidPrResponseTest = pushed
+    .then(pr(A, BadOpen))
+    .expect(a.phase == UpdatePr and a.retries == 1)
+    .then(pr(A, BadBody))
     .expect(exhausted)
     .then(send(A))
-    .expect(job.lease == Failed and forge.pr == Closed)
+    .expect(job.lease == Failed and job.result.commit == NoCommit and job.result.pr.status == Missing)
+    .expect(job.stored.bundle == Changes and job.stored.revision.id == C1 and evidence)
+
+  run wrongPrBranchAndHeadTest = pushed
+    .then(pr(A, BadBranch))
+    .expect(a.phase == UpdatePr)
+    .then(pr(A, BadHead))
+    .expect(exhausted)
+
+  run wrongPrDestinationAndDraftTest = pushed
+    .then(pr(A, BadBase))
+    .expect(a.phase == UpdatePr and a.retries == 1)
+    .then(pr(A, BadDraft))
+    .expect(exhausted)
+
+  run closedPrTest = pushed
+    .then(pr(A, PrReplyLost)).then(closePr).then(pr(A, PrAck))
+    .expect(exhausted)
+    .then(send(A))
+    .expect(job.lease == Failed and forge.pr.status == Closed and job.stored.bundle == Changes)
+
+  run recoveryReusesDraftTest = begin(Base, true)
+    .then(resumeWork(A, Changes)).then(compose(A, Clean)).then(upload(A, Stored)).then(send(A))
+    .then(push(A, PushAck)).then(pr(A, PrReplyLost))
+    .expect(forge.pr.status == DraftPr and a.phase == UpdatePr and a.retries == 1)
+    .then(expire).then(claim(B, true)).then(download(B))
+    .expect(recovered and b.phase == Finish)
+    .then(send(B))
+    .expect(job.lease == InputRequired and job.result.commit == C1 and job.result.pr.status == DraftPr)
+
+  run emptyNewTakeoverTest = begin(Base, false)
+    .then(resumeWork(A, Empty)).then(upload(A, Stored)).then(send(A))
+    .then(expire).then(claim(B, true)).then(inspect(B, Stored, false)).then(send(B))
+    .expect(finished and job.result.commit == NoCommit and job.result.pr.status == Missing)
+    .expect(job.stored.bundle == Empty and forge.tip == NoCommit and forge.pr.status == Missing)
+
+  run questionWithoutChangesTest = begin(Base, true)
+    .then(resumeWork(A, Empty)).then(upload(A, Stored)).then(send(A)).then(send(A))
+    .expect(job.lease == InputRequired and job.result.commit == NoCommit and job.result.pr.status == Missing)
+    .expect(forge.tip == NoCommit and forge.pr.status == Missing)
 
   run resumeDraftWithoutPushTest = begin(Draft, false)
-    .then(send(A))
-    .expect(a.base == Draft and a.session == AnsweredQuestion and forge.pr == DraftPr)
-    .then(send(A))
-    .then(report(A, Empty, false, true))
-    .then(expire)
-    .then(claim(B, true))
-    .then(inspectForge(B))
+    .then(resumeWork(A, Empty))
+    .expect(a.base == Draft and a.session == AnsweredQuestion and forge.pr.status == DraftPr)
+    .then(upload(A, Stored)).then(send(A))
+    .then(expire).then(claim(B, true)).then(inspect(B, Stored, false))
+    .expect(b.phase == UpdatePr and forge.pr.status == DraftPr and normalized(forge.pr.body) == NoMessage)
+    .then(pr(B, PrAck))
+    .expect(forge.pr.status == Open and normalized(forge.pr.body) == OutcomeMessage and forge.pr.base == ExistingBase)
     .then(send(B))
-    .expect(b.phase == ReadPr)
-    .then(pr(B, true))
-    .then(pr(B, true))
-    .then(pr(B, true))
-    .then(send(B))
-    .expect(finished and forge.pr == Open and history(forge) == Set(Draft))
+    .expect(finished and job.result.commit == NoCommit and job.result.pr.status == Open and history(forge) == Set(Draft))
 
-  run asking = begin(Base, true).then(send(A)).then(send(A))
+  run targetDraftQuestionTest = begin(Draft, true)
+    .then(resumeWork(A, Empty)).then(upload(A, Stored)).then(send(A))
+    .then(pr(A, PrAck)).then(send(A))
+    .expect(job.lease == InputRequired and job.result.commit == NoCommit and job.result.pr.status == DraftPr)
+    .expect(normalized(job.result.pr.body) == OutcomeMessage and job.result.pr.base == ExistingBase)
 
-  run draftCreationAndRecoveryTest = asking
-    .then(report(A, Changes, false, true))
-    .then(build(A, Set(AgentDeletion)))
-    .then(push(A, true))
-    .then(send(A))
-    .then(pr(A, true))
-    .then(pr(A, false))
-    .expect(forge.pr == DraftPr and a.phase == ReadPr and a.retries == 1)
-    .then(pr(A, true))
-    .then(pr(A, true))
-    .then(pr(A, true))
-    .then(send(A))
-    .expect(job.stage == PrCreated and job.lease == Active)
-    .then(expire)
-    .then(claim(B, true))
-    .then(inspectForge(B))
-    .expect(b.phase == Finish)
-    .then(send(B))
-    .expect(job.lease == InputRequired and forge.pr == DraftPr)
+  run changedTargetPrKeepsItsDestinationTest = begin(Draft, false)
+    .then(resumeWork(A, Changes)).then(compose(A, Clean)).then(upload(A, Stored)).then(send(A))
+    .then(push(A, PushAck)).then(pr(A, PrAck)).then(send(A))
+    .expect(finished and job.result.commit == C1 and job.result.pr.base == ExistingBase)
+    .expect(job.result.pr.status == Open and normalized(job.result.pr.body) == PublisherMessage)
 
-  run questionWithoutChangesTest = asking
-    .then(report(A, Empty, false, true))
-    .expect(a.phase == Finish)
-    .then(send(A))
-    .expect(job.lease == InputRequired and forge.pr == Missing and forge.tip == Base)
-
-  // §5.10: the initial attempt is not one of the three retries.
+  // 1188–1192. Initial attempt does not count as a retry.
   run productionPublicationRetriesTest = all {
     0.to(2).forall(count => canRetry(count, 3)),
     not(canRetry(3, 3)),
     not(canRetry(4, 3)),
+    refusedPush({ ...idle, phase: Pushing, retries: 2 }, 3).phase == ResolveConflict,
+    refusedPush({ ...idle, phase: Pushing, retries: 2 }, 3).retries == 2,
+    refusedPush({ ...idle, phase: Pushing, retries: 3 }, 3).phase == Fail(RetriesSpent),
   }
 }

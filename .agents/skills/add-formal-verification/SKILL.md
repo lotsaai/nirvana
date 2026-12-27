@@ -17,8 +17,8 @@ Delegate Quint syntax, operators, CLI flags, and structural review mechanics to 
 
 ## Sync record
 
-- **Verification sync change:** `ysmvuosw` (synced to `docs/design/v0.md` change `mwqksoro`)
-- **Design change:** `mwqksoro`, `docs/design/v0.md` SHA-256 `a8febd036633d3d695e4cee1aa5ae1b43de69b2fcb2c695714d63e752340c240`
+- **Verification sync change:** `urrzxtxn` (synced to `docs/design/v0.md` change `xpnxttuk`)
+- **Design change:** `xpnxttuk`, `docs/design/v0.md` SHA-256 `571746182e34e9bb71966955d036c54a331bf965c3dde4f3d1afed9dc4711c4c`
 - **Tooling:** `quint 0.35.1` pinned in [mise.toml](../../../mise.toml) and [mise.lock](../../../mise.lock), with TLC via Apalache `0.62.4`
 - **Product code coverage:** None yet. When Phase 2 adds implementation packages, map each covered file and function into the coverage table below and advance the sync commit only after confirming the models describe the code.
 
@@ -30,11 +30,11 @@ Each model lives in `.quint/specs/nirvana/` with its deterministic suite `<model
 
 | Model | Design sections | Bounded scope | Safety invariants and harm prevented |
 | --- | --- | --- | --- |
-| [control_plane.qnt](../../../.quint/specs/nirvana/control_plane.qnt) | §§5.3, 5.4, 5.8, 5.11, 5.15 | 2 workers, 2 job slots, 4 grants, 1 PR, 1 reply context | `exclusivePr` prevents two unfinished jobs from owning one PR. `pairedGrants` prevents dangling execution grants. `lifecycle` prevents illegal job and lease state combinations. `publicationEvidence` prevents completing or asking without started work, stored checkpoint, and verified PR. `continuation` prevents duplicate replies, lost PR inheritance, or invalid resumes. `startReplay` guarantees same-key start retries stay idempotent. `checkOrder` enforces Check 1 to 8 refusal precedence, active-lease renewal on Check 7 refusal, and authorized checkpoint reads. |
+| [control_plane.qnt](../../../.quint/specs/nirvana/control_plane.qnt) | §§5.2, 5.3, 5.4, 5.8, 5.10, 5.11, 5.15 | 2 workers, 2 job slots, 4 grants, 1 PR, 1 reply context | `exclusivePr` prevents two unfinished jobs from owning one PR. `pairedGrants` prevents dangling execution grants. `lifecycle` prevents illegal job and lease state combinations. `publicationEvidence` prevents publishing or settling without started work and a stored checkpoint. `continuation` prevents duplicate replies, lost PR inheritance, conflicting `target_branch`, or invalid resumes. `startReplay` guarantees same-key start retries stay idempotent. `checkOrder` enforces Check 1 to 8 refusal precedence, active-lease renewal on Check 7 refusal, atomic batch `lease_renew`, and presigned download scoping. |
 | [dispatch.qnt](../../../.quint/specs/nirvana/dispatch.qnt) | §§5.3, 5.4, 5.7, 5.8 | 2 workers (capacities 4 and 2), 3 jobs (weights 1, 2, 3), 4 grants, all 3 roles | `exclusive` prevents two active or finished grants for one job. `capacityRespected` prevents over-allocating a worker including unanswered claims. `orderedClaims` enforces priority, role, blocking vs bypass, oversize pass-over, and self-reclaim exclusion. |
-| [connection.qnt](../../../.quint/specs/nirvana/connection.qnt) | §§5.5 to 5.9, 5.14 | 2 workers, 2 jobs, 2 slots per worker, 2 relative socket identities | `confirmationGate` prevents claiming, starting, or cancelling before all held leases confirm on reconnect. `cleanup` prevents freeing a slot while a process boundary remains or retaining reports and renewals on discarded work. |
-| [supervision.qnt](../../../.quint/specs/nirvana/supervision.qnt) | §§5.8, 5.9, 5.11, 5.13, 5.14 | 2 workers, 1 job, 3 grants, concurrent resume cap 2 (cap 5 tested separately) | `processSafety` prevents running processes without a workspace or grant, or while the daemon is down or restarting. `resumeSafety` enforces resume limits, session preconditions, steering preconditions, and lease confirmation after crash or restart. `durableOutcome` prevents cancellation from overwriting a recorded result, preserves harness errors, and strips outcomes on discard. |
-| [publication.qnt](../../../.quint/specs/nirvana/publication.qnt) | §§5.2, 5.10, 5.15 | 2 workers, 1 continuation plus 1 archived asking context, 3 grants, 1 PR, concurrent retry cap 1 (cap 3 tested separately) | `preservedHistory` prevents competing pushes from dropping commits. `safeDeletions` prevents the publisher from adding deletions beyond the execution agent. `evidence` ties pushed commits, checkpoints, and PR state to the original work execution. `continuation` guarantees restored session, commit, and PR targets before continuation work starts. `retryBound` enforces the consecutive publication retry cap. |
+| [connection.qnt](../../../.quint/specs/nirvana/connection.qnt) | §§5.4 to 5.9, 5.14 | 2 workers, 2 jobs, 2 slots per worker, 2 relative socket identities | `confirmationGate` prevents claiming, starting, or cancelling before atomic batch renewal confirms all held leases on reconnect. `cleanup` prevents freeing a slot while a process boundary remains or retaining reports and renewals on discarded work. |
+| [supervision.qnt](../../../.quint/specs/nirvana/supervision.qnt) | §§5.3, 5.4, 5.8 to 5.11, 5.13, 5.14 | 2 workers, 1 job, 3 grants, concurrent resume cap 2 (cap 5 tested separately) | `processSafety` prevents running processes without a workspace or grant, or while the daemon is down or restarting. `resumeSafety` enforces resume limits, session preconditions, steering preconditions, and lease confirmation after crash or restart. `durableOutcome` prevents cancellation from overwriting a recorded result, preserves harness errors, handles required vs best-effort checkpoint failures, and strips outcomes on discard. |
+| [publication.qnt](../../../.quint/specs/nirvana/publication.qnt) | §§5.2, 5.4, 5.10, 5.15 | 2 workers, 1 continuation plus 1 archived asking context, 3 grants, 1 PR, concurrent retry cap 1 (cap 3 tested separately) | `preservedHistory` prevents competing pushes from dropping commits. `safeDeletions` prevents the publisher from adding deletions beyond the execution agent. `evidence` enforces immutable checkpoints, clean commits, newest-by-ancestry merge recovery, and validated PR receipts (`open`, `branch`, `base`, `draft`, normalized `body`, `head`). `continuation` guarantees restored session, commit, and PR targets before continuation work starts. `retryBound` enforces the consecutive publication retry cap. |
 
 ### Out of scope for these models
 
@@ -58,7 +58,7 @@ Follow these rules in addition to [the Quint modeling guide](../quint/guidelines
 1. **Check whether covered files changed since the sync commit.**
 
 	```sh
-	mise exec -- jj diff --from ysmvuosw --stat docs/design/v0.md .quint/specs/nirvana/
+	mise exec -- jj diff --from urrzxtxn --stat docs/design/v0.md .quint/specs/nirvana/
 	```
 
 	If neither `docs/design/v0.md` nor any covered code changed in a way that affects a model's transitions, invariants, or assumptions, you do not need to edit the specs.
@@ -69,7 +69,7 @@ Follow these rules in addition to [the Quint modeling guide](../quint/guidelines
 	mise run quint
 	```
 
-	This runs [.mise/tasks/quint/_default](../../../.mise/tasks/quint/_default), checking all 10 `.qnt` files with `quint typecheck`, running all 5 `*_test.qnt` suites (119 tests), and printing current SHA-256 digests.
+	This runs [.mise/tasks/quint/_default](../../../.mise/tasks/quint/_default), checking all 10 `.qnt` files with `quint typecheck`, running all 5 `*_test.qnt` suites (155 tests), and printing current SHA-256 digests.
 
 3. **Run exhaustive TLC on every modified model.**
 
