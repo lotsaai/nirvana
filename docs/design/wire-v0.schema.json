@@ -1,0 +1,1170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nirvana.local/schemas/wire-v0.schema.json",
+  "title": "Nirvana v0 Payload and External Boundary Schema",
+  "description": "JSON Schema Draft 2020-12 payload definitions and method/error catalogs for Nirvana v0. Standard JSON-RPC 2.0 envelope framing and PubSub transport are delegated to JSON-RPC 2.0 libraries.",
+  "x-methods": {
+    "worker_subscribe": { "surface": "worker", "params": "WorkerSubscribeParams", "result": "NonEmptyString" },
+    "worker_unsubscribe": { "surface": "worker", "params": "WorkerUnsubscribeParams", "result": "BooleanValue" },
+    "lease_acquire": { "surface": "worker", "params": "LeaseAcquireParams", "result": "LeaseAcquireResult" },
+    "lease_renew": { "surface": "worker", "params": "LeaseRenewParams", "result": "LeaseRenewResult" },
+    "job_started": { "surface": "worker", "params": "JobStartedParams", "result": "JobStartedResult" },
+    "job_publishing": { "surface": "worker", "params": "JobPublishingParams", "result": "EmptyObject" },
+    "job_finished": { "surface": "worker", "params": "JobFinishedParams", "result": "EmptyObject" },
+    "job_create": { "surface": "admin", "params": "JobCreateParams", "result": "JobCreateResult" },
+    "job_get": { "surface": "admin", "params": "JobGetParams", "result": "JobGetResult" },
+    "job_list": { "surface": "admin", "params": "PageParams", "result": "JobListResult" },
+    "job_cancel": { "surface": "admin", "params": "JobCancelParams", "result": "JobCancelResult" },
+    "job_delete": { "surface": "admin", "params": "JobDeleteParams", "result": "EmptyObject" },
+    "question_list": { "surface": "admin", "params": "PageParams", "result": "QuestionListResult" },
+    "comment_list": { "surface": "admin", "params": "CommentListParams", "result": "CommentListResult" },
+    "question_reply": { "surface": "admin", "params": "QuestionReplyParams", "result": "QuestionReplyResult" },
+    "reply_resume": { "surface": "admin", "params": "ReplyResumeParams", "result": "ReplyResumeResult" },
+    "worker_add": { "surface": "admin", "params": "WorkerAddParams", "result": "WorkerAddResult" },
+    "worker_list": { "surface": "admin", "params": "PageParams", "result": "WorkerListResult" },
+    "forge_find_pr": { "surface": "forge", "params": "ForgeFindPrParams", "result": "ForgeFindPrResult" },
+    "forge_read_pr": { "surface": "forge", "params": "ForgeReadPrParams", "result": "ForgeReadPrResult" },
+    "forge_create_pr": { "surface": "forge", "params": "ForgeCreatePrParams", "result": "ForgeCreatePrResult" },
+    "forge_update_pr": { "surface": "forge", "params": "ForgeUpdatePrParams", "result": "ForgeReadPrResult" }
+  },
+  "x-errors": {
+    "-32700": { "reason": "bad_request", "data": "SimpleErrorData" },
+    "-32600": { "reason": "bad_request", "data": "SimpleErrorData" },
+    "-32601": { "reason": "unknown_method", "data": "SimpleErrorData" },
+    "-32602": { "reason": "bad_request", "data": "SimpleErrorData" },
+    "-32603": { "reason": "transient_error", "data": "SimpleErrorData" },
+    "-32000": { "reason": "unauthorized", "data": "SimpleErrorData" },
+    "-32001": { "reason": "stale_lease", "data": "SimpleErrorData" },
+    "-32002": { "reason": "lease_expired", "data": "SimpleErrorData" },
+    "-32003": { "reason": "not_connected", "data": "SimpleErrorData" },
+    "-32004": { "reason": "bad_terminal", "data": "SimpleErrorData" },
+    "-32005": { "reason": "no_such_execution", "data": "SimpleErrorData" },
+    "-32006": { "reason": "not_found", "data": "SimpleErrorData" },
+    "-32008": { "reason": "pr_conflict", "data": "PrConflictErrorData" },
+    "-32009": { "reason": "already_answered", "data": "SimpleErrorData" },
+    "-32010": { "reason": "not_resumable", "data": "SimpleErrorData" },
+    "-32011": { "reason": "cannot_delete_claimed", "data": "SimpleErrorData" },
+    "-32020": { "reason": "already_open", "data": "SimpleErrorData" },
+    "-32021": { "reason": "closed", "data": "SimpleErrorData" }
+  },
+  "$defs": {
+    "EmptyObject": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "BooleanValue": {
+      "type": "boolean"
+    },
+    "Uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "UuidV7": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "Timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+    },
+    "CommitHash": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "NonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "SignedUrl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "expires_at"],
+      "properties": {
+        "url": { "$ref": "#/$defs/NonEmptyString" },
+        "expires_at": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "SimpleErrorReason": {
+      "type": "string",
+      "enum": [
+        "bad_request",
+        "unknown_method",
+        "transient_error",
+        "unauthorized",
+        "stale_lease",
+        "lease_expired",
+        "not_connected",
+        "bad_terminal",
+        "no_such_execution",
+        "not_found",
+        "already_answered",
+        "not_resumable",
+        "cannot_delete_claimed",
+        "already_open",
+        "closed"
+      ]
+    },
+    "SimpleErrorData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {
+        "reason": { "$ref": "#/$defs/SimpleErrorReason" }
+      }
+    },
+    "PrConflictErrorData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "conflict_job_id"],
+      "properties": {
+        "reason": { "const": "pr_conflict" },
+        "conflict_job_id": { "$ref": "#/$defs/UuidV7" }
+      }
+    },
+    "ErrorData": {
+      "oneOf": [{ "$ref": "#/$defs/SimpleErrorData" }, { "$ref": "#/$defs/PrConflictErrorData" }]
+    },
+    "WorkerNotificationPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "type": "string", "enum": ["job_available", "cancel"] }
+      }
+    },
+    "WorkerType": {
+      "type": "string",
+      "enum": ["host", "sandbox", "cloudsandbox"]
+    },
+    "WorkerRole": {
+      "type": "string",
+      "enum": ["heavy", "neutral", "light"]
+    },
+    "WorkerTags": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["os", "arch", "agents", "type"],
+      "properties": {
+        "os": { "$ref": "#/$defs/NonEmptyString" },
+        "arch": { "$ref": "#/$defs/NonEmptyString" },
+        "agents": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/NonEmptyString" }
+        },
+        "type": { "$ref": "#/$defs/WorkerType" },
+        "gpu": { "$ref": "#/$defs/NonEmptyString" },
+        "role": { "$ref": "#/$defs/WorkerRole" }
+      }
+    },
+    "RequiredTags": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "os": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/NonEmptyString" } },
+        "arch": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/NonEmptyString" } },
+        "agents": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/NonEmptyString" } },
+        "type": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/WorkerType" } },
+        "gpu": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/NonEmptyString" } },
+        "role": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/WorkerRole" } }
+      }
+    },
+    "JobStatus": {
+      "type": "string",
+      "enum": ["queued", "leased", "running", "publishing", "cancelling", "completed", "failed", "cancelled", "input_required"]
+    },
+    "ResultReason": {
+      "type": "string",
+      "enum": ["completed", "failed", "cancelled", "input_required"]
+    },
+    "ReleaseReason": {
+      "type": "string",
+      "enum": ["finished", "reassigned", "cancelled"]
+    },
+    "WorkspaceMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["driver", "path", "branch", "repoPath", "baseSha", "baseRef"],
+      "properties": {
+        "driver": { "type": "string", "enum": ["jj", "worktree"] },
+        "path": { "$ref": "#/$defs/NonEmptyString" },
+        "branch": { "$ref": "#/$defs/NonEmptyString" },
+        "repoPath": { "$ref": "#/$defs/NonEmptyString" },
+        "baseSha": { "$ref": "#/$defs/CommitHash" },
+        "baseRef": { "$ref": "#/$defs/NonEmptyString" }
+      }
+    },
+    "Usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input_tokens", "output_tokens"],
+      "properties": {
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "cost_usd": { "type": "number", "minimum": 0 }
+      }
+    },
+    "QuestionItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": {
+        "text": { "$ref": "#/$defs/NonEmptyString" },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/NonEmptyString" }
+        }
+      }
+    },
+    "QuestionInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "text"],
+      "properties": {
+        "id": { "$ref": "#/$defs/NonEmptyString" },
+        "text": { "$ref": "#/$defs/NonEmptyString" }
+      }
+    },
+    "QuestionProjected": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "text", "commit", "execution_id"],
+      "properties": {
+        "id": { "$ref": "#/$defs/NonEmptyString" },
+        "text": { "$ref": "#/$defs/NonEmptyString" },
+        "branch": { "$ref": "#/$defs/NonEmptyString" },
+        "commit": { "$ref": "#/$defs/CommitHash" },
+        "execution_id": { "$ref": "#/$defs/UuidV7" }
+      }
+    },
+    "WorkerResultInputWire": {
+      "description": "Check 1 structural shape for job_finished.result. Semantic coupling between reason, question, commit, pr, and agent is validated at Check 7 after Checks 2 through 6 and active-lease renewal.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "summary", "usage"],
+      "properties": {
+        "reason": { "$ref": "#/$defs/ResultReason" },
+        "summary": { "type": "string" },
+        "usage": { "$ref": "#/$defs/Usage" },
+        "commit": { "$ref": "#/$defs/CommitHash" },
+        "pr": { "$ref": "#/$defs/NonEmptyString" },
+        "agent": { "$ref": "#/$defs/NonEmptyString" },
+        "question": { "$ref": "#/$defs/QuestionInput" }
+      }
+    },
+    "WorkerResultInputValid": {
+      "description": "Check 7 semantic shape for job_finished.result, enforced after connection, ownership, expiry, settled-finish replay, and active-lease renewal.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reason", "summary", "usage"],
+          "properties": {
+            "reason": { "const": "completed" },
+            "summary": { "type": "string" },
+            "usage": { "$ref": "#/$defs/Usage" },
+            "commit": { "$ref": "#/$defs/CommitHash" },
+            "pr": { "$ref": "#/$defs/NonEmptyString" }
+          },
+          "if": { "required": ["commit"] },
+          "then": { "required": ["pr"] }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reason", "summary", "usage", "question"],
+          "properties": {
+            "reason": { "const": "input_required" },
+            "summary": { "type": "string" },
+            "usage": { "$ref": "#/$defs/Usage" },
+            "question": { "$ref": "#/$defs/QuestionInput" },
+            "commit": { "$ref": "#/$defs/CommitHash" },
+            "pr": { "$ref": "#/$defs/NonEmptyString" }
+          },
+          "if": { "required": ["commit"] },
+          "then": { "required": ["pr"] }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reason", "summary", "usage"],
+          "properties": {
+            "reason": { "type": "string", "enum": ["failed", "cancelled"] },
+            "summary": { "type": "string" },
+            "usage": { "$ref": "#/$defs/Usage" },
+            "agent": { "$ref": "#/$defs/NonEmptyString" }
+          }
+        }
+      ]
+    },
+    "ResultEnvelope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["agent", "job", "reason", "summary", "usage", "agent_session_id"],
+          "properties": {
+            "agent": { "$ref": "#/$defs/NonEmptyString" },
+            "job": { "$ref": "#/$defs/UuidV7" },
+            "reason": { "const": "completed" },
+            "summary": { "type": "string" },
+            "usage": { "$ref": "#/$defs/Usage" },
+            "agent_session_id": { "$ref": "#/$defs/NonEmptyString" },
+            "pr": { "$ref": "#/$defs/NonEmptyString" },
+            "commit": { "$ref": "#/$defs/CommitHash" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["agent", "job", "reason", "summary", "usage", "agent_session_id", "question"],
+          "properties": {
+            "agent": { "$ref": "#/$defs/NonEmptyString" },
+            "job": { "$ref": "#/$defs/UuidV7" },
+            "reason": { "const": "input_required" },
+            "summary": { "type": "string" },
+            "usage": { "$ref": "#/$defs/Usage" },
+            "agent_session_id": { "$ref": "#/$defs/NonEmptyString" },
+            "pr": { "$ref": "#/$defs/NonEmptyString" },
+            "question": { "$ref": "#/$defs/QuestionProjected" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["agent", "job", "reason", "summary", "usage", "agent_session_id"],
+          "properties": {
+            "agent": { "type": ["string", "null"] },
+            "job": { "$ref": "#/$defs/UuidV7" },
+            "reason": { "type": "string", "enum": ["failed", "cancelled"] },
+            "summary": { "type": "string" },
+            "usage": { "$ref": "#/$defs/Usage" },
+            "agent_session_id": { "type": ["string", "null"] }
+          }
+        }
+      ]
+    },
+    "Job": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "prompt",
+        "repo",
+        "base_ref",
+        "target_pr",
+        "target_branch",
+        "required_tags",
+        "model",
+        "thinking_effort",
+        "priority",
+        "weight",
+        "idle_timeout",
+        "reply_id",
+        "status",
+        "created_at"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/UuidV7" },
+        "title": { "type": "string" },
+        "prompt": { "type": "string" },
+        "repo": { "$ref": "#/$defs/NonEmptyString" },
+        "base_ref": { "oneOf": [{ "$ref": "#/$defs/NonEmptyString" }, { "type": "null" }] },
+        "target_pr": { "oneOf": [{ "$ref": "#/$defs/NonEmptyString" }, { "type": "null" }] },
+        "target_branch": { "oneOf": [{ "$ref": "#/$defs/NonEmptyString" }, { "type": "null" }] },
+        "required_tags": { "$ref": "#/$defs/RequiredTags" },
+        "model": { "oneOf": [{ "$ref": "#/$defs/NonEmptyString" }, { "type": "null" }] },
+        "thinking_effort": { "oneOf": [{ "$ref": "#/$defs/NonEmptyString" }, { "type": "null" }] },
+        "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "weight": { "type": "integer", "minimum": 1 },
+        "idle_timeout": { "type": "integer", "minimum": 1 },
+        "reply_id": { "oneOf": [{ "$ref": "#/$defs/UuidV7" }, { "type": "null" }] },
+        "status": { "$ref": "#/$defs/JobStatus" },
+        "created_at": { "$ref": "#/$defs/Timestamp" }
+      },
+      "allOf": [
+        {
+          "not": {
+            "required": ["target_pr", "target_branch"],
+            "properties": {
+              "target_pr": { "type": "string", "minLength": 1 },
+              "target_branch": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        {
+          "anyOf": [
+            {
+              "required": ["base_ref"],
+              "properties": { "base_ref": { "type": "string", "minLength": 1 } }
+            },
+            {
+              "required": ["target_pr"],
+              "properties": { "target_pr": { "type": "string", "minLength": 1 } }
+            }
+          ]
+        }
+      ]
+    },
+    "Execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "job_id",
+        "worker_id",
+        "lease_id",
+        "agent",
+        "agent_session_id",
+        "last_activity_at",
+        "workspace",
+        "publishing_at",
+        "branch",
+        "commit",
+        "pr",
+        "result",
+        "created_at"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/UuidV7" },
+        "job_id": { "$ref": "#/$defs/UuidV7" },
+        "worker_id": { "$ref": "#/$defs/UuidV7" },
+        "lease_id": { "$ref": "#/$defs/UuidV7" },
+        "agent": { "oneOf": [{ "$ref": "#/$defs/NonEmptyString" }, { "type": "null" }] },
+        "agent_session_id": { "oneOf": [{ "$ref": "#/$defs/NonEmptyString" }, { "type": "null" }] },
+        "last_activity_at": { "$ref": "#/$defs/Timestamp" },
+        "workspace": { "oneOf": [{ "$ref": "#/$defs/WorkspaceMeta" }, { "type": "null" }] },
+        "publishing_at": { "oneOf": [{ "$ref": "#/$defs/Timestamp" }, { "type": "null" }] },
+        "branch": { "oneOf": [{ "$ref": "#/$defs/NonEmptyString" }, { "type": "null" }] },
+        "commit": { "oneOf": [{ "$ref": "#/$defs/CommitHash" }, { "type": "null" }] },
+        "pr": { "oneOf": [{ "$ref": "#/$defs/NonEmptyString" }, { "type": "null" }] },
+        "result": { "oneOf": [{ "$ref": "#/$defs/ResultEnvelope" }, { "type": "null" }] },
+        "created_at": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "Comment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "job_id", "author", "text", "created_at"],
+      "properties": {
+        "id": { "$ref": "#/$defs/UuidV7" },
+        "job_id": { "$ref": "#/$defs/UuidV7" },
+        "author": { "type": "string", "enum": ["agent", "admin"] },
+        "text": { "type": "string" },
+        "created_at": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "OpenQuestion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["comment_id", "job_id", "question_id", "text", "created_at"],
+      "properties": {
+        "comment_id": { "$ref": "#/$defs/UuidV7" },
+        "job_id": { "$ref": "#/$defs/UuidV7" },
+        "question_id": { "$ref": "#/$defs/NonEmptyString" },
+        "text": { "type": "string" },
+        "created_at": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "WorkerSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "host", "active", "version", "tags", "capacity", "jobs"],
+      "properties": {
+        "id": { "$ref": "#/$defs/UuidV7" },
+        "host": { "$ref": "#/$defs/NonEmptyString" },
+        "active": { "type": "boolean" },
+        "version": { "oneOf": [{ "$ref": "#/$defs/NonEmptyString" }, { "type": "null" }] },
+        "tags": { "oneOf": [{ "$ref": "#/$defs/WorkerTags" }, { "type": "null" }] },
+        "capacity": { "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }] },
+        "jobs": { "type": "array", "items": { "$ref": "#/$defs/UuidV7" } }
+      }
+    },
+    "ResumeGrant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["execution_id", "agent_session_id", "question", "reply", "checkpoint_download"],
+      "properties": {
+        "execution_id": { "$ref": "#/$defs/UuidV7" },
+        "agent_session_id": { "$ref": "#/$defs/NonEmptyString" },
+        "question": { "$ref": "#/$defs/QuestionProjected" },
+        "reply": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "text"],
+          "properties": {
+            "id": { "$ref": "#/$defs/UuidV7" },
+            "text": { "$ref": "#/$defs/NonEmptyString" }
+          }
+        },
+        "checkpoint_download": { "$ref": "#/$defs/SignedUrl" }
+      }
+    },
+    "PublishingGrant": {
+      "description": "Durable publication takeover state after job_publishing verified the checkpoint in object storage. branch is the work execution's workspace.branch recorded at job_started.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["work_execution_id", "branch", "checkpoint_download"],
+      "properties": {
+        "work_execution_id": { "$ref": "#/$defs/UuidV7" },
+        "branch": { "$ref": "#/$defs/NonEmptyString" },
+        "checkpoint_download": { "$ref": "#/$defs/SignedUrl" }
+      }
+    },
+    "LeaseGrant": {
+      "description": "Single-purpose lease grant: publishing and resume are mutually exclusive so every lease references at most one checkpoint download execution.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lease_id", "execution_id", "expires_at", "checkpoint_upload", "job"],
+      "properties": {
+        "lease_id": { "$ref": "#/$defs/UuidV7" },
+        "execution_id": { "$ref": "#/$defs/UuidV7" },
+        "expires_at": { "$ref": "#/$defs/Timestamp" },
+        "checkpoint_upload": { "$ref": "#/$defs/SignedUrl" },
+        "job": { "$ref": "#/$defs/Job" },
+        "resume": { "$ref": "#/$defs/ResumeGrant" },
+        "publishing": { "$ref": "#/$defs/PublishingGrant" }
+      },
+      "allOf": [
+        {
+          "properties": {
+            "job": {
+              "properties": {
+                "status": { "enum": ["leased", "publishing"] }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "job": { "properties": { "status": { "const": "publishing" } } }
+            }
+          },
+          "then": {
+            "required": ["publishing"],
+            "not": { "required": ["resume"] }
+          },
+          "else": {
+            "not": { "required": ["publishing"] },
+            "if": {
+              "properties": {
+                "job": { "properties": { "reply_id": { "type": "string" } } }
+              }
+            },
+            "then": { "required": ["resume"] },
+            "else": { "not": { "required": ["resume"] } }
+          }
+        }
+      ]
+    },
+    "WorkerSubscribeParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "capacity", "tags"],
+      "properties": {
+        "version": { "$ref": "#/$defs/NonEmptyString" },
+        "capacity": { "type": "integer", "minimum": 1 },
+        "tags": { "$ref": "#/$defs/WorkerTags" }
+      }
+    },
+    "WorkerUnsubscribeParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subscription"],
+      "properties": {
+        "subscription": { "$ref": "#/$defs/NonEmptyString" }
+      }
+    },
+    "LeaseAcquireParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tags", "capacity", "slots", "execution_ids"],
+      "properties": {
+        "tags": { "$ref": "#/$defs/WorkerTags" },
+        "capacity": { "type": "integer", "minimum": 1 },
+        "slots": { "type": "integer", "minimum": 1 },
+        "execution_ids": { "type": "array", "items": { "$ref": "#/$defs/UuidV7" } }
+      }
+    },
+    "LeaseAcquireResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lease_ttl", "notify_interval", "leases"],
+      "properties": {
+        "lease_ttl": { "type": "integer", "minimum": 1 },
+        "notify_interval": { "type": "integer", "minimum": 1 },
+        "leases": { "type": "array", "items": { "$ref": "#/$defs/LeaseGrant" } }
+      }
+    },
+    "LeaseRenewParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lease_ids"],
+      "properties": {
+        "lease_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/UuidV7" }
+        }
+      }
+    },
+    "LeaseRenewEntry": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["lease_id", "status", "expires_at", "checkpoint_upload"],
+          "properties": {
+            "lease_id": { "$ref": "#/$defs/UuidV7" },
+            "status": { "type": "string", "enum": ["active", "cancelling"] },
+            "expires_at": { "$ref": "#/$defs/Timestamp" },
+            "checkpoint_upload": { "$ref": "#/$defs/SignedUrl" },
+            "checkpoint_download": { "$ref": "#/$defs/SignedUrl" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["lease_id", "status"],
+          "properties": {
+            "lease_id": { "$ref": "#/$defs/UuidV7" },
+            "status": { "const": "stale" }
+          }
+        }
+      ]
+    },
+    "LeaseRenewResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["leases"],
+      "properties": {
+        "leases": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/LeaseRenewEntry" }
+        }
+      }
+    },
+    "JobStartedParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "execution_id", "lease_id", "agent", "agent_session_id", "workspace"],
+      "properties": {
+        "key": { "$ref": "#/$defs/Uuid" },
+        "execution_id": { "$ref": "#/$defs/UuidV7" },
+        "lease_id": { "$ref": "#/$defs/UuidV7" },
+        "agent": { "$ref": "#/$defs/NonEmptyString" },
+        "agent_session_id": { "$ref": "#/$defs/NonEmptyString" },
+        "workspace": { "$ref": "#/$defs/WorkspaceMeta" }
+      }
+    },
+    "JobStartedResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "type": "string", "enum": ["ok", "cancelling"] }
+      }
+    },
+    "JobPublishingParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "execution_id", "lease_id"],
+      "properties": {
+        "key": { "$ref": "#/$defs/Uuid" },
+        "execution_id": { "$ref": "#/$defs/UuidV7" },
+        "lease_id": { "$ref": "#/$defs/UuidV7" }
+      }
+    },
+    "JobFinishedParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "execution_id", "lease_id", "result"],
+      "properties": {
+        "key": { "$ref": "#/$defs/Uuid" },
+        "execution_id": { "$ref": "#/$defs/UuidV7" },
+        "lease_id": { "$ref": "#/$defs/UuidV7" },
+        "result": { "$ref": "#/$defs/WorkerResultInputWire" }
+      }
+    },
+    "CheckpointResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent", "agent_session_id", "end"],
+      "properties": {
+        "agent": { "$ref": "#/$defs/NonEmptyString" },
+        "agent_session_id": { "$ref": "#/$defs/NonEmptyString" },
+        "end": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "summary", "usage"],
+              "properties": {
+                "kind": { "const": "completed" },
+                "summary": { "type": "string" },
+                "usage": { "$ref": "#/$defs/Usage" }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "id", "text", "usage"],
+              "properties": {
+                "kind": { "const": "question" },
+                "id": { "$ref": "#/$defs/NonEmptyString" },
+                "text": { "$ref": "#/$defs/NonEmptyString" },
+                "usage": { "$ref": "#/$defs/Usage" }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "summary", "usage"],
+              "properties": {
+                "kind": { "const": "failed" },
+                "summary": { "type": "string" },
+                "usage": { "$ref": "#/$defs/Usage" }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "PageParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "after": { "$ref": "#/$defs/UuidV7" },
+        "limit": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "JobCreateParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "prompt", "repo"],
+      "properties": {
+        "key": { "$ref": "#/$defs/Uuid" },
+        "title": { "type": "string" },
+        "prompt": { "$ref": "#/$defs/NonEmptyString" },
+        "repo": { "$ref": "#/$defs/NonEmptyString" },
+        "base_ref": { "$ref": "#/$defs/NonEmptyString" },
+        "target_pr": { "$ref": "#/$defs/NonEmptyString" },
+        "target_branch": { "$ref": "#/$defs/NonEmptyString" },
+        "required_tags": { "$ref": "#/$defs/RequiredTags" },
+        "model": { "$ref": "#/$defs/NonEmptyString" },
+        "thinking_effort": { "$ref": "#/$defs/NonEmptyString" },
+        "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "weight": { "type": "integer", "minimum": 1 },
+        "idle_timeout": { "type": "integer", "minimum": 1 }
+      },
+      "allOf": [
+        {
+          "not": {
+            "required": ["target_pr", "target_branch"]
+          }
+        },
+        {
+          "anyOf": [{ "required": ["base_ref"] }, { "required": ["target_pr"] }]
+        }
+      ]
+    },
+    "JobCreateResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id"],
+      "properties": {
+        "job_id": { "$ref": "#/$defs/UuidV7" }
+      }
+    },
+    "JobGetParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id"],
+      "properties": {
+        "job_id": { "$ref": "#/$defs/UuidV7" }
+      }
+    },
+    "JobGetResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job", "executions"],
+      "properties": {
+        "job": { "$ref": "#/$defs/Job" },
+        "executions": { "type": "array", "items": { "$ref": "#/$defs/Execution" } }
+      }
+    },
+    "JobListResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "next"],
+      "properties": {
+        "items": { "type": "array", "items": { "$ref": "#/$defs/Job" } },
+        "next": { "oneOf": [{ "$ref": "#/$defs/UuidV7" }, { "type": "null" }] }
+      }
+    },
+    "JobCancelParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id"],
+      "properties": {
+        "job_id": { "$ref": "#/$defs/UuidV7" }
+      }
+    },
+    "JobCancelResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id", "status"],
+      "properties": {
+        "job_id": { "$ref": "#/$defs/UuidV7" },
+        "status": { "$ref": "#/$defs/JobStatus" }
+      }
+    },
+    "JobDeleteParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id"],
+      "properties": {
+        "job_id": { "$ref": "#/$defs/UuidV7" }
+      }
+    },
+    "QuestionListResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "next"],
+      "properties": {
+        "items": { "type": "array", "items": { "$ref": "#/$defs/OpenQuestion" } },
+        "next": { "oneOf": [{ "$ref": "#/$defs/UuidV7" }, { "type": "null" }] }
+      }
+    },
+    "CommentListParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id"],
+      "properties": {
+        "job_id": { "$ref": "#/$defs/UuidV7" },
+        "after": { "$ref": "#/$defs/UuidV7" },
+        "limit": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "CommentListResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "next"],
+      "properties": {
+        "items": { "type": "array", "items": { "$ref": "#/$defs/Comment" } },
+        "next": { "oneOf": [{ "$ref": "#/$defs/UuidV7" }, { "type": "null" }] }
+      }
+    },
+    "QuestionReplyParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id", "text"],
+      "properties": {
+        "key": { "$ref": "#/$defs/Uuid" },
+        "job_id": { "$ref": "#/$defs/UuidV7" },
+        "text": { "$ref": "#/$defs/NonEmptyString" }
+      }
+    },
+    "QuestionReplyResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reply_id", "job_id"],
+      "properties": {
+        "reply_id": { "$ref": "#/$defs/UuidV7" },
+        "job_id": { "$ref": "#/$defs/UuidV7" }
+      }
+    },
+    "ReplyResumeParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reply_id"],
+      "properties": {
+        "key": { "$ref": "#/$defs/Uuid" },
+        "reply_id": { "$ref": "#/$defs/UuidV7" }
+      }
+    },
+    "ReplyResumeResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id"],
+      "properties": {
+        "job_id": { "$ref": "#/$defs/UuidV7" }
+      }
+    },
+    "WorkerAddParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host"],
+      "properties": {
+        "host": { "$ref": "#/$defs/NonEmptyString" }
+      }
+    },
+    "WorkerAddResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worker_id", "host", "token"],
+      "properties": {
+        "worker_id": { "$ref": "#/$defs/UuidV7" },
+        "host": { "$ref": "#/$defs/NonEmptyString" },
+        "token": { "$ref": "#/$defs/NonEmptyString" }
+      }
+    },
+    "WorkerListResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "next"],
+      "properties": {
+        "items": { "type": "array", "items": { "$ref": "#/$defs/WorkerSummary" } },
+        "next": { "oneOf": [{ "$ref": "#/$defs/UuidV7" }, { "type": "null" }] }
+      }
+    },
+    "PullRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "open", "draft", "branch", "base", "commit", "body", "is_from_fork"],
+      "properties": {
+        "url": { "$ref": "#/$defs/NonEmptyString" },
+        "open": { "type": "boolean" },
+        "draft": { "type": "boolean" },
+        "branch": { "$ref": "#/$defs/NonEmptyString" },
+        "base": { "$ref": "#/$defs/NonEmptyString" },
+        "commit": { "$ref": "#/$defs/CommitHash" },
+        "body": { "type": "string" },
+        "is_from_fork": { "type": "boolean" }
+      }
+    },
+    "ForgeFindPrParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "branch"],
+      "properties": {
+        "repo": { "$ref": "#/$defs/NonEmptyString" },
+        "branch": { "$ref": "#/$defs/NonEmptyString" }
+      }
+    },
+    "ForgeFindPrResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pr"],
+      "properties": {
+        "pr": { "oneOf": [{ "$ref": "#/$defs/PullRequest" }, { "type": "null" }] }
+      }
+    },
+    "ForgeReadPrParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "url": { "$ref": "#/$defs/NonEmptyString" }
+      }
+    },
+    "ForgeReadPrResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pr"],
+      "properties": {
+        "pr": { "$ref": "#/$defs/PullRequest" }
+      }
+    },
+    "ForgeCreatePrParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "branch", "base", "title", "body", "draft"],
+      "properties": {
+        "repo": { "$ref": "#/$defs/NonEmptyString" },
+        "branch": { "$ref": "#/$defs/NonEmptyString" },
+        "base": { "$ref": "#/$defs/NonEmptyString" },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "draft": { "type": "boolean" }
+      }
+    },
+    "ForgeCreatePrResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pr"],
+      "properties": {
+        "pr": { "$ref": "#/$defs/PullRequest" }
+      }
+    },
+    "ForgeUpdatePrParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "url": { "$ref": "#/$defs/NonEmptyString" },
+        "body": { "type": "string" },
+        "draft": { "type": "boolean" }
+      },
+      "anyOf": [{ "required": ["body"] }, { "required": ["draft"] }]
+    },
+    "AgentReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question_id", "reply_id", "text"],
+      "properties": {
+        "question_id": { "$ref": "#/$defs/NonEmptyString" },
+        "reply_id": { "$ref": "#/$defs/UuidV7" },
+        "text": { "$ref": "#/$defs/NonEmptyString" }
+      }
+    },
+    "AgentCommand": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "mode", "role", "agent", "execution_id", "workspace", "session_dir", "prompt"],
+          "properties": {
+            "type": { "const": "run" },
+            "mode": { "type": "string", "enum": ["start", "resume"] },
+            "role": { "type": "string", "enum": ["job", "publishing"] },
+            "agent": { "$ref": "#/$defs/NonEmptyString" },
+            "execution_id": { "$ref": "#/$defs/UuidV7" },
+            "workspace": { "$ref": "#/$defs/NonEmptyString" },
+            "session_dir": { "$ref": "#/$defs/NonEmptyString" },
+            "prompt": { "type": "string" },
+            "model": { "$ref": "#/$defs/NonEmptyString" },
+            "thinking_effort": { "$ref": "#/$defs/NonEmptyString" },
+            "session_id": { "$ref": "#/$defs/NonEmptyString" },
+            "reply": { "$ref": "#/$defs/AgentReply" },
+            "work_execution_id": { "$ref": "#/$defs/UuidV7" },
+            "branch": { "$ref": "#/$defs/NonEmptyString" }
+          },
+          "allOf": [
+            {
+              "if": { "properties": { "mode": { "const": "resume" } } },
+              "then": { "required": ["session_id"] }
+            },
+            {
+              "if": { "properties": { "role": { "const": "publishing" } } },
+              "then": { "required": ["work_execution_id", "branch"] }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "message"],
+          "properties": {
+            "type": { "const": "steer" },
+            "message": { "$ref": "#/$defs/NonEmptyString" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "abort" }
+          }
+        }
+      ]
+    },
+    "AgentEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "status", "session_id"],
+          "properties": {
+            "type": { "const": "status" },
+            "status": { "const": "session_started" },
+            "session_id": { "$ref": "#/$defs/NonEmptyString" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "status", "call_id"],
+          "properties": {
+            "type": { "const": "status" },
+            "status": { "type": "string", "enum": ["tool_running", "tool_output"] },
+            "call_id": { "$ref": "#/$defs/NonEmptyString" },
+            "seconds": { "type": "number", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "text"],
+          "properties": {
+            "type": { "const": "message" },
+            "text": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "call_id", "name", "input"],
+          "properties": {
+            "type": { "const": "tool_call" },
+            "call_id": { "$ref": "#/$defs/NonEmptyString" },
+            "name": { "$ref": "#/$defs/NonEmptyString" },
+            "input": { "type": "object" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "call_id", "output"],
+          "properties": {
+            "type": { "const": "tool_result" },
+            "call_id": { "$ref": "#/$defs/NonEmptyString" },
+            "output": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "input_tokens", "output_tokens"],
+          "properties": {
+            "type": { "const": "usage" },
+            "input_tokens": { "type": "integer", "minimum": 0 },
+            "output_tokens": { "type": "integer", "minimum": 0 },
+            "cost_usd": { "type": "number", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "question_id", "questions"],
+          "properties": {
+            "type": { "const": "question" },
+            "question_id": { "$ref": "#/$defs/NonEmptyString" },
+            "questions": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/QuestionItem" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "outcome", "summary"],
+          "properties": {
+            "type": { "const": "result" },
+            "outcome": { "type": "string", "enum": ["completed", "aborted"] },
+            "summary": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "outcome", "error"],
+          "properties": {
+            "type": { "const": "result" },
+            "outcome": { "const": "error" },
+            "error": { "$ref": "#/$defs/NonEmptyString" }
+          }
+        }
+      ]
+    }
+  }
+}
