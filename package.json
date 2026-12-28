@@ -2,7 +2,8 @@
   "name": "nirvana",
   "private": true,
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "verification"
   ],
   "type": "module",
   "scripts": {

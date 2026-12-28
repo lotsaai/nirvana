@@ -1,0 +1,13 @@
+{
+  "name": "@nirvana/verification",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@nirvana/wire": "workspace:*",
+    "typebox": "^1.4.13"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
+  }
+}
