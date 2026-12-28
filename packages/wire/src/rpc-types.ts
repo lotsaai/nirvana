@@ -89,9 +89,13 @@ export type ForgeFault = {
 export type RequestId = string | number;
 
 /** What the sender knows of a request: whether it is one at all, and the id that it could be answered with. */
-export type SentRequest =
+export type SentRequest = (
   | { readonly kind: "well_formed"; readonly id: RequestId }
-  | { readonly kind: "malformed"; readonly id: RequestId | null };
+  | { readonly kind: "malformed"; readonly id: RequestId | null }
+) & {
+  /** Set when it exceeds MAX_REQUEST_BYTES, so that it may be refused before it was read. */
+  readonly isOversized?: boolean;
+};
 
 export type Transport = "http" | "websocket";
 

@@ -13,6 +13,7 @@ import {
   inspectRequest,
   type MethodName,
   notificationText,
+  oversizedReply,
   type Params,
   parseResponse,
   parseUpgradeRefusal,
@@ -276,6 +277,25 @@ describe("requests", () => {
     }
   });
 
+  test("a method that the caller may not use is refused before its params are read", async () => {
+    const server = createWireServer({ job_delete: () => ({}) }, WORKER_METHODS);
+    const reply = await server.receive('{"jsonrpc":"2.0","id":5,"method":"lease_renew","params":5}', undefined);
+    expect(JSON.parse(reply.text)).toEqual(refusalOf(5, -32000, "unauthorized"));
+    expect(reply.httpStatus).toBe(401);
+  });
+
+  test("a request that is too large is refused with the id that could be read", () => {
+    for (const [text, id] of [
+      [deletion("5"), 5],
+      ["{", null],
+      [null, null],
+    ] as const) {
+      const reply = oversizedReply(text);
+      expect(JSON.parse(reply.text)).toEqual({ ...refusalOf(id, -32602, "bad_request") });
+      expect(reply.httpStatus).toBe(400);
+    }
+  });
+
   test("what a handler throws beside a refusal is a transient error, and its text stays here", async () => {
     for (const error of [new Error("hidden"), new WireViolation("hidden")]) {
       const reply = await failing(error).receive(deletion("1"), "test");
@@ -297,6 +317,32 @@ describe("responses", () => {
     for (const id of ['"1"', "2", "null", '""', "1.5"]) expect(() => read(result(id), one, "http"), id).toThrow(WireViolation);
     for (const id of ['"1"', "2"]) {
       expect(() => read(refusal(id, -32006, "not_found"), one, "http"), id).toThrow(WireViolation);
+    }
+  });
+
+  test("only a request beyond the size limit can be too large, and be refused as such without its id", () => {
+    const limit = 8 * 1024 ** 2;
+    const request = (bytes: number, fill = "x") => {
+      const [head, tail] = ['{"jsonrpc":"2.0","id":1,"method":"job_delete","params":{"pad":"', '"}}'];
+      return `${head}${fill.repeat((bytes - head.length - tail.length) / Buffer.byteLength(fill))}${tail}`;
+    };
+    const tooLarge = refusal("null", -32602, "bad_request");
+    // The limit counts bytes, and not characters.
+    for (const text of [request(limit + 1), request(limit + 2, "é")]) {
+      const sent = inspectRequest(text);
+      expect(read(tooLarge, sent, "http")).toMatchObject({ kind: "refusal", id: null });
+      expect(read(refusal("1", -32602, "bad_request"), sent, "http")).toMatchObject({ kind: "refusal", id: 1 });
+      // A socket frame is read to its end, and other refusals and results come after the id is known.
+      expect(() => read(tooLarge, sent, "websocket")).toThrow(WireViolation);
+      expect(() => read(refusal("null", -32006, "not_found"), sent, "http")).toThrow(WireViolation);
+      expect(() => read(result("null"), sent, "http")).toThrow(WireViolation);
+    }
+    const unreadable = inspectRequest(`{${"x".repeat(limit)}`);
+    for (const transport of ["http", "websocket"] as const) {
+      expect(read(tooLarge, unreadable, transport)).toMatchObject({ kind: "refusal", id: null });
+      for (const text of [request(limit), deletion("1"), "{", `{${"x".repeat(limit - 1)}`]) {
+        expect(() => read(tooLarge, inspectRequest(text), transport)).toThrow(WireViolation);
+      }
     }
   });
 

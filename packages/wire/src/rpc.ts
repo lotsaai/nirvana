@@ -88,10 +88,16 @@ function readRequest(text: string): RequestRead {
   }
 }
 
+/** The control plane refuses a longer request as too large (docs/design/wire-v0.md, 2.3). */
+export const MAX_REQUEST_BYTES = 8 * 1024 ** 2;
+
+export const isOversized = (text: string): boolean => Buffer.byteLength(text) > MAX_REQUEST_BYTES;
+
 /** What a request that is about to be sent can be answered with. */
 export function inspectRequest(text: string): SentRequest {
   const { kind, id } = readRequest(text);
-  return kind === "well_formed" ? { kind, id } : { kind, id };
+  const size = isOversized(text) ? { isOversized: true } : {};
+  return kind === "well_formed" ? { kind, id, ...size } : { kind, id, ...size };
 }
 
 /** A response, and its status when it is sent over HTTP. */
@@ -107,6 +113,10 @@ const refusalReply = (id: RequestId | null, { code, message, data }: Refusal): W
 
 /** The answer to an HTTP request whose token is refused before its body is read. */
 export const unauthorizedReply = (): WireReply => refusalReply(null, refuse(-32000).refusal);
+
+/** The answer to a request that exceeds the size limit. The text is null when it was not read to its end. */
+export const oversizedReply = (text: string | null): WireReply =>
+  refusalReply(text === null ? null : readRequest(text).id, refuse(-32602, "the request is too large").refusal);
 
 /**
  * The refusal in the body of a refused WebSocket upgrade, or null when the body is not a JSON-RPC message, such as that of
@@ -149,7 +159,11 @@ export interface WireServer<Context> {
 /** Tells a wrong result, which must not be sent, from a WireViolation that a handler itself throws. */
 class WrongResult extends WireViolation {}
 
-export function createWireServer<M extends MethodName, Context>(handlers: Handlers<M, Context>): WireServer<Context> {
+/** `forbidden` methods exist, but not for these callers: they are unauthorized, whatever their params. */
+export function createWireServer<M extends MethodName, Context>(
+  handlers: Handlers<M, Context>,
+  forbidden: readonly MethodName[] = [],
+): WireServer<Context> {
   const server = new JSONRPCServer<Context>({ errorListener: () => {} });
   server.handleMethodNotFound = ({ id = null }) => {
     const { code, message, data } = refuse(-32601).refusal;
@@ -177,6 +191,7 @@ export function createWireServer<M extends MethodName, Context>(handlers: Handle
     });
   };
   METHOD_NAMES.filter((name): name is M => Object.hasOwn(handlers, name)).forEach(add);
+  for (const method of forbidden) server.addMethod(method, () => Promise.reject(refuse(-32000)));
 
   return {
     async receive(text, context) {
@@ -206,9 +221,12 @@ function readInbound(text: string): Inbound {
   }
 }
 
-/** Only who cannot read a request, or refuses to, does not know its id. */
-const mayOmitId = (code: ErrorCode, sent: SentRequest, transport: Transport): boolean =>
-  (sent.kind === "malformed" && (code === -32700 || code === -32600)) || (transport === "http" && code === -32000);
+/** Only who cannot read a request, or refuses to, does not know its id. A socket frame is always read to its end. */
+function mayOmitId(code: ErrorCode, { kind, isOversized: isTooLarge = false }: SentRequest, transport: Transport): boolean {
+  if (code === -32700 || code === -32600) return kind === "malformed";
+  if (code === -32602) return isTooLarge && (kind === "malformed" || transport === "http");
+  return code === -32000 && transport === "http";
+}
 
 function checkResponse<M extends MethodName>(
   method: M,
