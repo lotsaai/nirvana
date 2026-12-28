@@ -721,16 +721,6 @@
                 "text": { "$ref": "#/$defs/NonEmptyString" },
                 "usage": { "$ref": "#/$defs/Usage" }
               }
-            },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["kind", "summary", "usage"],
-              "properties": {
-                "kind": { "const": "failed" },
-                "summary": { "type": "string" },
-                "usage": { "$ref": "#/$defs/Usage" }
-              }
             }
           ]
         }

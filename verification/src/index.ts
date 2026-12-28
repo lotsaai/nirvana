@@ -13,9 +13,15 @@ export {
 } from "./agent-script.ts";
 export { type Checkpoint, type CheckpointBundle, packCheckpoint, unpackCheckpoint } from "./checkpoint.ts";
 export { Evidence } from "./evidence.ts";
-export { FakeControlPlane, type FakeControlPlaneOptions, type ProgrammedAnswer, type WorkerCall } from "./fake-control-plane.ts";
+export {
+  FaultProxy,
+  type FaultProxyOptions,
+  type ObservedCall,
+  type ObservedTransfer,
+  type CallFault,
+  type TransferFault,
+} from "./fault-proxy.ts";
 export { FakeForge, type FakeForgeOptions, type ForgeCall, type SeedPullRequest } from "./fake-forge.ts";
-export { FakeObjectStore, type StoreFault, type StoreOperation, type StoreRequest } from "./fake-object-store.ts";
 export { type BranchChange, type BundleClaim, GitRemote, type RemoteCommit } from "./git-remote.ts";
 export { type ClientOptions, HttpClient } from "./http-client.ts";
 export {

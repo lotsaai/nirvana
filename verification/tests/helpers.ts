@@ -7,7 +7,7 @@ import type { LeaseGrant, WorkerTags } from "@nirvana/wire";
 import { Evidence } from "../src/evidence.ts";
 
 type Undo = () => Promise<void> | void;
-type Defer = (undo: Undo) => void;
+export type Defer = (undo: Undo) => void;
 
 /** Registers what has to be undone after the present test, whether it passes or not. The last one is undone first. */
 export function useCleanup(): Defer {

@@ -51,7 +51,6 @@ describe("round trip", () => {
   const parts = { transcript: new Map<string, Uint8Array>(), base: COMMIT };
   test.each<Checkpoint>([
     { ...parts, result: null, bundle: { kind: "absent" } },
-    { ...parts, result: FAILED, bundle: { kind: "absent" } },
     { ...parts, result: RESULT, bundle: { kind: "empty" } },
     { ...parts, result: QUESTION, bundle: { kind: "empty" } },
     { ...parts, result: QUESTION, bundle: BYTES },
@@ -186,6 +185,8 @@ describe("an outcome that contradicts the bundle", () => {
       { ...parts, result: null, bundle: empty },
       // @ts-expect-error no outcome, but a bundle
       { ...parts, result: null, bundle: present },
+      // @ts-expect-error a failed execution leaves no outcome
+      { ...parts, result: FAILED, bundle: absent },
       // @ts-expect-error a failed execution has no bundle
       { ...parts, result: FAILED, bundle: empty },
       // @ts-expect-error a failed execution has no bundle
@@ -197,18 +198,19 @@ describe("an outcome that contradicts the bundle", () => {
   });
 
   test.each([
-    ["completed", RESULT, null],
-    ["question", QUESTION, null],
-    ["none", null, ""],
-    ["none", null, "bytes"],
-    ["failed", FAILED, ""],
-    ["failed", FAILED, "bytes"],
-  ])("is refused in an archive: %s, %j, bundle %j", async (_kind, result, bundle) => {
+    ["completed", RESULT, null, "contradicts the outcome"],
+    ["question", QUESTION, null, "contradicts the outcome"],
+    ["none", null, "", "contradicts the outcome"],
+    ["none", null, "bytes", "contradicts the outcome"],
+    ["failed", FAILED, null, "CheckpointResult"],
+    ["failed", FAILED, "", "CheckpointResult"],
+    ["failed", FAILED, "bytes", "CheckpointResult"],
+  ])("is refused in an archive: %s, %j, bundle %j", async (_kind, result, bundle, reason) => {
     const files = {
       base: COMMIT,
       ...(result === null ? {} : { "result.json": JSON.stringify(result) }),
       ...(bundle === null ? {} : { "workspace.bundle": bundle }),
     };
-    expect(await refused(await new Bun.Archive(files).bytes())).toContain("contradicts the outcome");
+    expect(await refused(await new Bun.Archive(files).bytes())).toContain(reason);
   });
 });

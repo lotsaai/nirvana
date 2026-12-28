@@ -43,6 +43,19 @@
       "name": "@nirvana/workspace",
       "version": "0.0.0",
     },
+    "packages/workspaced": {
+      "name": "@nirvana/workspaced",
+      "version": "0.0.0",
+      "bin": {
+        "workspaced": "./bin/workspaced",
+      },
+      "dependencies": {
+        "@nirvana/wire": "workspace:*",
+      },
+      "devDependencies": {
+        "@types/ws": "^8.18.2",
+      },
+    },
     "verification": {
       "name": "@nirvana/verification",
       "version": "0.0.0",
@@ -153,6 +166,8 @@
     "@nirvana/wire": ["@nirvana/wire@workspace:packages/wire"],
 
     "@nirvana/workspace": ["@nirvana/workspace@workspace:packages/workspace"],
+
+    "@nirvana/workspaced": ["@nirvana/workspaced@workspace:packages/workspaced"],
 
     "@oxfmt/binding-android-arm-eabi": ["@oxfmt/binding-android-arm-eabi@0.84.0", "", { "os": "android", "cpu": "arm" }, "sha512-K/pL2n2yRznFsEQ0eJ8esoJZ4bmH9HMOvR5ReLRg2kOGmXal3Al3X2QlZKnUyQ0XFoI8wTqen9zLD7JOZe/NKA=="],
 

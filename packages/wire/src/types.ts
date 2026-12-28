@@ -397,7 +397,7 @@ export interface JobFinishedParams {
 }
 
 export type CheckpointEnd =
-  | { readonly kind: "completed" | "failed"; readonly summary: string; readonly usage: Usage }
+  | { readonly kind: "completed"; readonly summary: string; readonly usage: Usage }
   | { readonly kind: "question"; readonly id: string; readonly text: string; readonly usage: Usage };
 
 export interface CheckpointResult {

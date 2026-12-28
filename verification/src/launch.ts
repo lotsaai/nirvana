@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { encodeDef } from "@nirvana/wire";
@@ -82,12 +82,12 @@ export class DaemonProcess {
     await this.#output.end();
   }
 
-  /** Starts the daemon again, with the same data directory and configuration. */
-  async restart(): Promise<void> {
+  /** Starts the daemon again, with the same data directory and configuration. Offline it cannot become ready. */
+  async restart({ isOffline = false } = {}): Promise<void> {
     if (this.isRunning) throw new Error(`${this.#spec.name} is still running`);
     await this.#output.end();
     ({ child: this.#child, output: this.#output } = spawn(this.#spec));
-    await this.#untilReady();
+    if (!isOffline) await this.#untilReady();
   }
 
   async #untilReady(): Promise<void> {
@@ -301,6 +301,8 @@ export interface WorkspacedOptions {
   readonly pingIntervalMs?: number;
   readonly pongTimeoutMs?: number;
   readonly claimIntervalMs?: number;
+  /** Added to the Git configuration of the worker's user. */
+  readonly gitConfig?: string;
 }
 
 /**
@@ -316,12 +318,20 @@ export function writeIdentity(home: string): void {
   writeFileSync(join(jj, "config.toml"), identity);
 }
 
-/** It is ready for work when the control plane sees its `worker_subscribe`. */
-export async function startWorkspaced(run: VerificationRun, options: WorkspacedOptions): Promise<DaemonProcess> {
+/**
+ * It is ready for work when the control plane has answered its `worker_subscribe`. Only the caller can observe that, and
+ * says with `ready` when it has happened. Without it, the process is only started.
+ */
+export async function startWorkspaced(
+  run: VerificationRun,
+  options: WorkspacedOptions,
+  ready: (daemon: DaemonProcess) => Promise<void> = async () => {},
+): Promise<DaemonProcess> {
   const bin = executable("WORKSPACED_BIN");
   run.evidence.addSecret(options.workerToken);
   const { name, home, env } = run.newInstance("workspaced");
   writeIdentity(home);
+  if (options.gitConfig !== undefined) appendFileSync(join(home, ".gitconfig"), options.gitConfig);
   return run.start({
     name,
     bin,
@@ -344,7 +354,7 @@ export async function startWorkspaced(run: VerificationRun, options: WorkspacedO
         NIRVANA_CLAIM_INTERVAL_MS: options.claimIntervalMs,
       }),
     },
-    ready: async () => {},
+    ready,
   });
 }
 

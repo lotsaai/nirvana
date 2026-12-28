@@ -18,4 +18,3 @@ cloudflare-cf = "latest"
 "npm:@informalsystems/quint" = "latest"
 
 [env]
-NIRVANA_INTEGRATION = 1

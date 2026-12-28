@@ -40,6 +40,12 @@ export class FakeForge {
     forge_create_pr: [],
     forge_update_pr: [],
   };
+  readonly #holds: Record<ForgeMethod, Promise<null>[]> = {
+    forge_find_pr: [],
+    forge_read_pr: [],
+    forge_create_pr: [],
+    forge_update_pr: [],
+  };
   readonly #wire = createWireServer<ForgeMethod, null>({
     forge_find_pr: async (params) => {
       this.#begin({ method: "forge_find_pr", params });
@@ -109,6 +115,11 @@ export class FakeForge {
     this.#alterations[method].push(changes);
   }
 
+  /** The next pull request that the method returns arrives when `until` settles. */
+  holdNext(method: ForgeMethod, until: Promise<null>): void {
+    this.#holds[method].push(until);
+  }
+
   /** Adds a pull request: by default an open one that is ready for review. */
   seed({ repo, ...fields }: SeedPullRequest): PullRequestUrl {
     const url = pullRequestUrl(`https://forge.test/pulls/${this.#entries.size + 1}`);
@@ -171,6 +182,7 @@ export class FakeForge {
   }
 
   async #returned(method: ForgeMethod, entry: Entry): Promise<PullRequest> {
+    await this.#holds[method].shift();
     return { ...(await this.#current(entry)), ...this.#alterations[method].shift() };
   }
 

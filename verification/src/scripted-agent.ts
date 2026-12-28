@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 // The agent of docs/design/wire-v0.md, 8.3, which does what NIRVANA_AGENT_CONFIG says. See agent-script.ts.
+import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
@@ -201,10 +202,9 @@ async function mergeWithGit(workspace: string, theirs: GitRef): Promise<string[]
 async function mergeWithJj(workspace: string, theirs: GitRef): Promise<string[]> {
   const changed = await jj(workspace, ["log", "--no-graph", "-r", "@", "-T", 'if(empty, "", "changed")']);
   if (changed !== "") throw new Error(`${theirs} was not merged: the workspace has uncommitted changes`);
-  // jj does not know the names of git refs, and only sees commits that a ref reaches.
+  // jj does not know the names of git refs. That it knows the commit is up to the worker, which has fetched it.
   const gitDir = await jj(workspace, ["git", "root"]);
   const id = await git(workspace, ["--git-dir", gitDir, "rev-parse", "--verify", "--end-of-options", `${theirs}^{commit}`]);
-  await jj(workspace, ["git", "import"]);
   if ((await jj(workspace, ["log", "--no-graph", "-r", `commit_id(${id}) & ::@-`, "-T", "commit_id"])) !== "") {
     throw new Error(`${theirs} was not merged: it is already in the branch`);
   }
@@ -248,6 +248,28 @@ async function runStep(step: AgentStep, command: AgentRunCommand, session: Sessi
       child.unref();
       return recordDetached(stateDir, child.pid);
     }
+    case "spawn_unmarked": {
+      const env = { PATH: process.env.PATH };
+      const child = Bun.spawn(["sleep", String(MAX_HANG_MS / 1000)], { env, stdio: ["ignore", "ignore", "ignore"] });
+      child.unref();
+      return recordDetached(stateDir, child.pid);
+    }
+    case "spawn_stripped": {
+      const env = { PATH: process.env.PATH, NIRVANA_EXECUTION_ID: process.env.NIRVANA_EXECUTION_ID };
+      const child = Bun.spawn(["sleep", String(MAX_HANG_MS / 1000)], { env, detached: true, stdio: ["ignore", "ignore", "ignore"] });
+      child.unref();
+      return recordDetached(stateDir, child.pid);
+    }
+    case "write_random":
+      return writeFileSync(workspaceFile(command, step.path), randomBytes(step.mib * 1024 ** 2));
+    case "write_session": {
+      const end = Date.now() + step.for_ms;
+      while (Date.now() < end) {
+        session.record(encodeDef("AgentEvent", { type: "message", text: "Still at it" }));
+        await controls.orAborted(Bun.sleep(50));
+      }
+      return;
+    }
     case "commit":
       return commit(command, step.message, step.trailer ?? true);
     case "merge":
@@ -261,7 +283,7 @@ async function finish(end: AgentEnd, session: Session, controls: Controls): Prom
       progress(session, end.event);
       return 0;
     case "hang":
-      await controls.orAborted(Bun.sleep(MAX_HANG_MS));
+      await (end.ignores_abort ? Bun.sleep(MAX_HANG_MS) : controls.orAborted(Bun.sleep(MAX_HANG_MS)));
       return EXIT_ERROR;
     case "exit":
       return end.code;
@@ -283,6 +305,13 @@ async function main(): Promise<number> {
   }
   const { steps, end } = beginRun(script, command);
   const session = new Session();
+  if (end.kind === "hang" && end.error_on_sigterm !== undefined) {
+    const error = end.error_on_sigterm;
+    process.on("SIGTERM", () => {
+      progress(session, { type: "result", outcome: "error", error });
+      process.exit(0);
+    });
+  }
   if (command.mode === "resume") {
     const problem = session.resume(command, command.session_id);
     if (problem !== null) {

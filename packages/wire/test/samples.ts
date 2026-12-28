@@ -315,7 +315,6 @@ export const valid: { readonly [K in DefName]: readonly [Defs[K], ...Defs[K][]] 
   CheckpointResult: [
     { agent: "claude", agent_session_id: "session-1", end: { kind: "completed", summary: "", usage } },
     { agent: "claude", agent_session_id: "session-1", end: { kind: "question", id: "q-1", text: "Which one?", usage } },
-    { agent: "claude", agent_session_id: "session-1", end: { kind: "failed", summary: "", usage } },
   ],
   PageParams: [{}, { after: job, limit: 1 }],
   JobCreateParams: [

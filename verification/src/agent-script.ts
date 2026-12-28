@@ -25,6 +25,14 @@ export type AgentStep =
   | { readonly kind: "await_steer" }
   /** Starts a process that outlives the agent, outside of its process group. */
   | { readonly kind: "spawn_detached" }
+  /** Starts a process in the process group of the agent that outlives it, without its environment. */
+  | { readonly kind: "spawn_unmarked" }
+  /** Like `spawn_detached`, with nothing in its environment but the execution and the PATH. */
+  | { readonly kind: "spawn_stripped" }
+  /** Adds to the session file for this long, and reports nothing. */
+  | { readonly kind: "write_session"; readonly for_ms: number }
+  /** Writes a file of the workspace that cannot be compressed. */
+  | { readonly kind: "write_random"; readonly path: string; readonly mib: number }
   /** Publisher: commits everything, with the message above the trailer, unless `trailer` is false. */
   | { readonly kind: "commit"; readonly message: string; readonly trailer?: boolean }
   /**
@@ -49,7 +57,12 @@ export interface MergeCommit {
 export type AgentEnd =
   | { readonly kind: "emit"; readonly event: FinalEvent }
   /** Is silent until `abort`. After a `tool_call` without a `tool_result`, it is that tool that hangs. */
-  | { readonly kind: "hang" }
+  | {
+      readonly kind: "hang";
+      readonly ignores_abort?: boolean;
+      /** Reports this error when it gets SIGTERM, as a harness does whose request is cut off. */
+      readonly error_on_sigterm?: string;
+    }
   | { readonly kind: "exit"; readonly code: number }
   | { readonly kind: "sigkill" };
 
@@ -72,11 +85,18 @@ export interface AgentScript {
   readonly scripts: readonly ExecutionScript[];
 }
 
+/** Linux allows 128 KiB for one environment variable. A longer config is in a file, whose path follows an `@`. */
+const MAX_INLINE_BYTES = 100_000;
+
 /** The value of NIRVANA_AGENT_CONFIG. */
 export function agentConfig(script: AgentScript): string {
   const config = JSON.stringify(script);
   parseAgentScript(config);
-  return config;
+  if (Buffer.byteLength(config) < MAX_INLINE_BYTES) return config;
+  mkdirSync(script.state_dir, { recursive: true });
+  const file = join(script.state_dir, "script.json");
+  writeFileSync(file, config);
+  return `@${file}`;
 }
 
 const scriptKey = (role: AgentRole, execution: ExecutionId): string => `${role}-${execution}`;
@@ -152,7 +172,7 @@ export function recordDetached(stateDir: string, pid: number): void {
   appendFileSync(join(stateDir, DETACHED), `${pid}\n`);
 }
 
-/** The processes that `spawn_detached` started. */
+/** The processes that `spawn_detached`, `spawn_unmarked` and `spawn_stripped` started. */
 export const detachedPids = (stateDir: string): number[] => linesOf(join(stateDir, DETACHED)).map(Number);
 
 type Shape = Readonly<Record<string, object>>;
@@ -192,6 +212,10 @@ const step = byKind<AgentStep["kind"]>({
   delete_file: [{ path: TEXT }],
   await_steer: [{}],
   spawn_detached: [{}],
+  spawn_unmarked: [{}],
+  spawn_stripped: [{}],
+  write_session: [{ for_ms: { type: "integer", minimum: 0 } }],
+  write_random: [{ path: TEXT, mib: { type: "integer", minimum: 1 } }],
   commit: [{ message: TEXT }, { trailer: { type: "boolean" } }],
   merge: [
     {
@@ -207,7 +231,7 @@ const step = byKind<AgentStep["kind"]>({
 });
 const end = byKind<AgentEnd["kind"]>({
   emit: [{ event: finalEvent }],
-  hang: [{}],
+  hang: [{}, { ignores_abort: { type: "boolean" }, error_on_sigterm: TEXT }],
   exit: [{ code: { type: "integer", minimum: 0, maximum: 255 } }],
   sigkill: [{}],
 });
@@ -232,7 +256,7 @@ const agentScript = new Validator<XSchema, AgentScript>(
 
 export function parseAgentScript(config: string): AgentScript {
   try {
-    const value = JSON.parse(config);
+    const value = JSON.parse(config.startsWith("@") ? readFileSync(config.slice(1), "utf8") : config);
     if (agentScript.Check(value)) return value;
     const problems = agentScript.Errors(value)[1].map(({ instancePath, message }) => `${instancePath || "/"} ${message}`);
     throw new Error(`NIRVANA_AGENT_CONFIG: ${problems.join("; ")}`);

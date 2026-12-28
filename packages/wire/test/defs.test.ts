@@ -181,6 +181,7 @@ const invalid: { readonly [K in DefName]: readonly [string, ...string[]] } = {
   JobFinishedParams: [patched("JobFinishedParams", '{"result":{"reason":"completed"}}')],
   CheckpointResult: [
     patched("CheckpointResult", '{"end":{"kind":"cancelled","summary":"","usage":{"input_tokens":0,"output_tokens":0}}}'),
+    patched("CheckpointResult", '{"end":{"kind":"failed","summary":"","usage":{"input_tokens":0,"output_tokens":0}}}'),
     patched("CheckpointResult", '{"end":{"kind":"question","summary":"","usage":{"input_tokens":0,"output_tokens":0}}}'),
     patched("CheckpointResult", '{"end":{"kind":"completed","summary":""}}'),
     patched("CheckpointResult", '{"end":{"kind":"failed","id":"q","text":"?","usage":{"input_tokens":0,"output_tokens":0}}}'),

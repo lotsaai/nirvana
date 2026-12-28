@@ -6,9 +6,4 @@
 
 set -euo pipefail
 
-if [[ ${1:-} == record ]]; then
-  export NIRVANA_RECORD=1
-  set -- -t 'worker parity: question'
-fi
-
 bun run test:integration "$@"

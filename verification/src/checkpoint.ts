@@ -1,5 +1,5 @@
 import { commitId, encodeDef, parseCheckpointResult } from "@nirvana/wire";
-import type { CheckpointEnd, CheckpointResult, CommitId } from "@nirvana/wire";
+import type { CheckpointResult, CommitId } from "@nirvana/wire";
 
 export type CheckpointBundle =
   /** The best-effort checkpoint of a failed or cancelled execution. */
@@ -8,17 +8,17 @@ export type CheckpointBundle =
   | { readonly kind: "empty" }
   | { readonly kind: "present"; readonly bytes: Uint8Array };
 
-type EndOf<K extends CheckpointEnd["kind"]> = CheckpointResult & { readonly end: { readonly kind: K } };
-
-/** The agent outcome, which decides whether there is a bundle (docs/design/v0.md, 5.2). */
+/**
+ * Work that can be published has the outcome of its agent and a bundle. The best-effort checkpoint of an execution that
+ * failed or was cancelled has neither, whatever its agent reported: nothing goes on from it.
+ */
 type CheckpointOutcome =
   | {
-      readonly result: EndOf<"completed" | "question">;
+      readonly result: CheckpointResult;
       readonly bundle: Exclude<CheckpointBundle, { readonly kind: "absent" }>;
     }
   | {
-      /** Null when no agent outcome was recorded. */
-      readonly result: EndOf<"failed"> | null;
+      readonly result: null;
       readonly bundle: Extract<CheckpointBundle, { readonly kind: "absent" }>;
     };
 
@@ -44,12 +44,11 @@ function checkedPath(path: string): string {
   return path;
 }
 
-const isFailed = (result: CheckpointResult): result is EndOf<"failed"> => result.end.kind === "failed";
-const isWork = (result: CheckpointResult): result is EndOf<"completed" | "question"> => !isFailed(result);
+const isWork = (result: CheckpointResult): boolean => result.end.kind === "completed" || result.end.kind === "question";
 
 function checkedOutcome(result: CheckpointResult | null, bundle: CheckpointBundle): CheckpointOutcome {
   if (bundle.kind === "absent") {
-    if (result === null || isFailed(result)) return { result, bundle };
+    if (result === null) return { result, bundle };
   } else if (result !== null && isWork(result)) {
     return { result, bundle };
   }

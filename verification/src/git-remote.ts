@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { branchName, commitId, repositoryUrl } from "@nirvana/wire";
@@ -18,6 +18,7 @@ export interface BranchChange {
 export interface RemoteCommit {
   readonly id: CommitId;
   readonly parents: readonly CommitId[];
+  readonly author: string;
   readonly subject: string;
   readonly message: string;
   /** The values of its `Nirvana-Execution` trailers, as they are written. */
@@ -99,6 +100,13 @@ export class GitRemote {
     return this.#commit(branch, parent, change);
   }
 
+  /** A shell script that git runs in the repository, such as `pre-receive`. */
+  async installHook(name: string, script: string): Promise<void> {
+    // Who pushes to a local repository runs its hooks, with a configuration that may name other ones.
+    await git(this.#repo, ["config", "core.hooksPath", join(this.#repo, "hooks")]);
+    await writeFile(join(this.#repo, "hooks", name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  }
+
   async tip(branch: BranchName): Promise<CommitId | null> {
     const { code, stdout } = await runGit(this.#repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
     return code === 0 ? commitId(new TextDecoder().decode(stdout).trim()) : null;
@@ -112,16 +120,17 @@ export class GitRemote {
   async commits(ref: GitRef | BranchName | CommitId): Promise<RemoteCommit[]> {
     // A comma or a line break in the value must not end it: what is left could be an execution id.
     const trailers = "%(trailers:key=Nirvana-Execution,valueonly,unfold,separator=%x1f)";
-    const format = `--format=tformat:%H%n%P%n%s%n${trailers}%n%B`;
+    const format = `--format=tformat:%H%n%P%n%an <%ae>%n%s%n${trailers}%n%B`;
     const log = await git(this.#repo, ["log", "-z", "--topo-order", format, "--end-of-options", ref]);
     return log
       .split("\0")
       .filter((entry) => entry !== "")
       .map((entry) => {
-        const [id = "", parents = "", subject = "", executions = "", ...message] = entry.split("\n");
+        const [id = "", parents = "", author = "", subject = "", executions = "", ...message] = entry.split("\n");
         return {
           id: commitId(id),
           parents: parents.split(" ").filter(Boolean).map(commitId),
+          author,
           subject,
           message: message.join("\n"),
           executions: executions.split("\u001f").filter(Boolean),
