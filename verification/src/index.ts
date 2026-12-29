@@ -4,7 +4,6 @@ export {
   type AgentScript,
   type AgentStep,
   agentConfig,
-  detachedPids,
   type ExecutionScript,
   type MergeCommit,
   recordedRuns,
@@ -17,6 +16,8 @@ export {
   FaultProxy,
   type FaultProxyOptions,
   type ObservedCall,
+  type ObservedNotification,
+  type ObservedRefusal,
   type ObservedTransfer,
   type CallFault,
   type TransferFault,
@@ -33,4 +34,5 @@ export {
   VerificationRun,
   type WorkspacedOptions,
 } from "./launch.ts";
+export { type WatchedProcess } from "./process-watch.ts";
 export { SocketClient, type SocketClientOptions, SocketClosed, UpgradeRefused } from "./socket-client.ts";

@@ -1,14 +1,12 @@
 import { mkdirSync, statSync } from "node:fs";
+import { identifyLeader, LAUNCH_OPTIONS, launch, release, stopIdentified, stopMarked } from "@nirvana/juggler";
 import { encodeDef, parseAgentEvent, renderQuestions } from "@nirvana/wire";
 import type { AgentCommand, AgentEvent, AgentRunCommand, ExecutionId } from "@nirvana/wire";
-import { holdProgram } from "../../lib/held-program.ts";
-import { stopProcesses } from "../../lib/processes.ts";
 import { MAX_DELAY, unlessAborted } from "../../lib/timing.ts";
 import { LeaseLost } from "../leases";
 import { saveRecord, sessionFolder } from "./persistence.ts";
 import { requirePublishable } from "./result.ts";
 import type { AgentEnd, AgentRuns, AgentTask, Execution } from "./types.ts";
-import { processEntry } from "./workspace.ts";
 
 const MAX_RESUMES = 5;
 const ABORT_GRACE_MS = 2000;
@@ -107,15 +105,20 @@ async function readEvents(output: ReadableStream<Uint8Array>, handle: (event: Ag
   }
 }
 
-/** Those who lead the agents that this process has started and not stopped yet. */
-const leaders = new Map<ExecutionId, Bun.Subprocess>();
+/** The agents that this process has started and not stopped yet. */
+const agents = new Map<ExecutionId, Bun.Subprocess>();
 
-/** Whatever was started for the execution has ended when this returns. */
+/** Whatever was started for the execution has ended when this returns, also what an earlier daemon has started. */
 export async function stopExecution(execution: Pick<Execution, "settings" | "record">): Promise<void> {
   const { record } = execution;
   const { execution_id } = record.grant;
-  await stopProcesses(processEntry(record), record.process, leaders.get(execution_id));
-  leaders.delete(execution_id);
+  const agent = agents.get(execution_id);
+  if (agent) {
+    agent.kill();
+    await agent.exited;
+    agents.delete(execution_id);
+  } else if (record.process) await stopIdentified(record.process);
+  await stopMarked("NIRVANA_EXECUTION_ID", execution_id);
   if (!record.process) return;
   record.process = null;
   saveRecord(execution);
@@ -136,19 +139,22 @@ async function runOnce(
   // Without a pause before the start, so that a worker that stops in the meantime does not miss the agent.
   mkdirSync(sessionDir, { recursive: true });
 
+  const { agentBin } = settings;
+  if (!Bun.which(agentBin)) throw new Error(`the agent cannot be started: ${agentBin} is not a program`);
   const env = { ...process.env, NIRVANA_EXECUTION_ID: record.grant.execution_id };
-  const { leader, identity, exited, start } = holdProgram([settings.agentBin], { cwd: path, env });
-  leaders.set(record.grant.execution_id, leader);
-  record.process = identity;
+  const launched = launch({ command: [agentBin], cwd: path, path: process.env.PATH });
+  const child = Bun.spawn(launched, { ...LAUNCH_OPTIONS, env, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  agents.set(record.grant.execution_id, child);
+  record.process = identifyLeader(child.pid);
   saveRecord(execution);
-  start();
+  release(child);
   let sent = Promise.resolve();
   /** Nothing waits for this: an agent that lives and does not read blocks it, until it is found to hang and is stopped. */
   const send = (command: AgentCommand): void => {
     sent = sent
       .then(async () => {
-        await leader.stdin.write(`${encodeDef("AgentCommand", command)}\n`);
-        await leader.stdin.flush();
+        await child.stdin.write(`${encodeDef("AgentCommand", command)}\n`);
+        await child.stdin.flush();
       })
       // An agent that has ended does not read. Its exit says so.
       .catch((error: Error) => console.warn("The agent does not read:", error.message));
@@ -210,7 +216,7 @@ async function runOnce(
         return;
     }
   };
-  const reading = readEvents(leader.stdout, handle).catch((error: Error) => {
+  const reading = readEvents(child.stdout, handle).catch((error: Error) => {
     if (!runs.end && !isStopped()) finish(failed(`the agent broke its contract: ${error.message}`));
   });
 
@@ -219,7 +225,7 @@ async function runOnce(
   const hang = await Promise.race([
     untilHung(activity, record.grant.job.idle_timeout * 1000, sessionDir, over.signal),
     unlessAborted(
-      exited.then(() => null),
+      child.exited.then(() => null),
       AbortSignal.any([interrupted, over.signal]),
     ),
   ]);
@@ -229,15 +235,12 @@ async function runOnce(
     runs.steer = hang.steer;
     saveRecord(execution);
     send({ type: "abort" });
-    await Promise.race([exited, Bun.sleep(ABORT_GRACE_MS)]);
+    await Promise.race([child.exited, Bun.sleep(ABORT_GRACE_MS)]);
   }
   await stopExecution(execution);
-  await leader.exited;
   // What it reported before the stop took effect still counts.
   await reading;
-  const { code, signal, error } = await exited;
-  if (error !== null) throw new Error(`the agent cannot be started: ${error}`);
-  if (!runs.end && !isStopped()) console.warn(`The agent has ended without an outcome: ${signal ?? `exit ${code}`}`);
+  if (!runs.end && !isStopped()) console.warn(`The agent has ended without an outcome: ${child.signalCode ?? `exit ${child.exitCode}`}`);
   return hang ? "hung" : "ended";
 }
 

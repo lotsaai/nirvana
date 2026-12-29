@@ -9,21 +9,47 @@ import { Evidence } from "../src/evidence.ts";
 type Undo = () => Promise<void> | void;
 export type Defer = (undo: Undo) => void;
 
-/** Registers what has to be undone after the present test, whether it passes or not. The last one is undone first. */
-export function useCleanup(): Defer {
-  const pending: Undo[] = [];
-  afterEach(async () => {
+/** What has to be undone, the last first. Each is undone once, and one that fails does not keep the others from it. */
+export class Cleanup {
+  readonly #pending: Undo[] = [];
+  #draining: Promise<Error[]> | null = null;
+
+  readonly defer: Defer = (undo) => {
+    this.#pending.push(undo);
+  };
+
+  /** Undoes all that is left, and returns what failed. A call during another one waits for that one, and gets the same. */
+  drain(): Promise<Error[]> {
+    this.#draining ??= this.#undoAll().finally(() => {
+      this.#draining = null;
+    });
+    return this.#draining;
+  }
+
+  /** Like `drain`, but throws what failed. */
+  async finish(): Promise<void> {
+    const errors = await this.drain();
+    if (errors.length > 0) throw new AggregateError(errors, errors.map(({ message }) => message).join("; "));
+  }
+
+  async #undoAll(): Promise<Error[]> {
     const errors: Error[] = [];
-    for (let undo = pending.pop(); undo; undo = pending.pop()) {
+    for (let undo = this.#pending.pop(); undo; undo = this.#pending.pop()) {
       try {
         await undo();
       } catch (error) {
         errors.push(error instanceof Error ? error : new Error(String(error)));
       }
     }
-    if (errors.length > 0) throw new AggregateError(errors, errors.map(({ message }) => message).join("; "));
-  });
-  return (undo) => pending.push(undo);
+    return errors;
+  }
+}
+
+/** Registers what has to be undone after the present test, whether it passes or not. */
+export function useCleanup(): Defer {
+  const cleanup = new Cleanup();
+  afterEach(() => cleanup.finish());
+  return cleanup.defer;
 }
 
 export async function scratchDir(defer: Defer): Promise<string> {

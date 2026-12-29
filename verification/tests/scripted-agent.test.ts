@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { appendFileSync, existsSync, readdirSync, readFileSync, statSync, utimesSync } from "node:fs";
 import { cp, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -9,7 +9,6 @@ import {
   type AgentRun,
   type AgentStep,
   agentConfig,
-  detachedPids,
   type ExecutionScript,
   type MergeCommit,
   recordedRuns,
@@ -20,9 +19,12 @@ import { git, runChecked, runGit } from "../src/git.ts";
 import { GitRemote } from "../src/git-remote.ts";
 import { writeIdentity } from "../src/launch.ts";
 import { RecordLog } from "../src/waiting.ts";
+import { ProcessWatch } from "../src/process-watch.ts";
 import { BRANCH, newCommentId, newExecutionId, scratchDir, useCleanup } from "./helpers.ts";
 
 const defer = useCleanup();
+const watch = new ProcessWatch();
+afterAll(() => watch.stop());
 const START: AgentStep = { kind: "start_session", session_id: "s1", is_saved: true };
 const DONE: AgentEnd = { kind: "emit", event: { type: "result", outcome: "completed", summary: "Done" } };
 const CALL = { type: "tool_call", call_id: "c1", name: "bash", input: toolInput('{"command":"make"}') } as const;
@@ -98,7 +100,7 @@ function launch(config: string, command: AgentRunCommand, environmentId: string 
 }
 
 const script = (state_dir: string, runs: readonly AgentRun[], more: Partial<ExecutionScript> = {}) =>
-  agentConfig({ state_dir, scripts: [{ role: "job", execution: "any", runs, ...more }] });
+  agentConfig({ state_dir, scripts: [{ role: "job", execution: "any", runs, ...more }], watch_port: watch.port });
 
 const sessionLines = (dirs: Folders) => readFileSync(join(dirs.session_dir, "s1.jsonl"), "utf8").trim().split("\n");
 
@@ -212,16 +214,32 @@ test("the agent can report an error by itself", async () => {
   expect([events.at(-1), code]).toEqual([end.event, 0]);
 });
 
-test("a detached process outlives the agent and carries its execution id", async () => {
+test("a detached process outlives the agent, and carries its execution id", async () => {
   const dirs = await folders();
   const command = jobCommand(dirs, newExecutionId());
   await launch(script(dirs.state_dir, [{ steps: [START, { kind: "spawn_detached" }], end: DONE }]), command).ended;
-  const [pid, ...others] = detachedPids(dirs.state_dir);
-  // A signal to 0 or to a stranger would hit other processes than the one of this test.
-  if (pid === undefined || !(pid > 0)) throw new Error(`no process was recorded: ${pid}`);
-  expect(readFileSync(`/proc/${pid}/environ`, "utf8").split("\0")).toContain(`NIRVANA_EXECUTION_ID=${command.execution_id}`);
-  defer(() => void process.kill(pid, "SIGKILL"));
+  const [agent, left, ...others] = watch.processes.filter(({ executionId }) => executionId === command.execution_id);
+  if (!agent || !left) throw new Error("expected an agent and what it left behind");
+  expect([agent.kind, await agent.isAlive()]).toEqual(["agent", false]);
+  expect([left.kind, await left.isAlive()]).toEqual(["left_behind", true]);
   expect(others).toEqual([]);
+  await left.end();
+  expect(await left.isAlive()).toBe(false);
+});
+
+test("an agent that its harness cannot watch does nothing, and leaves nothing behind", async () => {
+  const dirs = await folders();
+  const command = jobCommand(dirs, newExecutionId());
+  const gone = new ProcessWatch();
+  gone.stop();
+  const steps: AgentStep[] = [START, { kind: "spawn_detached" }];
+  const scripts: ExecutionScript[] = [{ role: "job", execution: "any", runs: [{ steps, end: DONE }] }];
+  const unwatched = agentConfig({ state_dir: dirs.state_dir, scripts, watch_port: gone.port });
+  expect(await launch(unwatched, command).ended).toMatchObject({ code: 2, stderr: expect.stringContaining("no harness listens") });
+  expect(recordedRuns(dirs.state_dir, "job", command.execution_id)).toEqual([]);
+  // Without a port the agent works, but it starts nothing that nobody would know of.
+  const { code, stderr } = await launch(agentConfig({ state_dir: dirs.state_dir, scripts }), command).ended;
+  expect([code, stderr]).toEqual([2, expect.stringContaining("no watch_port")]);
 });
 
 test("an execution with a script of its own does not use that of the others", async () => {

@@ -1,12 +1,12 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { branchName, gitRef } from "@nirvana/wire";
 import type { JobId } from "@nirvana/wire";
 import { type AgentStep, type FaultProxy, GitRemote, packCheckpoint } from "../src/index.ts";
 import { gitBytes } from "../src/git.ts";
-import { useCleanup } from "./helpers.ts";
+import { scratchDir, useCleanup } from "./helpers.ts";
 import { startOf, upload, USAGE } from "./layer1-helpers.ts";
 import {
   ASKED,
@@ -20,7 +20,6 @@ import {
   MAIN,
   MESSAGE,
   methodsOf,
-  peakMemory,
   PUBLISH,
   publisherRuns,
   recordPushes,
@@ -30,6 +29,7 @@ import {
   until,
   WORK,
   type WorkerOptions,
+  workspacedBin,
 } from "./layer2-helpers.ts";
 
 setDefaultTimeout(30_000);
@@ -362,27 +362,71 @@ test("a final message that was pushed and cannot be reported fails the job, and 
   expect(forge.calls).toEqual([]);
 });
 
-test("a large checkpoint does not have to fit in the memory of either worker", async () => {
-  const mib = 160;
+/**
+ * The next worker writes the most memory that it has had when it ends. Its parent could not tell: what a system reports of
+ * a child includes the children of that, and so the agent, which has the whole file in memory. The small process in
+ * between is there because on Linux a process starts with the peak of the one that started it, and this one is large.
+ */
+async function measureNextWorker(): Promise<() => number> {
+  const dir = await scratchDir(defer);
+  const [wrapper, preload, peak] = [join(dir, "measured.ts"), join(dir, "preload.ts"), join(dir, "peak")];
+  const report = [
+    'import { writeFileSync } from "node:fs";',
+    "// Not for what the worker starts.",
+    "delete process.env.BUN_OPTIONS;",
+    `process.on("exit", () => writeFileSync(${JSON.stringify(peak)}, String(process.resourceUsage().maxRSS / 1024)));`,
+  ];
+  const lines = [
+    "#!/usr/bin/env bun",
+    `const env = { ...process.env, BUN_OPTIONS: ${JSON.stringify(`--preload=${preload}`)} };`,
+    `const worker = Bun.spawn([${JSON.stringify(workspacedBin())}], { env, stdio: ["ignore", "inherit", "inherit"] });`,
+    'process.on("SIGTERM", () => worker.kill("SIGTERM"));',
+    "process.exit(await worker.exited);",
+  ];
+  await writeFile(preload, `${report.join("\n")}\n`);
+  await writeFile(wrapper, `${lines.join("\n")}\n`, { mode: 0o755 });
+  const { WORKSPACED_BIN } = process.env;
+  const restore = () => {
+    if (WORKSPACED_BIN === undefined) delete process.env.WORKSPACED_BIN;
+    else process.env.WORKSPACED_BIN = WORKSPACED_BIN;
+  };
+  defer(restore);
+  process.env.WORKSPACED_BIN = wrapper;
+  return () => {
+    restore();
+    return Number(readFileSync(peak, "utf8"));
+  };
+}
+
+/** The most memory, in MiB, of the worker that uploads a checkpoint of this size, and of the one that downloads it. */
+async function peaksWith(mib: number): Promise<{ readonly upload: number; readonly download: number }> {
+  const uploadPeak = await measureNextWorker();
   const { startWorker, create, statusIs, settled, first } = await lostBeforePush({
     httpTimeoutMs: 10_000,
     script: [jobRuns({ steps: [session(), { kind: "write_random", path: "big.bin", mib }], end: done() }), publisherRuns(PUBLISH)],
   });
-  const before = peakMemory(first);
   const job = await create(undefined, { idle_timeout: 60 });
   await first.proxy.waitForCall("job_publishing", { timeoutMs: 60_000 });
   await statusIs(job, "publishing");
-  // Less than one copy. What the streams need does not depend on the size.
-  expect(peakMemory(first) - before).toBeLessThan(mib * 0.9);
-  await first.daemon.kill();
+  await first.daemon.stop(20_000);
+  const upload = uploadPeak();
 
+  const downloadPeak = await measureNextWorker();
   const second = await startWorker({ ...NO_AGENT, httpTimeoutMs: 10_000 });
-  const beforeDownload = peakMemory(second);
   const { last } = await settled(job, 60_000);
   expect(last.result?.reason).toBe("completed");
   expect(second.proxy.transfers).toMatchObject([{ operation: "GET", status: 200 }]);
-  expect(peakMemory(second) - beforeDownload).toBeLessThan(mib * 0.9);
-}, 120_000);
+  await second.daemon.stop(20_000);
+  return { upload, download: downloadPeak() };
+}
+
+test("a large checkpoint does not have to fit in the memory of either worker", async () => {
+  const mib = 160;
+  const [small, large] = [await peaksWith(1), await peaksWith(mib)];
+  // Less than one copy. What the streams need does not depend on the size.
+  expect(large.upload - small.upload).toBeLessThan(mib * 0.9);
+  expect(large.download - small.download).toBeLessThan(mib * 0.9);
+}, 180_000);
 
 test("a bundle whose base is nowhere fails the job", async () => {
   const { run, remote, startWorker, joinByHand, create, settled } = await startWorld(defer, { leaseTtlSeconds: 1 });
@@ -478,7 +522,7 @@ test("a download that was cut short by a lost connection goes on after the next 
   await second.proxy.waitForTransfer("GET");
   await second.proxy.goOffline();
   await Bun.sleep(1500);
-  await second.proxy.goOnline();
+  second.proxy.goOnline();
   expect((await settled(job_id)).last.result?.reason).toBe("completed");
   const [refused, accepted] = second.proxy.transfers;
   expect([refused?.status, accepted?.status]).toEqual([503, 200]);

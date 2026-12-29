@@ -16,9 +16,6 @@ const JJ = ["jj", "--no-pager", "--color=never", "--config=snapshot.max-new-file
 /** The clean-up also runs when the lease is lost. */
 const NEVER = new AbortController().signal;
 
-/** The entry by which every process of an execution is found. */
-export const processEntry = ({ grant }: Pick<Execution["record"], "grant">): string => `NIRVANA_EXECUTION_ID=${grant.execution_id}`;
-
 const optionsFor = ({ record, lease }: Execution, cwd: string, signal = lease.lost) => ({
   cwd,
   env: { ...process.env, GIT_TERMINAL_PROMPT: "0", NIRVANA_EXECUTION_ID: record.grant.execution_id },

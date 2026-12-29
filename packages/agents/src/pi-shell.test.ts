@@ -2,10 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isRunning } from "@nirvana/juggler";
 import { createPiBashTool } from "./pi.ts";
 
-// The group-bound bash operations keep Pi's timeout and abort behaviour: they end the command's own tree (found through
-// /proc) and never signal a process group.
+// The group-bound bash operations keep Pi's timeout and abort behaviour: they end the command's own tree, and never
+// signal a process group.
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -15,13 +16,6 @@ const tmp = () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-shell-"));
   dirs.push(dir);
   return dir;
-};
-const isAlive = (pid: number) => {
-  try {
-    return !(readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1] ?? "").startsWith("Z");
-  } catch {
-    return false;
-  }
 };
 const until = async (fn: () => boolean) => {
   for (const end = Date.now() + 10_000; !fn();) {
@@ -50,7 +44,7 @@ test("a timeout kills the command's whole tree and reports it", async () => {
   const pidFile = join(cwd, "pid");
   await expect(run(cwd, `sleep 600 & echo $! > ${pidFile}; wait`, 1)).rejects.toThrow(/timed out after 1 seconds/u);
   const pid = Number(readFileSync(pidFile, "utf8").trim());
-  await until(() => !isAlive(pid));
+  await until(() => !isRunning(pid));
 });
 
 test("an abort kills the command's whole tree and reports it; this process's group is untouched", async () => {
@@ -65,8 +59,8 @@ test("an abort kills the command's whole tree and reports it; this process's gro
   await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "");
   ac.abort();
   expect((await outcome).message).toMatch(/Command aborted/u);
-  await until(() => !isAlive(Number(readFileSync(pidFile, "utf8").trim())));
-  expect(isAlive(process.pid)).toBe(true);
+  await until(() => !isRunning(Number(readFileSync(pidFile, "utf8").trim())));
+  expect(isRunning(process.pid)).toBe(true);
 });
 
 test("spec.env reaches the bash tool's commands (the daemon puts its marker of the job execution there)", async () => {
@@ -81,8 +75,10 @@ test("spec.env reaches the bash tool's commands (the daemon puts its marker of t
   expect((r.content[0] as { text: string }).text).toContain("[execution-abc]");
 });
 
-test("a command stays in the process group of this process, where the daemon can stop it", async () => {
-  const r = await run(tmp(), "cut -d' ' -f5 /proc/$$/stat");
-  const own = readFileSync("/proc/self/stat", "utf8").split(") ")[1]?.split(" ")[2];
+test.skipIf(process.platform === "win32")("a command stays in the process group of this process", async () => {
+  const r = await run(tmp(), "ps -o pgid= -p $$");
+  const own = Bun.spawnSync(["ps", "-o", "pgid=", "-p", String(process.pid)])
+    .stdout.toString()
+    .trim();
   expect((r.content[0] as { text: string }).text.trim()).toBe(String(own));
 });

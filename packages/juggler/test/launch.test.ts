@@ -1,0 +1,133 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { LAUNCH_OPTIONS, launch, release } from "../src/index.ts";
+
+const { PATH } = process.env;
+/** Leaves a process in a session of its own, and one that has also lost its parent. */
+const SCATTER = `
+  const quiet = { stdio: ["ignore", "ignore", "ignore"] };
+  const stay = "require('fs').appendFileSync('pids', process.pid + '\\\\n'); setInterval(() => {}, 1000)";
+  Bun.spawn([process.execPath, "-e", stay], { ...quiet, detached: true });
+  const orphan = "Bun.spawn([process.execPath, '-e', " + JSON.stringify(stay) + "], { stdio: ['ignore', 'ignore', 'ignore'], detached: true }).unref()";
+  Bun.spawn([process.execPath, "-e", orphan], quiet);
+  while (!(await Bun.file("pids").exists()) || (await Bun.file("pids").text()).split("\\n").length < 3) await Bun.sleep(5);
+`;
+const dirs: string[] = [];
+
+afterEach(async () => {
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
+
+async function scratch(): Promise<string> {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "nirvana-launch-")));
+  dirs.push(dir);
+  return dir;
+}
+
+function start(cwd: string, command: readonly string[], env: Readonly<Record<string, string | undefined>> = { PATH }) {
+  const launched = launch({ command, cwd, path: env.PATH });
+  const child = Bun.spawn(launched, { ...LAUNCH_OPTIONS, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  release(child);
+  return child;
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function scattered(cwd: string): Promise<number[]> {
+  const pids = (await readFile(join(cwd, "pids"), "utf8")).trim().split("\n").map(Number);
+  expect(pids).toHaveLength(2);
+  return pids;
+}
+
+test.each([
+  ["ends", "process.exit(3)", 3],
+  ["crashes", "process.kill(process.pid, 'SIGKILL')", 1],
+])("nothing is left when the program %s", async (_, ending, code) => {
+  const cwd = await scratch();
+  const child = start(cwd, [process.execPath, "-e", `${SCATTER} ${ending}`]);
+  expect(await child.exited).toBe(code);
+  expect((await scattered(cwd)).filter(isAlive)).toEqual([]);
+});
+
+test.each([
+  ["heeds", "process.on('SIGTERM', () => { console.log('bye'); process.exit(); });", "ready\nbye\n"],
+  ["ignores", "process.on('SIGTERM', () => {});", "ready\n"],
+])("nothing is left after a stop that the program %s", async (_, handler, output) => {
+  const cwd = await scratch();
+  const child = start(cwd, [process.execPath, "-e", `${handler} ${SCATTER} console.log('ready'); setInterval(() => {}, 1000)`]);
+  const reader = child.stdout.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  while (!text.includes("ready\n")) text += decoder.decode((await reader.read()).value);
+  const pids = await scattered(cwd);
+  expect(pids.every(isAlive)).toBe(true);
+  child.kill();
+  await child.exited;
+  expect(pids.filter(isAlive)).toEqual([]);
+  for (let read = await reader.read(); !read.done; read = await reader.read()) text += decoder.decode(read.value);
+  expect(text).toBe(output);
+});
+
+async function killDaemon(): Promise<number[]> {
+  const cwd = await scratch();
+  const program = [process.execPath, "-e", `${SCATTER} console.log(process.pid); setInterval(() => {}, 1000)`];
+  const command = [process.execPath, join(import.meta.dir, "fixtures/launching-daemon.ts"), ...program];
+  const daemon = Bun.spawn(command, { cwd, env: { PATH }, stdout: "pipe" });
+  const { value } = await daemon.stdout.getReader().read();
+  const pids = [Number(new TextDecoder().decode(value)), ...(await scattered(cwd))];
+  expect(pids.every(isAlive)).toBe(true);
+  daemon.kill("SIGKILL");
+  const deadline = Date.now() + 2000;
+  while (pids.some(isAlive) && Date.now() < deadline) await Bun.sleep(5);
+  return pids.filter(isAlive);
+}
+
+// Without the guard, about one kill in sixteen left something.
+test("nothing is left when the daemon is killed, however often", async () => {
+  const left: number[] = [];
+  for (let round = 0; round < 25; round += 1)
+    left.push(...(await Promise.all([killDaemon(), killDaemon(), killDaemon(), killDaemon()])).flat());
+  expect(left).toEqual([]);
+}, 60_000);
+
+test("a program gets its arguments, folder, input and environment as they are", async () => {
+  const cwd = await scratch();
+  const odd = "a 'b' \"c\" $HOME `id` \\n\n; é";
+  const print = "console.log(JSON.stringify([process.argv.slice(1), process.cwd(), await Bun.stdin.text(), process.env]))";
+  const env = { PATH, NIRVANA_TEST_ENTRY: odd };
+  const child = start(cwd, [process.execPath, "-e", print, odd], env);
+  child.stdin.write("the input");
+  await child.stdin.end();
+  const [args, folder, input, received] = JSON.parse(await new Response(child.stdout).text());
+  expect([args, folder, input]).toEqual([[odd], cwd, "the input"]);
+  expect(received).toMatchObject(env);
+  expect(Object.keys(received).filter((name) => /^(?:npm_|BUN_|NODE_CHANNEL_)/u.test(name))).toEqual([]);
+  expect(await new Response(child.stderr).text()).toBe("");
+});
+
+test("only the program writes to its error output", async () => {
+  const child = start(await scratch(), [process.execPath, "-e", "console.error('refused'); process.exit(3)"]);
+  expect(await new Response(child.stderr).text()).toBe("refused\n");
+  expect(await child.exited).toBe(3);
+});
+
+test("the folder of the program does not configure its launch", async () => {
+  const cwd = await scratch();
+  await writeFile(join(cwd, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
+  await writeFile(join(cwd, "preload.ts"), 'await Bun.write("loaded", "");\n');
+  await writeFile(join(cwd, "package.json"), '{ "scripts": { "launch": "touch loaded" } }\n');
+  await writeFile(join(cwd, ".env"), "FROM_FOLDER=yes\n");
+  const child = start(cwd, ["sh", "-c", "echo $FROM_FOLDER"]);
+  expect(await new Response(child.stdout).text()).toBe("\n");
+  expect(existsSync(join(cwd, "loaded"))).toBe(false);
+});

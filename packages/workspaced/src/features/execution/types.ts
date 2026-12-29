@@ -1,3 +1,4 @@
+import type { ProcessIdentity } from "@nirvana/juggler";
 import type {
   BranchName,
   CommitId,
@@ -8,7 +9,6 @@ import type {
   WorkerResultInputValid,
   WorkspaceMeta,
 } from "@nirvana/wire";
-import type { ProcessIdentity } from "../../lib/processes.ts";
 import type { RetryPolicy } from "../../lib/timing.ts";
 import type { HeldLease } from "../leases";
 

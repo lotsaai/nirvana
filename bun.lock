@@ -17,8 +17,17 @@
       "dependencies": {
         "@anthropic-ai/claude-agent-sdk": "^0.3.346",
         "@earendil-works/pi-coding-agent": "^1.10.0",
+        "@nirvana/juggler": "workspace:*",
         "@nirvana/workspace": "workspace:*",
         "zod": "^4.0.0",
+      },
+    },
+    "packages/juggler": {
+      "name": "@nirvana/juggler",
+      "version": "0.0.0",
+      "dependencies": {
+        "@openclaw/proc-safe": "^0.10.1",
+        "ps-list": "^9.0.0",
       },
     },
     "packages/nirvanad": {
@@ -42,6 +51,9 @@
     "packages/workspace": {
       "name": "@nirvana/workspace",
       "version": "0.0.0",
+      "dependencies": {
+        "@nirvana/juggler": "workspace:*",
+      },
     },
     "packages/workspaced": {
       "name": "@nirvana/workspaced",
@@ -50,6 +62,7 @@
         "workspaced": "./bin/workspaced",
       },
       "dependencies": {
+        "@nirvana/juggler": "workspace:*",
         "@nirvana/wire": "workspace:*",
       },
       "devDependencies": {
@@ -61,6 +74,8 @@
       "version": "0.0.0",
       "dependencies": {
         "@nirvana/wire": "workspace:*",
+        "@openclaw/proc-safe": "^0.10.1",
+        "systeminformation": "^6.6.2",
         "typebox": "^1.4.13",
       },
       "devDependencies": {
@@ -159,6 +174,8 @@
 
     "@nirvana/agents": ["@nirvana/agents@workspace:packages/agents"],
 
+    "@nirvana/juggler": ["@nirvana/juggler@workspace:packages/juggler"],
+
     "@nirvana/nirvanad": ["@nirvana/nirvanad@workspace:packages/nirvanad"],
 
     "@nirvana/verification": ["@nirvana/verification@workspace:verification"],
@@ -168,6 +185,28 @@
     "@nirvana/workspace": ["@nirvana/workspace@workspace:packages/workspace"],
 
     "@nirvana/workspaced": ["@nirvana/workspaced@workspace:packages/workspaced"],
+
+    "@openclaw/proc-safe": ["@openclaw/proc-safe@0.10.1", "", { "optionalDependencies": { "@openclaw/proc-safe-darwin-arm64": "0.10.1", "@openclaw/proc-safe-darwin-x64": "0.10.1", "@openclaw/proc-safe-freebsd-arm64": "0.10.1", "@openclaw/proc-safe-freebsd-x64": "0.10.1", "@openclaw/proc-safe-linux-arm64-gnu": "0.10.1", "@openclaw/proc-safe-linux-arm64-musl": "0.10.1", "@openclaw/proc-safe-linux-x64-gnu": "0.10.1", "@openclaw/proc-safe-linux-x64-musl": "0.10.1", "@openclaw/proc-safe-win32-arm64-msvc": "0.10.1", "@openclaw/proc-safe-win32-x64-msvc": "0.10.1" } }, "sha512-9RlEQwre7GiQ/xW89yIjm4uVfESOavYiIBVp3bVh+YyxHdJUgNzwK9rwJTFTsYVxgSXVtqoAoiBqNKRGYISy3Q=="],
+
+    "@openclaw/proc-safe-darwin-arm64": ["@openclaw/proc-safe-darwin-arm64@0.10.1", "", { "os": "darwin", "cpu": "arm64" }, "sha512-urwhJrpIgt63DbY8oH3Vv6tm2dy+bGr1Pj0+HbBlaGzzrz/doGMKljty0xHBbxapSDmd87WTcE8dCdABcPMDcg=="],
+
+    "@openclaw/proc-safe-darwin-x64": ["@openclaw/proc-safe-darwin-x64@0.10.1", "", { "os": "darwin", "cpu": "x64" }, "sha512-ldzpRNRrNmgnRpS08aAA2xekC271Re+qbjabZh4uYCDfdzZexy3GJLGhUjwhoOM/l3Hq5MuzF8DGzsGAT2ldFA=="],
+
+    "@openclaw/proc-safe-freebsd-arm64": ["@openclaw/proc-safe-freebsd-arm64@0.10.1", "", { "os": "freebsd", "cpu": "arm64" }, "sha512-mrNrn71lQwwFAg53UNPMrE9/F+8GBXAU75elf1y32tKsnPWiXOFJ4QFWgYMV2Ty5vnOgBZDl8WeJdCTsFEovbA=="],
+
+    "@openclaw/proc-safe-freebsd-x64": ["@openclaw/proc-safe-freebsd-x64@0.10.1", "", { "os": "freebsd", "cpu": "x64" }, "sha512-ypjnB/HFIxcbQmZioncssZcFXtL6enEG66XfWqbCZwdg2E4KQjU9H5xOzAGojSXI5MU33Wt060wqcPZKSkksAg=="],
+
+    "@openclaw/proc-safe-linux-arm64-gnu": ["@openclaw/proc-safe-linux-arm64-gnu@0.10.1", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-ioQP88SuFaH6pal6k+anVe7TbaGXXqs6yv8McutpqpcutQjRTMz5SiCOfBH5d8Mak16Z4vT2efUYEs8UMRzWeA=="],
+
+    "@openclaw/proc-safe-linux-arm64-musl": ["@openclaw/proc-safe-linux-arm64-musl@0.10.1", "", { "os": "linux", "cpu": "arm64", "libc": "musl" }, "sha512-BnYByLijpzQCI2QHo7AoJ20+HirsxOfvFxm+fHIAY7FROW6s8Sswvod0mFh2lE9NjP4lsnaorHZcjoeLJPQzzw=="],
+
+    "@openclaw/proc-safe-linux-x64-gnu": ["@openclaw/proc-safe-linux-x64-gnu@0.10.1", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-veCoP0wwQ8RQIpDzCrB2rvMDlTV9MefcRGs16gaYT3Fn4EfN3MQ2WIlMsAm2jodIMa9FXpjA8cvO0zGI0jaX0Q=="],
+
+    "@openclaw/proc-safe-linux-x64-musl": ["@openclaw/proc-safe-linux-x64-musl@0.10.1", "", { "os": "linux", "cpu": "x64", "libc": "musl" }, "sha512-ZMBODoXzf25XrTdhRi1iVayEbWhraV2qCmRNAZNvLvJGQtOGVfRjgkM+LUfEJlFW8NIxjtMN0R4qiJKBh5l8Yw=="],
+
+    "@openclaw/proc-safe-win32-arm64-msvc": ["@openclaw/proc-safe-win32-arm64-msvc@0.10.1", "", { "os": "win32", "cpu": "arm64" }, "sha512-3cHzTLUqsjkMuIlSWjr0lXFByheIl1HD6qKknOGe2Ew9nrLwOXlbipZ379efzbyAIatdoRkxzrK37bd8ZQD/yQ=="],
+
+    "@openclaw/proc-safe-win32-x64-msvc": ["@openclaw/proc-safe-win32-x64-msvc@0.10.1", "", { "os": "win32", "cpu": "x64" }, "sha512-tXCM6PIE7N/VhNYcGihu1NVqf0dgQCC0hIKysjAiolT/ca1VfUD6J3N1uOmv7PJai2lq90B7hcJ5VTvvtT3JxQ=="],
 
     "@oxfmt/binding-android-arm-eabi": ["@oxfmt/binding-android-arm-eabi@0.84.0", "", { "os": "android", "cpu": "arm" }, "sha512-K/pL2n2yRznFsEQ0eJ8esoJZ4bmH9HMOvR5ReLRg2kOGmXal3Al3X2QlZKnUyQ0XFoI8wTqen9zLD7JOZe/NKA=="],
 
@@ -531,6 +570,8 @@
 
     "proxy-agent-negotiate": ["proxy-agent-negotiate@1.1.0", "", { "peerDependencies": { "kerberos": "^2.0.0" }, "optionalPeers": ["kerberos"] }, "sha512-N8IBcM3UgCVzz2L2Lqv8DVntDnnC8/hiV4nEDUPkqq72TPUgYWjQc+bdZlBPZK9LzPAvOY//gAt0S0DApoOXWQ=="],
 
+    "ps-list": ["ps-list@9.0.0", "", {}, "sha512-lxMEoIL/BQlk2KunFzxwUPwMvjFH7x7cmvzSLsSHpyMXl9FFfLUlfKrYwFc4wx/ZaIxxuXC4n8rjQ1CX/tkXVQ=="],
+
     "qs": ["qs@6.17.2", "", { "dependencies": { "es-define-property": "^1.0.1", "side-channel": "^1.1.1" } }, "sha512-bvpC1/FAyCs9N4zOou5SfKHfyzEnDadNuspMmBKFU7enxU6Mx2DMtDhXavBs2G3SC1SpyDhJkOk5InIIMMEksw=="],
 
     "quickjs-wasi": ["quickjs-wasi@3.6.2", "", {}, "sha512-FCqGtGOrMgzUiIrMNMA2YnsOxCNwo31dzqXvclXUC6xeT35NJLKXQJsvbeCTjvoFAwZgEAPg8U6+KAPDGXn8Mg=="],
@@ -576,6 +617,8 @@
     "statuses": ["statuses@2.0.2", "", {}, "sha512-DvEy55V3DB7uknRo+4iOGT5fP1slR8wQohVdknigZPMpMstaKJQWhwiYBACJE3Ul2pTnATihhBYnRhZQHGBiRw=="],
 
     "strtok3": ["strtok3@10.11.0", "", { "dependencies": { "@tokenizer/token": "^1.0.0" } }, "sha512-ptaGBJqEqycXA16kl4C/uJMfGQS/zfg0mMOmkBUUS4yFf8R5m98aZNkvStLS1EhF/B2bEHFLnxFuZGPo7PRVZQ=="],
+
+    "systeminformation": ["systeminformation@6.6.2", "", { "os": "!aix", "bin": { "systeminformation": "dist/cli.js" } }, "sha512-17YiobT52FMk3dewmRCJGM3ZE9IG6QIArhkVo1tfKWo7Q5iqxOksMz8qyKKY3ec17/mUPwxEycdcKe/GiOpAIQ=="],
 
     "tinypool": ["tinypool@2.2.0", "", {}, "sha512-jBrmx4lYmaC9k/mgPbylxs7kBUxHtD8256up+HjLaDFfXScKJQyil+SWXSvhAtT7XHo+yTVlpB81PGmHP8oLSQ=="],
 

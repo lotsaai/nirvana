@@ -1,4 +1,4 @@
-min_version = "2026.10.4"
+min_version = "2026.12.16"
 
 [settings]
 experimental = true
@@ -18,3 +18,7 @@ cloudflare-cf = "latest"
 "npm:@informalsystems/quint" = "latest"
 
 [env]
+
+[daemons.verify-stack]
+run = "exec bun --no-orphans verification/src/live-stack.ts"
+ready_cmd = { run = "bun .mise/tasks/verify/doctor.ts", timeout = "1m" }

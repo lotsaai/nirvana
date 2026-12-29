@@ -1,0 +1,16 @@
+{
+  "name": "@nirvana/juggler",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "launch": "bun src/launcher.ts"
+  },
+  "dependencies": {
+    "@openclaw/proc-safe": "^0.10.1",
+    "ps-list": "^9.0.0"
+  }
+}

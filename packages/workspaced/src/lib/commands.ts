@@ -1,4 +1,4 @@
-import { OWN_GROUP, terminate } from "./processes.ts";
+import { LAUNCH_OPTIONS, launch, release } from "@nirvana/juggler";
 
 export interface CommandOptions {
   readonly cwd: string;
@@ -20,8 +20,10 @@ export interface CommandOutput {
 export async function run(command: readonly string[], { cwd, env, signal }: CommandOptions): Promise<CommandOutput> {
   signal.throwIfAborted();
   // The other side of a push to a local repository is a child of git, and would complete the push without it.
-  const child = Bun.spawn([...command], { cwd, env, detached: OWN_GROUP, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  const stop = () => terminate(child);
+  const launched = launch({ command, cwd, path: env.PATH });
+  const child = Bun.spawn(launched, { ...LAUNCH_OPTIONS, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  release(child);
+  const stop = () => child.kill();
   signal.addEventListener("abort", stop);
   try {
     const [stdout, stderr, code] = await Promise.all([child.stdout.bytes(), child.stderr.text(), child.exited]);

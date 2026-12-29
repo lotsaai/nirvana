@@ -261,7 +261,7 @@ test("a transcript whose upload was cut short by a lost connection is stored aft
   await worker.proxy.waitForTransfer("PUT");
   await worker.proxy.goOffline();
   await Bun.sleep(1500);
-  await worker.proxy.goOnline();
+  worker.proxy.goOnline();
   const { last } = await settled(job);
   expect(last.result).toMatchObject({ reason: "failed", summary: "Out of credit" });
   const { transfers } = worker.proxy;
@@ -514,7 +514,7 @@ test("a push that is under way when the connection is lost does not reach the br
   writeFileSync(go, "");
   await Bun.sleep(500);
   expect(await remote.tip(branch)).toBeNull();
-  await proxy.goOnline();
+  proxy.goOnline();
   const { last, executions } = await settled(job);
   expect(executions).toHaveLength(1);
   expect(last.result?.reason).toBe("completed");
@@ -561,7 +561,7 @@ test("a publishing agent that is wrong while the worker is disconnected uses up 
   await worker.proxy.goOffline();
   await Bun.sleep(1800);
   expect(worker.runsOf("publishing", id)).toHaveLength(1);
-  await worker.proxy.goOnline();
+  worker.proxy.goOnline();
   const { last } = await settled(job);
   expect(last.result).toMatchObject({ reason: "failed", summary: expect.stringContaining("work.txt") });
   expect(worker.runsOf("publishing", id)).toHaveLength(4);
@@ -615,7 +615,7 @@ test("a pull request that was found is not updated while the worker is disconnec
   await Bun.sleep(500);
   expect(forge.calls.map(({ method }) => method)).not.toContain("forge_update_pr");
   expect(await forge.pullRequest(url)).toMatchObject({ draft: true, body: "Old" });
-  await proxy.goOnline();
+  proxy.goOnline();
   expect((await settled(job)).last).toMatchObject({ pr: url, result: { reason: "completed" } });
   expect(await forge.pullRequest(url)).toMatchObject({ draft: false, body: MESSAGE });
 });

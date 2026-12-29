@@ -132,7 +132,7 @@ test("a cancel that arrives while a crashed agent waits is honoured", async () =
   await until("the crash", () => (worker.runsOf("job", execution).length === 2 ? true : null));
   await admin.call("job_cancel", { job_id: id });
   await Bun.sleep(300);
-  await worker.proxy.goOnline();
+  worker.proxy.goOnline();
   expect((await settled(id)).job.status).toBe("cancelled");
   expect(worker.runsOf("job", execution)).toHaveLength(2);
 });

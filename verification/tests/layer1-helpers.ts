@@ -145,9 +145,10 @@ export class TestWorker {
 /** A control plane of its own for one test, seen only through its endpoints. */
 export async function startPlane(defer: ReturnType<typeof useCleanup>, options: Omit<NirvanadOptions, "adminToken"> = {}) {
   process.env.NIRVANAD_BIN = nirvanadBin();
-  const run = new VerificationRun(`layer1-${Bun.randomUUIDv7()}`);
+  const { RUN_ID } = process.env;
+  const run = new VerificationRun(`${RUN_ID ?? "layer1"}-${Bun.randomUUIDv7()}`);
   const { evidence } = run;
-  defer(() => rm(evidence.dir, { recursive: true, force: true }));
+  if (RUN_ID === undefined) defer(() => rm(evidence.dir, { recursive: true, force: true }));
   defer(() => run.cleanup());
   const { url } = await startNirvanad(run, { adminToken: ADMIN_TOKEN, ...options });
 

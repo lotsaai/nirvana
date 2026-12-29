@@ -1,12 +1,12 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { branchName, encodeDef, toolInput } from "@nirvana/wire";
 import type { AgentEvent } from "@nirvana/wire";
-import { type AgentRun, type AgentStep, type CallFault, detachedPids, SCRIPTED_AGENT } from "../src/index.ts";
-import { useCleanup } from "./helpers.ts";
+import { type AgentRun, type AgentStep, type CallFault, VerificationRun } from "../src/index.ts";
+import { Cleanup, rejection, useCleanup } from "./helpers.ts";
 import { only } from "./layer1-helpers.ts";
 import {
   asks,
@@ -19,6 +19,7 @@ import {
   fails,
   hang,
   jobRuns,
+  leftBehind,
   MAIN,
   methodsOf,
   PUBLISH,
@@ -55,11 +56,13 @@ test("the agent does not see the token of the worker, and every process of it is
   const worker = await startWorker({ script: [jobRuns({ steps: [session(), { kind: "spawn_detached" }], end: hang })] });
   const job = await create();
   await statusIs(job, "running");
-  await until("the detached process", () => (detachedPids(worker.stateDir).length > 0 ? true : null));
+  await until("the detached process", () => leftBehind(run)[0] ?? null);
   const { id } = await executionOf(job);
-  const processes = run.findProcesses();
-  expect(processes.length).toBeGreaterThanOrEqual(2);
-  for (const { pid } of processes) expect(readFileSync(`/proc/${pid}/environ`, "utf8")).not.toContain("NIRVANA_WORKER_TOKEN");
+  expect(run.watch.processes.map(({ kind, executionId }) => [kind, executionId])).toEqual([
+    ["agent", id],
+    ["left_behind", id],
+  ]);
+  for (const { env } of run.watch.processes) expect(env).not.toContain("NIRVANA_WORKER_TOKEN");
   await admin.call("job_cancel", { job_id: job });
   await settled(job);
   await expectCleaned(run, worker, id);
@@ -73,40 +76,50 @@ test("a process that the agent has left behind is gone before the publishing age
   const job = await create(undefined, { idle_timeout: 1 });
   const { id } = await executionOf(job);
   await until("the publishing agent", () => (worker.runsOf("publishing", id).length > 0 ? true : null));
-  const left = only(detachedPids(worker.stateDir));
-  expect(run.findProcesses().map(({ pid }) => pid)).not.toContain(left);
+  expect(await only(leftBehind(run)).isAlive()).toBe(false);
   const { last } = await settled(job);
   expect(last.result?.reason).toBe("completed");
   await expectCleaned(run, worker, last.id);
 });
 
-test("a process that does not name its execution is stopped with the process group of the agent, which has ended", async () => {
-  const { startWorker, create, settled } = await startWorld(defer);
+test("a process that does not name its execution is stopped when the agent has ended", async () => {
+  const { run, startWorker, create, settled } = await startWorld(defer);
   const steps: AgentStep[] = [session(), { kind: "spawn_unmarked" }];
-  const worker = await startWorker({ script: [jobRuns({ steps, end: done() })] });
-  defer(() => {
-    for (const pid of detachedPids(worker.stateDir)) Bun.spawnSync(["kill", "-9", String(pid)]);
-  });
+  await startWorker({ script: [jobRuns({ steps, end: done() })] });
   const { last } = await settled(await create());
   expect(last.result?.reason).toBe("completed");
-  expect(existsSync(`/proc/${only(detachedPids(worker.stateDir))}`)).toBe(false);
+  expect(await only(leftBehind(run)).isAlive()).toBe(false);
+});
+
+test("a world whose setup fails halfway is taken down", async () => {
+  const owned = new Cleanup();
+  defer(() => owned.finish());
+  const { PATH } = process.env;
+  defer(() => {
+    process.env.PATH = PATH;
+  });
+  const run = new VerificationRun(`half-${Bun.randomUUIDv7()}`);
+  // The control plane starts, and the Git remote after it does not find git.
+  process.env.PATH = "/nonexistent";
+  expect((await rejection(startWorld(owned.defer, {}, run))).message).toContain("git");
+  const controlPlane = only(run.daemons);
+  expect([controlPlane.isRunning, existsSync(run.dir)]).toEqual([true, true]);
+  expect(await owned.drain()).toEqual([]);
+  expect([controlPlane.isRunning, existsSync(run.dir)]).toEqual([false, false]);
 });
 
 test("a process that names nothing but its execution is found, and stopped", async () => {
   const { run, admin, startWorker, create, executionOf, settled } = await startWorld(defer);
   const worker = await startWorker({ script: [jobRuns({ steps: [session(), { kind: "spawn_stripped" }], end: hang })] });
-  defer(() => {
-    for (const pid of detachedPids(worker.stateDir)) Bun.spawnSync(["kill", "-9", String(pid)], { stderr: "ignore" });
-  });
   const job = await create();
   const { id } = await executionOf(job);
-  const pid = await until("the process", () => detachedPids(worker.stateDir)[0] ?? null);
-  expect(readFileSync(`/proc/${pid}/environ`, "utf8")).not.toContain(run.dir);
-  expect(run.findProcesses()).toContainEqual({ pid, executionId: id });
+  const stripped = await until("the process", () => leftBehind(run)[0] ?? null);
+  expect(stripped.executionId).toBe(id);
+  expect(stripped.env).not.toContain("HOME");
   await admin.call("job_cancel", { job_id: job });
   await settled(job);
   await expectCleaned(run, worker, id);
-  expect(existsSync(`/proc/${pid}`)).toBe(false);
+  expect(await stripped.isAlive()).toBe(false);
 });
 
 test("a process that only names the execution in its arguments is left alone", async () => {
@@ -177,7 +190,7 @@ test("a hung agent is recovered offline, and a crashed one waits for the lease",
   await until("the resumed run", () => (worker.steersOf(id).length > 0 ? true : null));
   await Bun.sleep(500);
   expect(worker.runsOf("job", id)).toHaveLength(2);
-  await worker.proxy.goOnline();
+  worker.proxy.goOnline();
   expect((await settled(job)).last.result?.reason).toBe("completed");
   expect(worker.runsOf("job", id)).toHaveLength(3);
 });
@@ -324,22 +337,20 @@ test("a publishing agent that hangs or crashes is resumed too", async () => {
   expect(worker.runsOf("publishing", last.id).map(({ mode }) => mode)).toEqual(["start", "resume", "resume"]);
 });
 
-test("a restarted worker stops what is left of the agent, confirms its lease and resumes the session", async () => {
+test("nothing outlives a killed worker, which confirms its lease after a restart and resumes the session", async () => {
   const { run, startWorker, create, statusIs, executionOf, settled } = await startWorld(defer);
-  const worker = await startWorker({ script: [jobRuns({ steps: [session(), { kind: "spawn_detached" }], end: hang }, DONE)] });
+  const steps: AgentStep[] = [session(), { kind: "spawn_detached" }, { kind: "spawn_unmarked" }];
+  const worker = await startWorker({ script: [jobRuns({ steps, end: hang }, DONE)] });
   const job = await create();
   await statusIs(job, "running");
-  await until("the detached process", () => (detachedPids(worker.stateDir).length > 0 ? true : null));
+  await until("both processes", () => leftBehind(run)[1] ?? null);
   const { id } = await executionOf(job);
   await worker.daemon.kill();
-  const left = run.findProcesses().map(({ pid }) => pid);
-  expect(left.length).toBeGreaterThanOrEqual(2);
+  await until("the end of all processes", async () => ((await run.watch.alive()).length === 0 ? true : null));
   const renewal = Promise.withResolvers<null>();
   worker.proxy.failNext("lease_renew", { kind: "hold_call", until: renewal.promise });
   await worker.daemon.restart();
   await until("the next renewal", () => (methodsOf(worker, 2).includes("lease_renew") ? true : null));
-  // The control plane has not seen it yet.
-  expect(run.findProcesses()).toEqual([]);
   renewal.resolve(null);
   expect(methodsOf(worker, 2).slice(0, 2)).toEqual(["worker_subscribe", "lease_renew"]);
   const { last, executions } = await settled(job);
@@ -348,41 +359,13 @@ test("a restarted worker stops what is left of the agent, confirms its lease and
   expect(worker.runsOf("job", id).map(({ mode }) => mode)).toEqual(["start", "resume"]);
 });
 
-test("a restarted worker stops what does not name its execution, also when the agent has ended too", async () => {
-  const { run, startWorker, create, statusIs, settled } = await startWorld(defer);
-  const worker = await startWorker({ script: [jobRuns({ steps: [session(), { kind: "spawn_unmarked" }], end: hang }, DONE)] });
-  defer(() => {
-    for (const pid of detachedPids(worker.stateDir)) Bun.spawnSync(["kill", "-9", String(pid)], { stderr: "ignore" });
-  });
-  const job = await create();
-  await statusIs(job, "running");
-  const left = await until("the process", () => detachedPids(worker.stateDir)[0] ?? null);
-  await worker.daemon.kill();
-  const agent = only(
-    run.findProcesses().filter(({ pid }) => readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[1] === SCRIPTED_AGENT),
-  );
-  process.kill(agent.pid, "SIGKILL");
-  await until("the end of the agent", () => (existsSync(`/proc/${agent.pid}`) ? null : true));
-  expect(existsSync(`/proc/${left}`)).toBe(true);
-
-  const renewal = Promise.withResolvers<null>();
-  worker.proxy.failNext("lease_renew", { kind: "hold_call", until: renewal.promise });
-  await worker.daemon.restart();
-  await until("the next renewal", () => (methodsOf(worker, 2).includes("lease_renew") ? true : null));
-  expect(existsSync(`/proc/${left}`)).toBe(false);
-  expect(run.findProcesses()).toEqual([]);
-  renewal.resolve(null);
-  expect((await settled(job)).last.result?.reason).toBe("completed");
-});
-
 /** An agent that lives, but takes nothing of a prompt that is larger than its pipe. */
 async function startDeaf({ run, startWorker, create, executionOf }: Awaited<ReturnType<typeof startWorld>>, idle_timeout: number) {
-  const agentBin = join(run.dir, "deaf-agent");
-  await writeFile(agentBin, "#!/bin/sh\nexec sleep 600\n", { mode: 0o755 });
+  const agentBin = join(import.meta.dir, "fixtures/deaf-agent.ts");
   const worker = await startWorker({ agentBin, httpTimeoutMs: 10_000 });
   const job = await create(undefined, { idle_timeout, prompt: "x".repeat(4 * 1024 ** 2) });
   const { id } = await executionOf(job);
-  await until("the agent", () => (run.findProcesses().some(({ executionId }) => executionId === id) ? true : null));
+  await until("the agent", () => (run.watch.processes.some(({ executionId }) => executionId === id) ? true : null));
   return { worker, job, id };
 }
 
@@ -406,7 +389,7 @@ test("an agent that cannot be started fails the job at once, and says why", asyn
   const { run, startWorker, create, settled } = await startWorld(defer);
   await startWorker({ agentBin: join(run.dir, "no-agent") });
   const { last } = await settled(await create());
-  expect(last.result).toMatchObject({ reason: "failed", summary: expect.stringContaining("ENOENT") });
+  expect(last.result).toMatchObject({ reason: "failed", summary: expect.stringContaining("no-agent is not a program") });
 });
 
 test("a worker that is told to stop leaves no process, and goes on after a restart", async () => {
@@ -416,7 +399,7 @@ test("a worker that is told to stop leaves no process, and goes on after a resta
   await statusIs(job, "running");
   await worker.daemon.stop();
   expect(await worker.daemon.exited()).toEqual({ code: 0, signal: null });
-  expect(run.findProcesses()).toEqual([]);
+  expect(await run.watch.alive()).toEqual([]);
   await worker.daemon.restart();
   expect((await settled(job)).last.result?.reason).toBe("completed");
 });
@@ -444,7 +427,7 @@ test("a worker that is told to stop while it recovers a hung agent does not star
   // After the call was found to hang, and before the agent is given up that does not follow `abort`.
   await Bun.sleep(1800);
   await worker.daemon.stop();
-  expect(run.findProcesses()).toEqual([]);
+  expect(await run.watch.alive()).toEqual([]);
   expect(worker.runsOf("job", id)).toHaveLength(1);
   await worker.daemon.restart();
   expect((await settled(job)).last.result?.reason).toBe("completed");
@@ -484,7 +467,7 @@ test("a restarted worker prepares nothing before its lease is confirmed", async 
   await Bun.sleep(1000);
   expect(forge.calls).toHaveLength(1);
   await rename(`${repository}.away`, repository);
-  await worker.proxy.goOnline();
+  worker.proxy.goOnline();
   expect((await settled(job)).last.result?.reason).toBe("completed");
 });
 

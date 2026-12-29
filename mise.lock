@@ -330,6 +330,9 @@ aube = { path = ".mise/locks/npm-informalsystems-quint/0.35.1", digest = "sha256
 backend = "npm:@informalsystems/quint"
 specifiers = ["latest"]
 
+[tools."npm:@informalsystems/quint".provenance]
+repository = "github.com/quint-co/quint"
+
 [[tools.pkl]]
 version = "0.33.2"
 backend = "aqua:apple/pkl"

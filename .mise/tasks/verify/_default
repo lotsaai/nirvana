@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+
+#MISE description="Run the full verification against the real daemons"
+#MISE dir="{{config_root}}/verification"
+
+set -euo pipefail
+
+bun --no-orphans test "$@"

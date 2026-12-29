@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { startNirvanad, startWorkspaced, VerificationRun, type WorkspacedOptions } from "../src/launch.ts";
+import { type DaemonProcess, startNirvanad, startWorkspaced, VerificationRun, type WorkspacedOptions } from "../src/launch.ts";
 import { newExecutionId, rejection, TAGS, useCleanup } from "./helpers.ts";
+import { only } from "./layer1-helpers.ts";
 
 const defer = useCleanup();
 const saved = { ...process.env };
@@ -26,13 +27,6 @@ function newRun() {
   defer(() => run.cleanup());
   return run;
 }
-const isAlive = (pid: number) => {
-  try {
-    return process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-};
 async function eventually(what: string, isTrue: () => boolean): Promise<void> {
   const deadline = Date.now() + 5000;
   while (!isTrue()) {
@@ -43,18 +37,13 @@ async function eventually(what: string, isTrue: () => boolean): Promise<void> {
 const read = (file: string) => readFileSync(file, "utf8");
 const WORKER: WorkspacedOptions = { controlUrl: "http://127.0.0.1:1", workerToken: "worker-secret", tags: TAGS };
 
-/** Starts a daemon that leaves a process of an execution behind. Its pid is stopped after the test. */
+/** Starts a daemon that leaves a process of an execution behind. */
 async function startLeaky(run: VerificationRun, bin: string) {
   const execution = newExecutionId();
-  const daemon = await startWorkspaced(run, { ...WORKER, agent: { bin, config: execution } });
-  const data = join(run.dir, "workspaced-1/data");
-  await eventually("start", () => existsSync(join(data, "env.json")));
-  const orphan = Number(read(join(data, "orphan")));
-  // A signal to 0 or to a stranger would hit other processes than the one of this test.
-  expect(orphan).toBeGreaterThan(0);
-  expect(read(`/proc/${orphan}/environ`).split("\0")).toContain(`NIRVANA_EXECUTION_ID=${execution}`);
-  defer(() => void (isAlive(orphan) && process.kill(orphan, "SIGKILL")));
-  return { daemon, execution, orphan };
+  const config = JSON.stringify({ execution, port: run.watch.port });
+  const daemon = await startWorkspaced(run, { ...WORKER, agent: { bin, config } });
+  await eventually("start", () => run.watch.processes.length > 0);
+  return { daemon, execution, left: only(run.watch.processes) };
 }
 
 test("nirvanad is ready when /healthz says exactly so, has its own directories and no secret of the developer", async () => {
@@ -62,7 +51,7 @@ test("nirvanad is ready when /healthz says exactly so, has its own directories a
   const { process: daemon, url } = await startNirvanad(run, { adminToken: "admin-secret", leaseTtlSeconds: 2 });
   const env = await (await fetch(`${url}/env`)).json();
   expect(env).toMatchObject({
-    NIRVANA_LISTEN_ADDR: new URL(url).host,
+    NIRVANA_LISTEN_ADDR: "127.0.0.1:0",
     NIRVANA_ADMIN_TOKEN: "admin-secret",
     NIRVANA_LEASE_TTL_SECONDS: "2",
     NIRVANA_DATA_DIR: join(run.dir, "nirvanad-1/data"),
@@ -72,22 +61,25 @@ test("nirvanad is ready when /healthz says exactly so, has its own directories a
   expect(env).not.toHaveProperty("NIRVANA_NOTIFY_LIMIT");
 
   await run.cleanup();
-  expect(isAlive(daemon.pid)).toBe(false);
+  expect(daemon.isRunning).toBe(false);
   expect(existsSync(run.dir)).toBe(false);
-  expect(read(join(run.evidence.dir, "nirvanad-1.stdout.log"))).toBe("admin token [redacted]\n");
+  expect(read(join(run.evidence.dir, "nirvanad-1.stdout.log"))).toBe(
+    `admin token [redacted]\nsee http://127.0.0.1:1/docs\nnirvanad listens on ${url}\n`,
+  );
   expect(read(join(run.evidence.dir, "nirvanad-1.stderr.log"))).toBe("starting\n");
 });
 
-test("a crashed nirvanad starts again with the same address and data", async () => {
+test("a crashed nirvanad starts again with the same data, and its URL is the one that it then reports", async () => {
   const run = newRun();
-  const { process: daemon, url } = await startNirvanad(run, { adminToken: "a-token" });
+  const nirvanad = await startNirvanad(run, { adminToken: "a-token" });
+  const { process: daemon } = nirvanad;
   const { pid } = daemon;
   expect((await rejection(daemon.restart())).message).toContain("still running");
   await daemon.kill();
   expect(await daemon.exited()).toEqual({ code: null, signal: "SIGKILL" });
   await daemon.restart();
   expect(daemon.pid).not.toBe(pid);
-  expect(await (await fetch(`${url}/starts`)).text()).toBe("xx");
+  expect(await (await fetch(`${nirvanad.url}/starts`)).text()).toBe("xx");
 });
 
 test("two instances of one run do not share anything", async () => {
@@ -112,7 +104,34 @@ test("a nirvanad that is never ready is stopped", async () => {
   const run = newRun();
   const error = await rejection(startNirvanad(run, { adminToken: "a-token", readyTimeoutMs: 400 }));
   expect(error.message).toContain('not ready within 400 ms. The last answer of GET /healthz: HTTP 200 {"status":"starting"}');
-  expect(run.findProcesses()).toEqual([]);
+  expect(run.daemons.map(({ isRunning }) => isRunning)).toEqual([false]);
+});
+
+test("a daemon that is not ready yet is stopped by the cleanup, and stays stopped when it would have become ready", async () => {
+  const run = newRun();
+  const spawned = Promise.withResolvers<DaemonProcess>();
+  const readiness = Promise.withResolvers<null>();
+  const starting = startWorkspaced(run, WORKER, async (daemon) => {
+    spawned.resolve(daemon);
+    await readiness.promise;
+  });
+  const daemon = await spawned.promise;
+  defer(() => daemon.kill());
+  expect(daemon.isRunning).toBe(true);
+  await run.cleanup();
+  expect(daemon.isRunning).toBe(false);
+  readiness.resolve(null);
+  expect((await starting).isRunning).toBe(false);
+  expect(existsSync(run.dir)).toBe(false);
+});
+
+test("a nirvanad that is still starting when its run is cleaned up does not come up", async () => {
+  const run = newRun();
+  const refused = rejection(startNirvanad(run, { adminToken: "a-token" }));
+  await run.cleanup();
+  expect((await refused).message).toContain("nirvanad-1 ended before it was ready");
+  expect(run.daemons.map(({ isRunning }) => isRunning)).toEqual([false]);
+  expect(existsSync(run.dir)).toBe(false);
 });
 
 test("a missing executable is named", async () => {
@@ -176,38 +195,25 @@ test("git and jj commit with the home directory of a worker, and nothing else th
 
 test("a process that ignores SIGTERM is killed after the deadline", async () => {
   const run = newRun();
-  const { daemon, orphan } = await startLeaky(run, "stubborn");
+  const { daemon, left } = await startLeaky(run, "stubborn");
   await daemon.stop(50);
   expect(await daemon.exited()).toEqual({ code: null, signal: "SIGKILL" });
   // Only the daemon itself has been signalled.
-  expect(isAlive(orphan)).toBe(true);
-  process.kill(orphan, "SIGKILL");
-  await eventually("end of the orphan", () => !isAlive(orphan));
+  expect(await left.isAlive()).toBe(true);
+  await left.end();
 });
 
-test("a process that an execution left behind is a failure that names it, and the directory is removed", async () => {
+test("a process that an execution left behind is a failure that names it, and is ended", async () => {
   const run = newRun();
   const other = newRun();
-  const { execution, orphan } = await startLeaky(run, "leaky");
-  expect(other.findProcesses()).toEqual([]);
-  expect((await rejection(run.cleanup())).message).toBe(`orphaned processes: pid ${orphan} of execution ${execution}`);
+  const { execution, left } = await startLeaky(run, "leaky");
+  expect(other.watch.processes).toEqual([]);
+  expect((await rejection(run.cleanup())).message).toBe(`processes are left: left_behind of execution ${execution}`);
   expect(existsSync(run.dir)).toBe(false);
-  expect(isAlive(orphan)).toBe(true);
-  process.kill(orphan, "SIGKILL");
-  await eventually("end of the orphan", () => !isAlive(orphan));
+  expect(await left.isAlive()).toBe(false);
 });
 
-test("a process without a path of the run is found by the id of its execution", async () => {
-  const run = newRun();
-  const { execution, orphan } = await startLeaky(run, "bare");
-  expect(run.findProcesses()).toEqual([]);
-  run.expectExecution(execution);
-  expect(run.findProcesses()).toEqual([{ pid: orphan, executionId: execution }]);
-  process.kill(orphan, "SIGKILL");
-  await eventually("end of the orphan", () => !isAlive(orphan));
-});
-
-test("a run id is used once, and cannot leave /tmp", () => {
+test("a run id is used once, and cannot leave the temporary directory", () => {
   const run = newRun();
   expect(() => new VerificationRun(run.id)).toThrow("EEXIST");
   expect(() => new VerificationRun("../x")).toThrow("run id");

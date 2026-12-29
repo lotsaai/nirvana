@@ -2,16 +2,8 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isRunning } from "@nirvana/juggler";
 import { interruptible, run, withRepoLock } from "../src/index.ts";
-
-const isAlive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
-  } catch {
-    return false;
-  }
-};
 
 test("an interrupted command ends with everything it has started, also what ignores SIGTERM", async () => {
   const dir = mkdtempSync(join(tmpdir(), "exec-test-"));
@@ -24,8 +16,7 @@ test("an interrupted command ends with everything it has started, also what igno
     abort.abort(new Error("enough"));
     await expect(running).rejects.toThrow("enough");
     const pid = Number(readFileSync(child, "utf8"));
-    for (const end = Date.now() + 2000; isAlive(pid) && Date.now() < end;) await Bun.sleep(10);
-    expect(isAlive(pid)).toBe(false);
+    expect(isRunning(pid)).toBe(false);
     await expect(interruptible(abort.signal, () => run(["touch", "late"], dir))).rejects.toThrow("enough");
     expect(await Bun.file(join(dir, "late")).exists()).toBe(false);
   } finally {

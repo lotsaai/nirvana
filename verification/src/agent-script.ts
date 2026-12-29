@@ -31,6 +31,8 @@ export type AgentStep =
   | { readonly kind: "spawn_stripped" }
   /** Adds to the session file for this long, and reports nothing. */
   | { readonly kind: "write_session"; readonly for_ms: number }
+  /** Writes one more file next to the session file, as a harness does that keeps the output of its tools. */
+  | { readonly kind: "write_session_file"; readonly path: string; readonly content: string }
   /** Writes a file of the workspace that cannot be compressed. */
   | { readonly kind: "write_random"; readonly path: string; readonly mib: number }
   /** Publisher: commits everything, with the message above the trailer, unless `trailer` is false. */
@@ -83,6 +85,8 @@ export interface AgentScript {
   /** Where the agent records its runs. They survive a crash. */
   readonly state_dir: string;
   readonly scripts: readonly ExecutionScript[];
+  /** The port of the `ProcessWatch` that has to know the agent, and what it leaves behind. */
+  readonly watch_port?: number;
 }
 
 /** Linux allows 128 KiB for one environment variable. A longer config is in a file, whose path follows an `@`. */
@@ -166,15 +170,6 @@ export function recordSteer(stateDir: string, command: AgentRunCommand, message:
 export const recordedSteers = (stateDir: string, role: AgentRole, execution: ExecutionId): string[] =>
   linesOf(steerFile(stateDir, scriptKey(role, execution))).map((line) => parseDef("NonEmptyString", line));
 
-const DETACHED = "detached-pids";
-
-export function recordDetached(stateDir: string, pid: number): void {
-  appendFileSync(join(stateDir, DETACHED), `${pid}\n`);
-}
-
-/** The processes that `spawn_detached`, `spawn_unmarked` and `spawn_stripped` started. */
-export const detachedPids = (stateDir: string): number[] => linesOf(join(stateDir, DETACHED)).map(Number);
-
 type Shape = Readonly<Record<string, object>>;
 
 const TEXT = { type: "string" };
@@ -215,6 +210,7 @@ const step = byKind<AgentStep["kind"]>({
   spawn_unmarked: [{}],
   spawn_stripped: [{}],
   write_session: [{ for_ms: { type: "integer", minimum: 0 } }],
+  write_session_file: [{ path: TEXT, content: TEXT }],
   write_random: [{ path: TEXT, mib: { type: "integer", minimum: 1 } }],
   commit: [{ message: TEXT }, { trailer: { type: "boolean" } }],
   merge: [
@@ -241,16 +237,19 @@ const agentScript = new Validator<XSchema, AgentScript>(
   {},
   {
     $defs: schema.$defs,
-    ...closed({
-      state_dir: refTo("NonEmptyString"),
-      scripts: listOf(
-        closed({
-          role: { enum: ["job", "publishing"] },
-          execution: { anyOf: [{ const: "any" }, refTo("UuidV7")] },
-          runs: listOf(closed({ steps: listOf(step), end })),
-        }),
-      ),
-    }),
+    ...closed(
+      {
+        state_dir: refTo("NonEmptyString"),
+        scripts: listOf(
+          closed({
+            role: { enum: ["job", "publishing"] },
+            execution: { anyOf: [{ const: "any" }, refTo("UuidV7")] },
+            runs: listOf(closed({ steps: listOf(step), end })),
+          }),
+        ),
+      },
+      { watch_port: { type: "integer" } },
+    ),
   },
 );
 

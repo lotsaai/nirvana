@@ -1,10 +1,11 @@
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { appendFileSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { encodeDef } from "@nirvana/wire";
-import type { ExecutionId, WorkerTags } from "@nirvana/wire";
+import type { WorkerTags } from "@nirvana/wire";
 import { checkedRunId, Evidence } from "./evidence.ts";
 import { getHealth, isReady } from "./http-client.ts";
+import { ProcessWatch } from "./process-watch.ts";
 import { within } from "./waiting.ts";
 
 const READY_TIMEOUT_MS = 30_000;
@@ -15,11 +16,6 @@ const POLL_MS = 20;
 export interface ProcessExit {
   readonly code: number | null;
   readonly signal: NodeJS.Signals | number | null;
-}
-
-export interface ExecutionProcess {
-  readonly pid: number;
-  readonly executionId: string;
 }
 
 interface ProcessSpec {
@@ -42,9 +38,10 @@ export class DaemonProcess {
     ({ child: this.#child, output: this.#output } = spawn(spec));
   }
 
-  /** Leaves no process when the start fails. */
-  static async start(spec: ProcessSpec): Promise<DaemonProcess> {
+  /** Leaves no process when the start fails. `onSpawn` gets the daemon before it is ready, so that it has an owner all along. */
+  static async start(spec: ProcessSpec, onSpawn: (daemon: DaemonProcess) => void): Promise<DaemonProcess> {
     const daemon = new DaemonProcess(spec);
+    onSpawn(daemon);
     await daemon.#untilReady();
     return daemon;
   }
@@ -55,6 +52,11 @@ export class DaemonProcess {
 
   get isRunning(): boolean {
     return this.#child.exitCode === null && this.#child.signalCode === null;
+  }
+
+  /** The URL that the present process has announced, if it is a nirvanad that listens by now. */
+  get announcedUrl(): string | null {
+    return this.#output.announcedUrl;
   }
 
   /** Settles when the present process has ended. */
@@ -101,6 +103,7 @@ export class DaemonProcess {
 }
 
 interface Output {
+  readonly announcedUrl: string | null;
   /** After the exit: waits for what the process has still written. */
   end(): Promise<void>;
 }
@@ -108,11 +111,20 @@ interface Output {
 function spawn({ name, bin, env, evidence }: ProcessSpec) {
   const child = Bun.spawn([bin], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   let isOpen = true;
+  let announcedUrl: string | null = null;
   const write = (file: string) => (text: string) => {
     if (isOpen) evidence.appendText(file, text);
   };
-  const copies = Promise.all([copyLines(child.stdout, write(`${name}.stdout.log`)), copyLines(child.stderr, write(`${name}.stderr.log`))]);
+  const [writeOut, writeError] = [write(`${name}.stdout.log`), write(`${name}.stderr.log`)];
+  const copyOut = (text: string) => {
+    announcedUrl ??= /^nirvanad listens on (http:\/\/\S+)$/mu.exec(text)?.[1] ?? null;
+    writeOut(text);
+  };
+  const copies = Promise.all([copyLines(child.stdout, copyOut), copyLines(child.stderr, writeError)]);
   const output: Output = {
+    get announcedUrl() {
+      return announcedUrl;
+    },
     async end() {
       // A process that outlives the daemon can hold the pipes open. What it writes later is dropped.
       await Promise.race([copies, Bun.sleep(OUTPUT_GRACE_MS)]);
@@ -136,31 +148,26 @@ async function copyLines(stream: ReadableStream<Uint8Array>, write: (text: strin
 }
 
 /**
- * One run of an acceptance test. Everything that its daemons write is in `/tmp/nirvana-verify-<run id>/`, which
- * `cleanup` removes.
+ * One run of an acceptance test. Everything that its daemons write is in `nirvana-verify-<run id>/` of the temporary
+ * directory, which `cleanup` removes.
  */
 export class VerificationRun {
   readonly id: string;
   readonly dir: string;
   readonly evidence: Evidence;
-  readonly #daemons: DaemonProcess[] = [];
-  readonly #executions = new Set<string>();
+  /** The agents, and what they leave behind. */
+  readonly watch: ProcessWatch;
+  readonly daemons: DaemonProcess[] = [];
   #instances = 0;
 
   constructor(id: string = process.env.RUN_ID ?? Bun.randomUUIDv7()) {
-    if (process.platform !== "linux") {
-      throw new Error(`orphaned processes are found through /proc, which ${process.platform} does not have`);
-    }
     this.id = checkedRunId(id);
-    this.dir = `/tmp/nirvana-verify-${id}`;
+    // On macOS the temporary directory is behind a link, and an agent sees the real path of its workspace.
+    this.dir = join(realpathSync(tmpdir()), `nirvana-verify-${id}`);
     // Fails when another run has this id: two runs must not share a directory.
     mkdirSync(this.dir);
+    this.watch = new ProcessWatch();
     this.evidence = new Evidence(id);
-  }
-
-  /** The process scan also finds this execution when nothing in the environment of its process names this run. */
-  expectExecution(id: ExecutionId): void {
-    this.#executions.add(id);
   }
 
   /** A name and the directories of one more daemon. */
@@ -186,51 +193,23 @@ export class VerificationRun {
   }
 
   async start(spec: Omit<ProcessSpec, "evidence">): Promise<DaemonProcess> {
-    const daemon = await DaemonProcess.start({ ...spec, evidence: this.evidence });
-    this.#daemons.push(daemon);
-    return daemon;
-  }
-
-  /** The live processes that carry NIRVANA_EXECUTION_ID of an execution of this run. */
-  findProcesses(): ExecutionProcess[] {
-    return readdirSync("/proc")
-      .filter((entry) => /^\d+$/u.test(entry))
-      .flatMap((entry) => {
-        const env = environmentOf(entry);
-        const executionId = env.find((item) => item.startsWith(EXECUTION_ENV))?.slice(EXECUTION_ENV.length);
-        const isOurs =
-          executionId !== undefined && (this.#executions.has(executionId) || env.some((item) => item.includes(`${this.dir}/`)));
-        return isOurs ? [{ pid: Number(entry), executionId }] : [];
-      });
+    return DaemonProcess.start({ ...spec, evidence: this.evidence }, (daemon) => this.daemons.push(daemon));
   }
 
   /**
    * Stops the daemons, looks for processes that their executions left behind, and removes the run directory in every case.
-   * Rejects when there are such processes. It does not stop them: that was the task of the daemon.
+   * It ends such processes, and rejects: to end them was the task of the daemon.
    */
   async cleanup(): Promise<void> {
     try {
-      await Promise.all(this.#daemons.filter(({ isRunning }) => isRunning).map((daemon) => daemon.stop()));
-      const orphans = this.findProcesses();
-      if (orphans.length > 0) {
-        const list = orphans.map(({ pid, executionId }) => `pid ${pid} of execution ${executionId}`).join(", ");
-        throw new Error(`orphaned processes: ${list}`);
-      }
+      await Promise.all(this.daemons.filter(({ isRunning }) => isRunning).map((daemon) => daemon.stop()));
+      const left = await this.watch.alive();
+      await Promise.all(left.map((process) => process.end()));
+      if (left.length > 0) throw new Error(`processes are left: ${left.join(", ")}`);
     } finally {
+      this.watch.stop();
       rmSync(this.dir, { recursive: true, force: true });
     }
-  }
-}
-
-const EXECUTION_ENV = "NIRVANA_EXECUTION_ID=";
-
-/** Empty for a process that has ended in the meantime, and for one of another user. */
-function environmentOf(pid: string): string[] {
-  try {
-    return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
-  } catch (error) {
-    if (error instanceof Error && "code" in error && ["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(String(error.code))) return [];
-    throw error;
   }
 }
 
@@ -257,7 +236,7 @@ export interface NirvanadOptions {
 
 export interface Nirvanad {
   readonly process: DaemonProcess;
-  /** The base HTTP URL. It stays the same after a restart. */
+  /** The base HTTP URL that the present process has reported. A restart gets a port of its own, so read it again then. */
   readonly url: string;
 }
 
@@ -265,15 +244,15 @@ export async function startNirvanad(run: VerificationRun, options: NirvanadOptio
   const bin = executable("NIRVANAD_BIN");
   run.evidence.addSecret(options.adminToken);
   const { name, env } = run.newInstance("nirvanad");
-  const address = `127.0.0.1:${await freePort()}`;
-  const url = `http://${address}`;
+  let url = "";
   const process = await run.start({
     name,
     bin,
     env: {
       ...env,
       ...setOnly({
-        NIRVANA_LISTEN_ADDR: address,
+        // It binds a free port by itself, and logs which one (docs/design/wire-v0.md, 9.1).
+        NIRVANA_LISTEN_ADDR: "127.0.0.1:0",
         NIRVANA_ADMIN_TOKEN: options.adminToken,
         NIRVANA_LEASE_TTL_SECONDS: options.leaseTtlSeconds,
         NIRVANA_NOTIFY_LIMIT: options.notifyLimit,
@@ -281,9 +260,16 @@ export async function startNirvanad(run: VerificationRun, options: NirvanadOptio
         NIRVANA_CHECKPOINT_URL_TTL_SECONDS: options.checkpointUrlTtlSeconds,
       }),
     },
-    ready: (daemon) => untilHealthy(daemon, name, url, options.readyTimeoutMs ?? READY_TIMEOUT_MS),
+    ready: async (daemon) => {
+      url = await untilHealthy(daemon, name, options.readyTimeoutMs ?? READY_TIMEOUT_MS);
+    },
   });
-  return { process, url };
+  return {
+    process,
+    get url() {
+      return url;
+    },
+  };
 }
 
 /** docs/design/wire-v0.md, 9.2. */
@@ -358,31 +344,21 @@ export async function startWorkspaced(
   });
 }
 
-async function freePort(): Promise<number> {
-  const { promise, resolve, reject } = Promise.withResolvers<number>();
-  const server = createServer();
-  server.on("error", reject);
-  server.listen(0, "127.0.0.1", () => {
-    const address = server.address();
-    server.close(() => {
-      if (address === null || typeof address === "string") reject(new Error("no free port"));
-      else resolve(address.port);
-    });
-  });
-  return promise;
-}
-
-async function untilHealthy(daemon: DaemonProcess, name: string, url: string, timeoutMs: number): Promise<void> {
+/** Returns the URL that the daemon has reported, when it is healthy there. */
+async function untilHealthy(daemon: DaemonProcess, name: string, timeoutMs: number): Promise<string> {
   const deadline = Date.now() + timeoutMs;
-  let last = "no answer";
+  let last = "it has not announced its URL";
   while (Date.now() < deadline) {
-    try {
-      const health = await getHealth(url, Math.max(deadline - Date.now(), 1));
-      // The answer counts only while the process lives: another one may have taken the port.
-      if (isReady(health) && daemon.isRunning) return;
-      last = `HTTP ${health.status} ${health.body}`;
-    } catch (error) {
-      last = error instanceof Error ? error.message : String(error);
+    const url = daemon.announcedUrl;
+    if (url !== null) {
+      try {
+        const health = await getHealth(url, Math.max(deadline - Date.now(), 1));
+        // While the process lives, the port that it has reported is its own.
+        if (isReady(health) && daemon.isRunning) return url;
+        last = `HTTP ${health.status} ${health.body}`;
+      } catch (error) {
+        last = error instanceof Error ? error.message : String(error);
+      }
     }
     if (!daemon.isRunning) {
       const { code, signal } = await daemon.exited();

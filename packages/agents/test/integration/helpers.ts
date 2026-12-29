@@ -2,8 +2,9 @@
  * Shared helpers for the opt-in real-model integration tests (not a test file: bun only collects *.test.ts).
  * Opt in with NIRVANA_INTEGRATION=1; see packages/agents/README.md.
  */
-import { mkdir, mkdtemp, readdir, readFile, readlink, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { descendantsOf, findMarked, isRunning, signalProcess } from "@nirvana/juggler";
 import { createWorkspaceDriver, runChecked, safeEnv, type Workspace } from "@nirvana/workspace";
 import type { AcceptanceAdapter, ChildSpec } from "./adapter.ts";
 import type { Probe } from "./child.ts";
@@ -20,7 +21,7 @@ export interface Sandbox {
   repo: string;
   mk(prefer?: Workspace["driver"], baseRef?: string): Promise<Workspace>;
   incoming(text: string): Promise<string>;
-  /** Kill leftover processes (cwd inside root, or registered children) and delete the temp dir. */
+  /** Kill leftover processes (of its executions, or registered children) and delete the temp dir. */
   cleanup(): Promise<void>;
   /** Register a spawned process so cleanup kills it and its descendants even if a test failed midway. */
   track(proc: { pid: number; kill(sig?: number | NodeJS.Signals): void }): void;
@@ -76,13 +77,16 @@ export async function makeSandbox(adapter: AcceptanceAdapter): Promise<Sandbox> 
     throw error;
   }
   const tracked: Array<{ pid: number; kill(sig?: number | NodeJS.Signals): void }> = [];
+  const executions: Workspace["executionId"][] = [];
   return {
     adapter,
     root,
     repo,
     mk(prefer = "worktree", baseRef = "main") {
       const driver = createWorkspaceDriver({ root: join(root, "wt"), prefer });
-      return driver.create({ executionId: brand(Bun.randomUUIDv7()), repoPath: repo, baseRef });
+      const executionId: Workspace["executionId"] = brand(Bun.randomUUIDv7());
+      executions.push(executionId);
+      return driver.create({ executionId, repoPath: repo, baseRef });
     },
     async incoming(text) {
       await Bun.write(join(source, "README.md"), text);
@@ -93,91 +97,27 @@ export async function makeSandbox(adapter: AcceptanceAdapter): Promise<Sandbox> 
     track: (p) => void tracked.push(p),
     async cleanup() {
       restore();
-      const known = new Set<number>();
-      for (const p of tracked) for (const d of await descendantsOf(p.pid)) known.add(d);
-      for (const p of tracked) {
-        try {
-          p.kill("SIGKILL");
-        } catch {
-          /* gone */
-        }
+      try {
+        const known = await Promise.all(tracked.map(async ({ pid }) => [pid, ...(await descendantsOf(pid))]));
+        await endProcesses(executions, new Set(known.flat()));
+      } finally {
+        await rm(root, { recursive: true, force: true });
       }
-      for (const o of await liveProcs(root, known)) {
-        try {
-          process.kill(o.pid, "SIGKILL");
-        } catch {
-          /* gone */
-        }
-      }
-      await rm(root, { recursive: true, force: true });
     },
   };
 }
 
-/** Pids (other than ours) that are alive and either have their cwd inside `dir` or are in `known`. */
-export async function liveProcs(dir: string, known: Set<number>) {
-  const found: { pid: number; cmd: string }[] = [];
-  for (const p of await readdir("/proc")) {
-    if (!/^\d+$/u.test(p) || +p === process.pid) continue;
-    try {
-      let inside = known.has(+p);
-      if (!inside) {
-        const cwd = await readlink(`/proc/${p}/cwd`);
-        inside = cwd === dir || cwd.startsWith(`${dir}/`);
-      }
-      if (!inside) continue;
-      const stat = await readFile(`/proc/${p}/stat`, "utf8");
-      if (stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) === "Z") continue; // zombie: already dead
-      const cmd = (await readFile(`/proc/${p}/cmdline`, "utf8")).replace(/\0/gu, " ").trim();
-      found.push({ pid: +p, cmd: cmd.slice(0, 100) });
-    } catch {
-      /* gone or not ours */
-    }
-  }
-  return found;
-}
-
-/** `root` and all its descendants right now (call before killing root: afterwards orphans are reparented). */
-export async function descendantsOf(root: number): Promise<Set<number>> {
-  const parent = new Map<number, number>();
-  for (const p of await readdir("/proc")) {
-    if (!/^\d+$/u.test(p)) continue;
-    try {
-      const stat = await readFile(`/proc/${p}/stat`, "utf8");
-      parent.set(+p, Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]));
-    } catch {
-      /* gone */
-    }
-  }
-  const out = new Set([root]);
-  for (let grew = true; grew;) {
-    grew = false;
-    for (const [pid, ppid] of parent)
-      if (out.has(ppid) && !out.has(pid)) {
-        out.add(pid);
-        grew = true;
-      }
-  }
-  return out;
-}
-
-async function reapAndVerify(dir: string, known: Set<number>) {
-  const left = await liveProcs(dir, known);
-  for (const o of left) {
-    try {
-      process.kill(o.pid, "SIGKILL");
-    } catch {
-      /* gone */
-    }
-  }
-  let survivors = await liveProcs(dir, known);
-  // SIGKILL delivery is asynchronous; do not start a replacement while a tool can still write.
+/** Kills the processes of these executions, and the known ones, until none is left: a tool could still write. */
+async function endProcesses(executions: readonly string[], known: ReadonlySet<number>) {
   const deadline = Date.now() + 5000;
-  while (survivors.length && Date.now() < deadline) {
+  for (;;) {
+    const marked = await Promise.all(executions.map((id) => findMarked("NIRVANA_EXECUTION_ID", id)));
+    const left = new Set([...marked.flat(), ...[...known].filter(isRunning)]);
+    if (left.size === 0) return;
+    if (Date.now() > deadline) throw new Error(`agent processes survived: ${[...left].join(", ")}`);
+    for (const pid of left) signalProcess(pid, "SIGKILL");
     await Bun.sleep(20);
-    survivors = await liveProcs(dir, known);
   }
-  if (survivors.length) throw new Error(`agent processes survived: ${JSON.stringify(survivors)}`);
 }
 
 type RunOptions = {
@@ -198,7 +138,7 @@ export async function runChild(sandbox: Sandbox, args: RunCase, opts: RunOptions
   let missing: string[] = [];
   let killedTree = new Set<number>();
   async function crash() {
-    killedTree = await descendantsOf(proc.pid);
+    killedTree = new Set([proc.pid, ...(await descendantsOf(proc.pid))]);
     proc.kill("SIGKILL");
   }
   const server =
@@ -322,7 +262,7 @@ export async function runChild(sandbox: Sandbox, args: RunCase, opts: RunOptions
     if (proc.signalCode !== "SIGKILL" || last?.type === "result" || last?.type === "question") {
       throw new Error(`${label}: did not interrupt the run at the requested boundary: ${JSON.stringify(last)}`);
     }
-    await reapAndVerify(args.ws.path, killedTree);
+    await endProcesses([args.ws.executionId], killedTree);
   } else {
     if (code !== 0 || (last?.type !== "result" && last?.type !== "question")) throw new Error("agent ended without a terminal event");
     if (events.some((e) => e !== last && (e.type === "result" || e.type === "question"))) throw new Error("event after end of run");

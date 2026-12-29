@@ -510,7 +510,7 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
 
 /**
  * The bash tool a Pi session gets: environment rebuilt from the allowlist, and commands that stay in the session's
- * process group (Pi's default puts each command in a new one, out of reach of the daemon's quiesce).
+ * process group (Pi's default puts each command in a new one).
  */
 export function createPiBashTool(cwd: string, specEnv: Record<string, string> | undefined) {
   return createBashToolDefinition(cwd, {

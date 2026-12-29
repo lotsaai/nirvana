@@ -5,6 +5,8 @@
   "type": "module",
   "dependencies": {
     "@nirvana/wire": "workspace:*",
+    "@openclaw/proc-safe": "^0.10.1",
+    "systeminformation": "^6.6.2",
     "typebox": "^1.4.13"
   },
   "devDependencies": {

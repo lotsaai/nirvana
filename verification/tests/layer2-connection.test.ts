@@ -65,6 +65,7 @@ test.each([
   ["NIRVANA_CAPACITY", "0", "NIRVANA_CAPACITY"],
   ["NIRVANA_WORKSPACE_DRIVER", "svn", "NIRVANA_WORKSPACE_DRIVER"],
   ["NIRVANA_RETRY_DELAY_MS", "1.5", "NIRVANA_RETRY_DELAY_MS"],
+  ["BUN_FEATURE_FLAG_NO_ORPHANS", "1", "BUN_FEATURE_FLAG_NO_ORPHANS"],
 ])("workspaced does not start with %s=%p, and says so", async (name, value, named) => {
   const { proxy, child } = await launch({ [name]: value });
   expect(await child.stderr.text()).toContain(named);
@@ -204,7 +205,7 @@ test("work that ends offline is published after the expired lease was revived", 
   await worker.proxy.waitForCall("job_started");
   await worker.proxy.goOffline();
   await statusIs(job, "queued");
-  await worker.proxy.goOnline();
+  worker.proxy.goOnline();
   const { last, executions } = await settled(job);
   expect(executions).toHaveLength(1);
   expect(last.result?.reason).toBe("completed");
@@ -365,10 +366,10 @@ test("a worker that has lost its job stops the agent, reports nothing and takes 
   await worker.proxy.goOffline();
   await statusIs(job, "queued");
   // The agent goes on for as long as the job may still be its own.
-  expect(run.findProcesses().some(({ executionId }) => executionId === id)).toBe(true);
+  expect((await run.watch.alive()).some(({ executionId }) => executionId === id)).toBe(true);
   const other = await joinByHand();
   const grant = await other.claimOne();
-  await worker.proxy.goOnline();
+  worker.proxy.goOnline();
   await expectCleaned(run, worker, id);
   const claim = await until(
     "a claim without it",
@@ -399,7 +400,7 @@ test("a job that was lost while its work is published is not reported", async ()
   await statusIs(job, "queued");
   const other = await joinByHand();
   const grant = await other.claimOne();
-  await worker.proxy.goOnline();
+  worker.proxy.goOnline();
   const [started] = worker.proxy.callsOf("job_started");
   if (!started) throw new Error("expected a start");
   await expectCleaned(run, worker, started.params.execution_id);

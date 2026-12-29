@@ -1,6 +1,15 @@
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { executionId, refuse } from "@nirvana/wire";
-import type { ExecutionId, Params, RequestId, WorkerMethod } from "@nirvana/wire";
+import type {
+  ExecutionId,
+  LeaseId,
+  LeaseRenewEntry,
+  Params,
+  RequestId,
+  WorkerMethod,
+  WorkerNotification,
+  WorkerNotificationPayload,
+} from "@nirvana/wire";
 import WebSocket from "ws";
 import type { Evidence } from "./evidence.ts";
 import { RecordLog, type WaitOptions } from "./waiting.ts";
@@ -34,7 +43,24 @@ export type ObservedCall = MethodCall & {
   readonly connection: number;
   /** The code of the refusal, or null for a result. Undefined until the control plane has answered. */
   refusal?: number | null;
+  /** The leases that the answer to a `lease_renew` says are lost. */
+  stale?: readonly LeaseId[];
 };
+
+/** A refusal that the control plane itself has sent, whether or not a call is known that it answers. */
+export interface ObservedRefusal {
+  readonly code: number;
+  /** Null for the answer to an HTTP request. */
+  readonly connection: number | null;
+}
+
+/** A notification that was passed on to the worker. */
+export interface ObservedNotification {
+  readonly type: WorkerNotificationPayload["type"];
+  readonly connection: number;
+  /** How many of `calls` the worker had made by then. */
+  readonly callsBefore: number;
+}
 
 export interface ObservedTransfer {
   readonly operation: CheckpointOperation;
@@ -48,15 +74,17 @@ export interface FaultProxyOptions {
   /** The base HTTP URL of the real control plane. */
   readonly upstream: string;
   readonly evidence: Evidence;
-  /** Is told of every execution that the control plane grants, also when the grant gets lost on its way. */
-  readonly onGrant?: (execution: ExecutionId) => void;
 }
 
 /** What the proxy reads of a frame of the control plane. */
 interface AnswerFrame {
   readonly id?: RequestId;
   readonly error?: { readonly code: number };
-  readonly result?: { readonly leases?: readonly { readonly execution_id?: ExecutionId }[] };
+  readonly result?: {
+    readonly leases?: readonly (Partial<Pick<LeaseRenewEntry, "lease_id" | "status">> & { readonly execution_id?: ExecutionId })[];
+  };
+  /** Of a notification. */
+  readonly params?: WorkerNotification;
 }
 
 type CallOf<M extends WorkerMethod> = Extract<ObservedCall, { readonly method: M }>;
@@ -86,27 +114,32 @@ interface Pipe {
  * inner one understands HTTP and frames.
  */
 export class FaultProxy {
+  /** Tells this proxy from the others in the evidence of the run. */
+  readonly name: string;
   readonly #upstream: string;
   readonly #evidence: Evidence;
-  readonly #onGrant: FaultProxyOptions["onGrant"];
   readonly #calls = new RecordLog<ObservedCall>();
   readonly #transfers = new RecordLog<ObservedTransfer>();
+  readonly #refusals: ObservedRefusal[] = [];
+  readonly #notifications = new RecordLog<ObservedNotification>();
   readonly #uploads = new Map<ExecutionId, Uint8Array>();
   readonly #callFaults: { readonly method: WorkerMethod; readonly fault: CallFault }[] = [];
   readonly #transferFaults: Record<CheckpointOperation, TransferFault[]> = { PUT: [], GET: [] };
   readonly #refusedUrls = new Set<string>();
   readonly #pipes = new Set<Pipe>();
   readonly #inner: Bun.Server<Link>;
-  #outer: Server | null = null;
+  /** Bound until `stop`, also while offline: nothing else can get the port in between. */
+  readonly #outer: Server = createServer((socket) => this.#connect(socket));
   #port = 0;
+  #isOffline = false;
   #connections = 0;
   #accepted = 0;
   #isFrozen = false;
 
-  private constructor({ upstream, evidence, onGrant }: FaultProxyOptions) {
+  private constructor({ upstream, evidence }: FaultProxyOptions) {
     this.#upstream = new URL(upstream).origin;
     this.#evidence = evidence;
-    this.#onGrant = onGrant;
+    this.name = evidence.newName("fault-proxy");
     this.#inner = Bun.serve<Link>({
       hostname: "127.0.0.1",
       port: 0,
@@ -129,7 +162,7 @@ export class FaultProxy {
 
   static async start(options: FaultProxyOptions): Promise<FaultProxy> {
     const proxy = new FaultProxy(options);
-    await proxy.goOnline();
+    await proxy.#listen();
     return proxy;
   }
 
@@ -150,6 +183,19 @@ export class FaultProxy {
 
   get transfers(): readonly ObservedTransfer[] {
     return this.#transfers.items;
+  }
+
+  /** Every refusal of the control plane, also of a frame that `calls` lacks because it is no request. Injected ones are not in here. */
+  get refusals(): readonly ObservedRefusal[] {
+    return this.#refusals;
+  }
+
+  get notifications(): readonly ObservedNotification[] {
+    return this.#notifications.items;
+  }
+
+  waitForNotification(type: ObservedNotification["type"], options?: WaitOptions): Promise<ObservedNotification> {
+    return this.#notifications.waitFor((notification) => notification.type === type, `notification ${type}`, options);
   }
 
   callsOf<M extends WorkerMethod>(method: M): CallOf<M>[] {
@@ -200,37 +246,49 @@ export class FaultProxy {
     }
   }
 
-  /** The present connections are lost, and new ones are refused until `goOnline`. */
+  /** The present connections are lost, and each new one is reset until `goOnline`. It is not refused: the port stays taken. */
   async goOffline(): Promise<void> {
-    const server = this.#outer;
-    this.#outer = null;
-    const { promise, resolve } = Promise.withResolvers<null>();
-    if (server) server.close(() => resolve(null));
-    else resolve(null);
+    this.#isOffline = true;
+    const closed = [...this.#pipes].map(({ outer }) => {
+      const { promise, resolve } = Promise.withResolvers<null>();
+      outer.once("close", () => resolve(null));
+      return promise;
+    });
     this.dropConnections();
-    await promise;
+    await Promise.all(closed);
   }
 
-  async goOnline(): Promise<void> {
-    if (this.#outer) return;
-    const server = createServer((socket) => this.#connect(socket));
-    this.#outer = server;
-    const { promise, resolve, reject } = Promise.withResolvers<null>();
-    server.once("error", reject);
-    server.listen(this.#port, "127.0.0.1", () => resolve(null));
+  goOnline(): void {
+    this.#isOffline = false;
+  }
+
+  /** Gives the port back. From then on, connections are refused. */
+  async stop(): Promise<void> {
+    this.#isOffline = true;
+    const { promise, resolve } = Promise.withResolvers<null>();
+    this.#outer.close(() => resolve(null));
+    this.dropConnections();
     await promise;
-    const address = server.address();
+    await this.#inner.stop(true);
+  }
+
+  async #listen(): Promise<void> {
+    const { promise, resolve, reject } = Promise.withResolvers<null>();
+    this.#outer.once("error", reject);
+    this.#outer.listen(0, "127.0.0.1", () => resolve(null));
+    await promise;
+    const address = this.#outer.address();
     if (address === null || typeof address === "string") throw new Error("the proxy has no port");
     this.#port = address.port;
   }
 
-  async stop(): Promise<void> {
-    await this.goOffline();
-    await this.#inner.stop(true);
-  }
-
   #connect(outer: Socket): void {
     this.#accepted += 1;
+    if (this.#isOffline) {
+      outer.on("error", () => {});
+      outer.resetAndDestroy();
+      return;
+    }
     const inner = connect(Number(this.#inner.port), "127.0.0.1");
     const pipe = { outer, inner };
     this.#pipes.add(pipe);
@@ -263,7 +321,9 @@ export class FaultProxy {
     headers.delete("host");
     const init: RequestInit = { method: request.method, headers, redirect: "manual" };
     const response = await fetch(target, request.body ? { ...init, body: await request.bytes() } : init);
-    return new Response(await response.bytes(), { status: response.status, headers: contentTypeOf(response) });
+    const answer = await response.bytes();
+    if (pathname === "/rpc") this.#noteRefusal(null, parseObject<AnswerFrame>(Buffer.from(answer).toString()));
+    return new Response(answer, { status: response.status, headers: contentTypeOf(response) });
   }
 
   /** The worker is connected only when the control plane has accepted it. Otherwise it gets the refusal as it is. */
@@ -306,7 +366,7 @@ export class FaultProxy {
     const text = frame.toString();
     this.#trace(link, "received", text);
     // The control plane decides whether a frame is valid. One that is no request at all is passed on unobserved, as it is.
-    const received = parseCall(text);
+    const received = parseObject<CallFrame>(text);
     if (received?.id === undefined) return link.upstream.send(frame);
     const { id, ...request } = received;
     const call: ObservedCall = { ...request, connection: link.number };
@@ -325,21 +385,33 @@ export class FaultProxy {
   }
 
   #fromUpstream(link: Link, frame: string): void {
-    const { id, error, result }: AnswerFrame = JSON.parse(frame);
+    const answer: AnswerFrame = JSON.parse(frame);
+    // Before the answer is matched to a call: the refusal of a malformed frame matches none.
+    this.#noteRefusal(link.number, answer);
+    const { id, error, result, params } = answer;
     // The control plane signs its own address. Its signature is about the path, so the worker can come here instead.
     const text = frame.replaceAll(`${this.#upstream}${CHECKPOINTS}`, `${this.url}${CHECKPOINTS}`);
     const answered = id === undefined ? undefined : link.unanswered.get(id);
-    if (!answered || id === undefined) return this.#toWorker(link, text);
+    if (!answered || id === undefined) {
+      if (params) this.#notifications.append({ type: params.result.type, connection: link.number, callsBefore: this.calls.length });
+      return this.#toWorker(link, text);
+    }
     link.unanswered.delete(id);
     const { call, fault } = answered;
     call.refusal = error?.code ?? null;
-    if (call.method === "lease_acquire") {
-      for (const { execution_id } of result?.leases ?? []) if (execution_id !== undefined) this.#onGrant?.(execution_id);
+    if (call.method === "lease_renew") {
+      call.stale = (result?.leases ?? []).flatMap(({ lease_id, status }) =>
+        lease_id !== undefined && status === "stale" ? [lease_id] : [],
+      );
     }
     if (fault?.kind === "lose_response") return;
     if (fault?.kind === "drop_connection") return link.downstream?.terminate();
     if (fault?.kind === "hold_response") void fault.until.then(() => this.#toWorker(link, text));
     else this.#toWorker(link, text);
+  }
+
+  #noteRefusal(connection: number | null, answer: AnswerFrame | null): void {
+    if (answer?.error) this.#refusals.push({ code: answer.error.code, connection });
   }
 
   #toWorker(link: Link, frame: string): void {
@@ -352,7 +424,7 @@ export class FaultProxy {
     const execution = executionId(new URL(target).pathname.slice(CHECKPOINTS.length));
     const record = (status: ObservedTransfer["status"]) => {
       this.#transfers.append({ operation, execution, url: request.url, status });
-      const line = `${new Date().toISOString()} ${operation} ${execution} ${status}\n`;
+      const line = `${new Date().toISOString()} ${this.name} ${operation} ${execution} ${status}\n`;
       this.#evidence.appendText("checkpoint-transfers.log", line);
     };
     const refuseWith = (status: number) => {
@@ -383,14 +455,14 @@ export class FaultProxy {
   }
 
   #trace(link: Link, direction: "sent" | "received", frame: string): void {
-    this.#evidence.trace({ direction, connection: `fault-proxy#${link.number}`, transport: "websocket", frame });
+    this.#evidence.trace({ direction, connection: `${this.name}#${link.number}`, transport: "websocket", frame });
   }
 }
 
 /** Null for what is not a JSON object. */
-function parseCall(text: string): CallFrame | null {
+function parseObject<T extends object>(text: string): T | null {
   try {
-    const value: CallFrame | null = JSON.parse(text);
+    const value: T | null = JSON.parse(text);
     return typeof value === "object" ? value : null;
   } catch {
     return null;

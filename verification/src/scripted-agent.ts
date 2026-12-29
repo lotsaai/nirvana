@@ -7,8 +7,11 @@ import { createInterface } from "node:readline";
 import { setImmediate } from "node:timers/promises";
 import { encodeDef, parseAgentCommand, parseAgentEvent } from "@nirvana/wire";
 import type { AgentCommand, AgentEvent, AgentRunCommand, BranchName, GitRef } from "@nirvana/wire";
-import { type AgentEnd, type AgentStep, beginRun, parseAgentScript, recordDetached, recordSteer } from "./agent-script.ts";
+import { type AgentEnd, type AgentScript, type AgentStep, beginRun, parseAgentScript, recordSteer } from "./agent-script.ts";
 import { type CommandOutput, GIT, run, runChecked } from "./git.ts";
+import { announce } from "./process-watch.ts";
+
+const LEFT_BEHIND = join(import.meta.dir, "left-behind.ts");
 
 /** A hang ends by itself in the end, so that a test run that is killed leaves no agent behind for good. */
 const MAX_HANG_MS = 10 * 60 * 1000;
@@ -230,7 +233,25 @@ async function merge(command: AgentRunCommand, step: Extract<AgentStep, { readon
   await commit(command, message, trailer);
 }
 
-async function runStep(step: AgentStep, command: AgentRunCommand, session: Session, controls: Controls, stateDir: string): Promise<void> {
+/** Starts a process that outlives the agent, and returns when the harness knows it. Without the harness it ends by itself. */
+async function leaveBehind(
+  port: number | undefined,
+  options: { readonly env?: Record<string, string | undefined>; readonly detached?: boolean },
+): Promise<void> {
+  if (port === undefined) throw new Error("the script has no watch_port, so nothing would know the process");
+  const child = Bun.spawn([process.execPath, LEFT_BEHIND, String(port)], { ...options, stdio: ["ignore", "pipe", "ignore"] });
+  const { done } = await child.stdout.getReader().read();
+  if (done) throw new Error("the process has ended before the harness knew it");
+  child.unref();
+}
+
+async function runStep(
+  step: AgentStep,
+  command: AgentRunCommand,
+  session: Session,
+  controls: Controls,
+  { state_dir, watch_port }: AgentScript,
+): Promise<void> {
   switch (step.kind) {
     case "start_session":
       return session.start(command, step.session_id, step.is_saved);
@@ -241,24 +262,14 @@ async function runStep(step: AgentStep, command: AgentRunCommand, session: Sessi
     case "delete_file":
       return rmSync(workspaceFile(command, step.path));
     case "await_steer":
-      return recordSteer(stateDir, command, await controls.steer());
-    case "spawn_detached": {
-      const seconds = String(MAX_HANG_MS / 1000);
-      const child = Bun.spawn(["sleep", seconds], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
-      child.unref();
-      return recordDetached(stateDir, child.pid);
-    }
-    case "spawn_unmarked": {
-      const env = { PATH: process.env.PATH };
-      const child = Bun.spawn(["sleep", String(MAX_HANG_MS / 1000)], { env, stdio: ["ignore", "ignore", "ignore"] });
-      child.unref();
-      return recordDetached(stateDir, child.pid);
-    }
+      return recordSteer(state_dir, command, await controls.steer());
+    case "spawn_detached":
+      return leaveBehind(watch_port, { detached: true });
+    case "spawn_unmarked":
+      return leaveBehind(watch_port, { env: { PATH: process.env.PATH } });
     case "spawn_stripped": {
       const env = { PATH: process.env.PATH, NIRVANA_EXECUTION_ID: process.env.NIRVANA_EXECUTION_ID };
-      const child = Bun.spawn(["sleep", String(MAX_HANG_MS / 1000)], { env, detached: true, stdio: ["ignore", "ignore", "ignore"] });
-      child.unref();
-      return recordDetached(stateDir, child.pid);
+      return leaveBehind(watch_port, { env, detached: true });
     }
     case "write_random":
       return writeFileSync(workspaceFile(command, step.path), randomBytes(step.mib * 1024 ** 2));
@@ -269,6 +280,11 @@ async function runStep(step: AgentStep, command: AgentRunCommand, session: Sessi
         await controls.orAborted(Bun.sleep(50));
       }
       return;
+    }
+    case "write_session_file": {
+      const file = join(command.session_dir, step.path);
+      mkdirSync(dirname(file), { recursive: true });
+      return writeFileSync(file, step.content);
     }
     case "commit":
       return commit(command, step.message, step.trailer ?? true);
@@ -295,6 +311,7 @@ async function finish(end: AgentEnd, session: Session, controls: Controls): Prom
 
 async function main(): Promise<number> {
   const script = parseAgentScript(process.env.NIRVANA_AGENT_CONFIG ?? "");
+  if (script.watch_port !== undefined) await announce(script.watch_port, "agent");
   const controls = new Controls();
   const command = await readCommands(controls);
   if (process.env.NIRVANA_EXECUTION_ID !== command.execution_id) {
@@ -322,7 +339,7 @@ async function main(): Promise<number> {
   try {
     for (const step of steps) {
       await controls.checkpoint();
-      await runStep(step, command, session, controls, script.state_dir);
+      await runStep(step, command, session, controls, script);
     }
     await controls.checkpoint();
     return await finish(end, session, controls);

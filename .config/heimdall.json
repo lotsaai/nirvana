@@ -2,7 +2,8 @@
   "sandbox": {
     "enabled": true,
     "filesystem": {
-      "writable": ["/tmp"]
+      "deny": ["!~/.config/pitchfork"],
+      "writable": ["/tmp", "~/.config/pitchfork"]
     }
   }
 }

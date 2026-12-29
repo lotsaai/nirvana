@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { LAUNCH_OPTIONS, launch, release } from "@nirvana/juggler";
 import type { ExecResult } from "./types.ts";
 
 /** What a command may inherit from the worker. Everything else, secrets included, is dropped. */
@@ -56,20 +57,6 @@ export async function untilInterrupted<T>(promise: Promise<T>): Promise<T> {
 /** How long a command that is stopped has to remove its lock files. */
 const STOP_GRACE_MS = 5000;
 
-async function stopGroup(proc: Bun.Subprocess): Promise<void> {
-  const signalGroup = (name: "SIGTERM" | "SIGKILL") => {
-    try {
-      process.kill(-proc.pid, name);
-    } catch {
-      // nothing is left of the group
-    }
-  };
-  signalGroup("SIGTERM");
-  await Promise.race([proc.exited, Bun.sleep(STOP_GRACE_MS)]);
-  signalGroup("SIGKILL");
-  await proc.exited;
-}
-
 /**
  * Run a command with an argv array (never through a shell) to its end, and return its whole output. The environment
  * defaults to safeEnv(), never the worker's full environment. There is no time limit: how long a fetch or a checkout
@@ -78,15 +65,19 @@ async function stopGroup(proc: Bun.Subprocess): Promise<void> {
 export async function run(argv: string[], cwd: string, env: Record<string, string> = safeEnv()): Promise<ExecResult> {
   const signal = interrupts.getStore();
   signal?.throwIfAborted();
-  // In a group of its own what the command starts, such as ssh, is stopped with it. The commands of an agent are not
+  // What an interruptible command starts, such as ssh, is stopped with it. The commands of an agent are not
   // interruptible and stay in the agent's group.
-  const proc = Bun.spawn(argv, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: signal !== undefined });
+  const command = signal ? launch({ command: argv, cwd, path: env.PATH, grace: STOP_GRACE_MS }) : argv;
+  const options = signal ? LAUNCH_OPTIONS : { cwd };
+  const proc = Bun.spawn(command, { ...options, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  if (signal) release(proc);
   try {
     const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     const [stdout, stderr, code] = await untilInterrupted(output);
     return { code, stdout, stderr };
   } catch (e) {
-    await stopGroup(proc);
+    proc.kill();
+    await proc.exited;
     throw e;
   }
 }

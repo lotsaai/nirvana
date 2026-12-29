@@ -36,6 +36,7 @@ export interface TracedFrame {
 export class Evidence {
   readonly dir: string;
   readonly #secrets = new Set<string>();
+  readonly #named = new Map<string, number>();
 
   constructor(runId: string) {
     this.dir = join(EVIDENCE_ROOT, checkedRunId(runId));
@@ -45,6 +46,13 @@ export class Evidence {
   /** A value that no text of the evidence may contain, wherever it occurs. */
   addSecret(value: string): void {
     if (value !== "") this.#secrets.add(value);
+  }
+
+  /** A name such as `fault-proxy-2`, which nothing else of this run has. */
+  newName(kind: string): string {
+    const count = (this.#named.get(kind) ?? 0) + 1;
+    this.#named.set(kind, count);
+    return `${kind}-${count}`;
   }
 
   redact(text: string): string {
