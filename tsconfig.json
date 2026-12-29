@@ -19,5 +19,5 @@
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false
   },
-  "include": ["packages/*/src", "packages/*/test", "verification/src", "verification/tests", ".mise/tasks/verify"]
+  "include": ["packages/*/src", "packages/*/test", "verification/src", "verification/tests"]
 }

@@ -8,7 +8,7 @@ import { assertExecutionId, commitId, workspaceBranch } from "./validators.ts";
 import { git, gitChecked, refSha } from "./git.ts";
 import { withRepoLock } from "./repo-lock.ts";
 import { jjHubPath } from "./handle.ts";
-import { LOCK_STALE_MS, withHubLock, withWorktreeLock } from "./lock.ts";
+import { LOCK_STALE_MS, type OnLockWait, withHubLock, withWorktreeLock } from "./lock.ts";
 import type { CreateWorkspaceOptions, Workspace, WorkspaceDriver } from "./types.ts";
 
 export interface JjDriverOptions {
@@ -18,6 +18,7 @@ export interface JjDriverOptions {
   beforeHubInit?: (hubPath: string) => Promise<void> | void;
   /** Test seam: a hub lock untouched for this long is reclaimed as abandoned. Default 2 minutes. */
   lockStaleMs?: number;
+  onLockWait?: OnLockWait;
 }
 
 const lines = (s: string) =>
@@ -52,25 +53,31 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
     lines(await jjChecked(["log", "--no-graph", "-r", revset, "-T", 'commit_id ++ "\\n"'], cwd));
 
   const hubPathFor = (repo: string) => jjHubPath(root, repo);
-  const worktreeLocked = <T>(repo: string, fn: () => Promise<T>) => withWorktreeLock(root, repo, fn, opts.lockStaleMs ?? LOCK_STALE_MS);
+  const worktreeLocked = <T>(repo: string, fn: () => Promise<T>) =>
+    withWorktreeLock(root, repo, fn, opts.lockStaleMs ?? LOCK_STALE_MS, opts.onLockWait);
 
   /** Create the hub once per source repo, even with concurrent creators in this or another process. */
   async function ensureHub(repo: string): Promise<string> {
     const hub = hubPathFor(repo);
     if (existsSync(hub)) return hub;
-    await withHubLock(hub, opts.lockStaleMs ?? LOCK_STALE_MS, async () => {
-      if (existsSync(hub)) return; // another creator published it while we waited
-      await opts.beforeHubInit?.(hub);
-      // Initialize beside the final path and rename: the hub path never exists half-built.
-      const tmp = `${hub}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
-      try {
-        await jjChecked(["git", "init", "--git-repo", repo, tmp], root);
-        await rename(tmp, hub);
-      } catch (e) {
-        await rm(tmp, { recursive: true, force: true });
-        throw e;
-      }
-    });
+    await withHubLock(
+      hub,
+      opts.lockStaleMs ?? LOCK_STALE_MS,
+      async () => {
+        if (existsSync(hub)) return; // another creator published it while we waited
+        await opts.beforeHubInit?.(hub);
+        // Initialize beside the final path and rename: the hub path never exists half-built.
+        const tmp = `${hub}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+        try {
+          await jjChecked(["git", "init", "--git-repo", repo, tmp], root);
+          await rename(tmp, hub);
+        } catch (e) {
+          await rm(tmp, { recursive: true, force: true });
+          throw e;
+        }
+      },
+      opts.onLockWait,
+    );
     return hub;
   }
 
@@ -179,14 +186,19 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
         // The hub sees only what a ref reaches that it has imported. The workspace's own branch makes every commit in the
         // mirror such a one. The zeros are git's way to say that the ref must not exist yet.
         // A fetch deletes a branch that is not upstream, unless a worktree says whose it is: none may come between the two.
-        await withRepoLock(repo, async () => {
-          await gitChecked(["update-ref", `refs/heads/${branch}`, baseSha, "0".repeat(baseSha.length)], repo);
-          createdBranch = true;
-          await worktreeLocked(repo, async () => {
-            await jjChecked(["git", "import"], hub);
-            await jjChecked(["workspace", "add", "--colocate", "--name", workspaceName, "-r", commitRevset(baseSha), path], hub);
-          });
-        });
+        await withRepoLock(
+          repo,
+          async () => {
+            await gitChecked(["update-ref", `refs/heads/${branch}`, baseSha, "0".repeat(baseSha.length)], repo);
+            createdBranch = true;
+            await worktreeLocked(repo, async () => {
+              await jjChecked(["git", "import"], hub);
+              await jjChecked(["workspace", "add", "--colocate", "--name", workspaceName, "-r", commitRevset(baseSha), path], hub);
+            });
+          },
+          undefined,
+          opts.onLockWait,
+        );
         workspaceAdded = true;
         await exportAndVerify(path, repo, branch, baseSha);
         // Attach git HEAD to the branch so a raw `git commit` advances it.
@@ -253,6 +265,7 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
           await exportAndVerify(ws.hubPath, ws.repoPath, ws.branch, undefined);
         },
         "discard",
+        opts.onLockWait,
       );
     },
   };

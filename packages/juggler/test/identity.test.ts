@@ -3,7 +3,7 @@ import { identifyLeader, LAUNCH_OPTIONS, launch, release, stopIdentified, stopMa
 
 const { PATH } = process.env;
 const NAME = "NIRVANA_EXECUTION_ID";
-const STAY = "console.log('ready'); setInterval(() => {}, 1000)";
+const STAY = "console.log('ready'); process.stdin.resume()";
 const started: Bun.Subprocess[] = [];
 
 afterEach(async () => {
@@ -14,7 +14,7 @@ afterEach(async () => {
 });
 
 async function stay(env: Readonly<Record<string, string>> = {}, code = STAY, ...args: readonly string[]) {
-  const child = Bun.spawn([process.execPath, "-e", code, ...args], { env: { PATH, ...env }, stdin: "ignore", stdout: "pipe" });
+  const child = Bun.spawn([process.execPath, "-e", code, ...args], { env: { PATH, ...env }, stdin: "pipe", stdout: "pipe" });
   started.push(child);
   await child.stdout.getReader().read();
   return child;

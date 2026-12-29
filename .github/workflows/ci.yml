@@ -34,5 +34,4 @@ jobs:
           git config --global user.email "ci@nirvana.invalid"
 
       - run: bun install --frozen-lockfile
-      - run: mise run check
-      - run: mise run test
+      - run: mise run verify

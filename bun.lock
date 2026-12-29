@@ -22,6 +22,13 @@
         "zod": "^4.0.0",
       },
     },
+    "packages/control-plane": {
+      "name": "@nirvana/control-plane",
+      "version": "0.0.0",
+      "dependencies": {
+        "@nirvana/wire": "workspace:*",
+      },
+    },
     "packages/juggler": {
       "name": "@nirvana/juggler",
       "version": "0.0.0",
@@ -30,14 +37,35 @@
         "ps-list": "^9.0.0",
       },
     },
+    "packages/local-execution": {
+      "name": "@nirvana/local-execution",
+      "version": "0.0.0",
+      "dependencies": {
+        "@nirvana/juggler": "workspace:*",
+        "@nirvana/wire": "workspace:*",
+        "@nirvana/worker": "workspace:*",
+      },
+    },
     "packages/nirvanad": {
       "name": "@nirvana/nirvanad",
       "version": "0.0.0",
       "bin": {
-        "nirvanad": "./bin/nirvanad",
+        "nirvanad": "./src/main.ts",
       },
       "dependencies": {
-        "@nirvana/wire": "workspace:*",
+        "@nirvana/control-plane": "workspace:*",
+        "@nirvana/runtime": "workspace:*",
+      },
+    },
+    "packages/runtime": {
+      "name": "@nirvana/runtime",
+      "version": "0.0.0",
+      "dependencies": {
+        "@nirvana/control-plane": "workspace:*",
+        "@nirvana/worker": "workspace:*",
+      },
+      "devDependencies": {
+        "@types/ws": "^8.18.2",
       },
     },
     "packages/wire": {
@@ -46,6 +74,13 @@
       "dependencies": {
         "json-rpc-2.0": "^1.8.1",
         "typebox": "^1.4.13",
+      },
+    },
+    "packages/worker": {
+      "name": "@nirvana/worker",
+      "version": "0.0.0",
+      "dependencies": {
+        "@nirvana/wire": "workspace:*",
       },
     },
     "packages/workspace": {
@@ -59,27 +94,22 @@
       "name": "@nirvana/workspaced",
       "version": "0.0.0",
       "bin": {
-        "workspaced": "./bin/workspaced",
+        "workspaced": "./src/main.ts",
       },
       "dependencies": {
-        "@nirvana/juggler": "workspace:*",
+        "@nirvana/local-execution": "workspace:*",
+        "@nirvana/runtime": "workspace:*",
         "@nirvana/wire": "workspace:*",
-      },
-      "devDependencies": {
-        "@types/ws": "^8.18.2",
+        "@nirvana/worker": "workspace:*",
       },
     },
     "verification": {
       "name": "@nirvana/verification",
       "version": "0.0.0",
       "dependencies": {
+        "@nirvana/control-plane": "workspace:*",
         "@nirvana/wire": "workspace:*",
-        "@openclaw/proc-safe": "^0.10.1",
-        "systeminformation": "^6.6.2",
-        "typebox": "^1.4.13",
-      },
-      "devDependencies": {
-        "@types/ws": "^8.18.2",
+        "@nirvana/worker": "workspace:*",
       },
     },
   },
@@ -174,13 +204,21 @@
 
     "@nirvana/agents": ["@nirvana/agents@workspace:packages/agents"],
 
+    "@nirvana/control-plane": ["@nirvana/control-plane@workspace:packages/control-plane"],
+
     "@nirvana/juggler": ["@nirvana/juggler@workspace:packages/juggler"],
 
+    "@nirvana/local-execution": ["@nirvana/local-execution@workspace:packages/local-execution"],
+
     "@nirvana/nirvanad": ["@nirvana/nirvanad@workspace:packages/nirvanad"],
+
+    "@nirvana/runtime": ["@nirvana/runtime@workspace:packages/runtime"],
 
     "@nirvana/verification": ["@nirvana/verification@workspace:verification"],
 
     "@nirvana/wire": ["@nirvana/wire@workspace:packages/wire"],
+
+    "@nirvana/worker": ["@nirvana/worker@workspace:packages/worker"],
 
     "@nirvana/workspace": ["@nirvana/workspace@workspace:packages/workspace"],
 
@@ -617,8 +655,6 @@
     "statuses": ["statuses@2.0.2", "", {}, "sha512-DvEy55V3DB7uknRo+4iOGT5fP1slR8wQohVdknigZPMpMstaKJQWhwiYBACJE3Ul2pTnATihhBYnRhZQHGBiRw=="],
 
     "strtok3": ["strtok3@10.11.0", "", { "dependencies": { "@tokenizer/token": "^1.0.0" } }, "sha512-ptaGBJqEqycXA16kl4C/uJMfGQS/zfg0mMOmkBUUS4yFf8R5m98aZNkvStLS1EhF/B2bEHFLnxFuZGPo7PRVZQ=="],
-
-    "systeminformation": ["systeminformation@6.6.2", "", { "os": "!aix", "bin": { "systeminformation": "dist/cli.js" } }, "sha512-17YiobT52FMk3dewmRCJGM3ZE9IG6QIArhkVo1tfKWo7Q5iqxOksMz8qyKKY3ec17/mUPwxEycdcKe/GiOpAIQ=="],
 
     "tinypool": ["tinypool@2.2.0", "", {}, "sha512-jBrmx4lYmaC9k/mgPbylxs7kBUxHtD8256up+HjLaDFfXScKJQyil+SWXSvhAtT7XHo+yTVlpB81PGmHP8oLSQ=="],
 

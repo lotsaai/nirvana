@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createWorktreeDriver, jjHubPath, run, runChecked, safeEnv } from "../src/index.ts";
+import { createWorktreeDriver, jjHubPath, run, runChecked, safeEnv, type WorktreeDriverOptions } from "../src/index.ts";
 import { brand, isolateHome } from "./helpers.ts";
 
 let tmp: string;
@@ -16,9 +16,9 @@ async function git(cwd: string, ...args: string[]) {
 }
 
 /** Every test gets its own driver root and job execution id, so tests never depend on each other or on order. */
-function fresh() {
+function fresh(options: Omit<WorktreeDriverOptions, "root"> = {}) {
   const id = `t${++counter}`;
-  return { id, driver: createWorktreeDriver({ root: join(tmp, "ws", id) }) };
+  return { id, driver: createWorktreeDriver({ root: join(tmp, "ws", id), ...options }) };
 }
 const create = (f: ReturnType<typeof fresh>) => f.driver.create({ executionId: brand(f.id), repoPath: repo, baseRef: "main" });
 
@@ -111,7 +111,8 @@ describe("create", () => {
   // git reads every worktrees/* admin dir during `worktree add`; a concurrent add has created its dir before it has
   // written commondir, and the reader dies with "failed to read .../commondir". The add must wait for it.
   test("an add waits while another add is mid-flight in the same repository", async () => {
-    const f = fresh();
+    const waiting = Promise.withResolvers<string>();
+    const f = fresh({ onLockWait: waiting.resolve });
     const admin = join(repo, ".git", "worktrees", `${f.id}-half`);
     const lock = `${jjHubPath(join(tmp, "ws", f.id), repo)}.worktrees.lock`;
     await mkdir(admin, { recursive: true });
@@ -128,7 +129,7 @@ describe("create", () => {
           (e: Error) => e.message,
         )
         .finally(() => void (settled = true));
-      await Bun.sleep(500);
+      expect(await Promise.race([waiting.promise, outcome])).toBe(lock);
       expect(settled).toBe(false);
       await rm(admin, { recursive: true, force: true });
       await rm(lock, { recursive: true, force: true });

@@ -7,6 +7,10 @@ The design is [docs/design/v0.md](docs/design/v0.md).
 
 | Package                                                | Contents                                                    |
 | ------------------------------------------------------ | ----------------------------------------------------------- |
+| `packages/control-plane`                               | All decisions of the control plane, as a library            |
+| `packages/worker`                                      | All decisions of a worker, as a library                     |
+| `packages/runtime`                                     | The environment, clock, server and sockets of a process     |
+| `packages/local-execution`                             | Agents, workspaces and files on the worker machine          |
 | `packages/nirvanad`                                    | The control plane, on Cloudflare: jobs, leases, checkpoints |
 | [`packages/workspaced`](packages/workspaced/README.md) | The daemon on each worker machine                           |
 | [`packages/agents`](packages/agents/README.md)         | The adapters for Claude Code and Pi                         |
@@ -51,7 +55,10 @@ Activate mise in your shell (`mise activate`) or prefix commands with `mise exec
 mise install              # bun, jj, hk, pkl, betterleaks, pinned in mise.toml and mise.lock
 bun install
 hk install --mise         # git hooks: fix on commit, check on push
-mise run check            # oxfmt, oxlint, tsc, betterleaks, pkl (hk check --all)
-mise run test             # package tests, including live tests when NIRVANA_INTEGRATION=1
-mise run test:integration # real Claude Code and Pi on OpenRouter (see packages/agents/README.md)
+mise run verify           # everything below except test:integration. It takes no filter
+mise run check            # oxfmt, oxlint, bun check, betterleaks, pkl (hk check --all)
+mise run test             # workflows, wire, libraries, real adapters and daemon smoke tests
+bun test verification     # deterministic workflows only
+mise run quint:tlc all    # the Quint models: typechecks, tests, and every state with TLC
+mise run test:integration # billed: real Claude Code and Pi on OpenRouter (see packages/agents/README.md)
 ```

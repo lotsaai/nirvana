@@ -3,17 +3,16 @@
   "version": "0.0.0",
   "private": true,
   "bin": {
-    "workspaced": "./bin/workspaced"
+    "workspaced": "./src/main.ts"
   },
   "type": "module",
   "scripts": {
-    "dev": "./bin/workspaced"
+    "dev": "./src/main.ts"
   },
   "dependencies": {
-    "@nirvana/juggler": "workspace:*",
-    "@nirvana/wire": "workspace:*"
-  },
-  "devDependencies": {
-    "@types/ws": "^8.18.2"
+    "@nirvana/local-execution": "workspace:*",
+    "@nirvana/runtime": "workspace:*",
+    "@nirvana/wire": "workspace:*",
+    "@nirvana/worker": "workspace:*"
   }
 }

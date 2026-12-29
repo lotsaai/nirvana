@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isRunning } from "@nirvana/juggler";
+import { holdCommand } from "../test/held-command.ts";
 import { createPiBashTool } from "./pi.ts";
 
 // The group-bound bash operations keep Pi's timeout and abort behaviour: they end the command's own tree, and never
@@ -16,12 +17,6 @@ const tmp = () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-shell-"));
   dirs.push(dir);
   return dir;
-};
-const until = async (fn: () => boolean) => {
-  for (const end = Date.now() + 10_000; !fn();) {
-    if (Date.now() > end) throw new Error("timed out");
-    await Bun.sleep(5);
-  }
 };
 const run = (cwd: string, command: string, timeout?: number, signal?: AbortSignal) =>
   createPiBashTool(cwd, {}).execute("c", { command, ...(timeout ? { timeout } : {}) } as never, signal, undefined, undefined as never);
@@ -40,26 +35,24 @@ test("output, exit codes and the allowlisted environment still work", async () =
 });
 
 test("a timeout kills the command's whole tree and reports it", async () => {
-  const cwd = tmp();
-  const pidFile = join(cwd, "pid");
-  await expect(run(cwd, `sleep 600 & echo $! > ${pidFile}; wait`, 1)).rejects.toThrow(/timed out after 1 seconds/u);
-  const pid = Number(readFileSync(pidFile, "utf8").trim());
-  await until(() => !isRunning(pid));
+  using held = holdCommand();
+  await expect(run(tmp(), `${held.command} & wait`, 1)).rejects.toThrow(/timed out after 1 seconds/u);
+  await held.started;
+  await held.ended;
 });
 
 test("an abort kills the command's whole tree and reports it; this process's group is untouched", async () => {
-  const cwd = tmp();
-  const pidFile = join(cwd, "pid");
+  using held = holdCommand();
   const ac = new AbortController();
-  const p = run(cwd, `sleep 600 & echo $! > ${pidFile}; wait`, undefined, ac.signal);
+  const p = run(tmp(), `${held.command} & wait`, undefined, ac.signal);
   const outcome = p.then(
     () => new Error("resolved"),
     (e: Error) => e,
   );
-  await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "");
+  await held.started;
   ac.abort();
   expect((await outcome).message).toMatch(/Command aborted/u);
-  await until(() => !isRunning(Number(readFileSync(pidFile, "utf8").trim())));
+  await held.ended;
   expect(isRunning(process.pid)).toBe(true);
 });
 

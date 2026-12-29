@@ -3,13 +3,14 @@
   "version": "0.0.0",
   "private": true,
   "bin": {
-    "nirvanad": "./bin/nirvanad"
+    "nirvanad": "./src/main.ts"
   },
   "type": "module",
   "scripts": {
-    "dev": "./bin/nirvanad"
+    "dev": "./src/main.ts"
   },
   "dependencies": {
-    "@nirvana/wire": "workspace:*"
+    "@nirvana/control-plane": "workspace:*",
+    "@nirvana/runtime": "workspace:*"
   }
 }

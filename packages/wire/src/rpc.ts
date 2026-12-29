@@ -163,6 +163,8 @@ class WrongResult extends WireViolation {}
 export function createWireServer<M extends MethodName, Context>(
   handlers: Handlers<M, Context>,
   forbidden: readonly MethodName[] = [],
+  /** Told of what a handler throws beside a refusal, which its caller does not learn. */
+  onFailure: (error: Error) => void = (error) => console.warn("A handler failed:", error),
 ): WireServer<Context> {
   const server = new JSONRPCServer<Context>({ errorListener: () => {} });
   server.handleMethodNotFound = ({ id = null }) => {
@@ -171,7 +173,7 @@ export function createWireServer<M extends MethodName, Context>(
   };
   server.mapErrorToJSONRPCErrorResponse = (id, error) => {
     if (error instanceof WrongResult) throw error;
-    if (!(error instanceof RefusalError)) console.warn("A handler failed:", error);
+    if (!(error instanceof RefusalError)) onFailure(error instanceof Error ? error : new Error(String(error)));
     const { code, message, data } = (error instanceof RefusalError ? error : refuse(-32603)).refusal;
     return createJSONRPCErrorResponse(id, code, message, data);
   };

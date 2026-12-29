@@ -6,6 +6,7 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { runChecked, type Workspace } from "@nirvana/workspace";
 import { createPiAdapter, readPiTranscript, type PiAdapterOptions } from "./pi.ts";
 import type { AgentEvent, AgentSessionId } from "./types.ts";
+import { holdCommand } from "../test/held-command.ts";
 import { brand } from "../test/helpers.ts";
 import * as pi from "../test/integration/pi.ts";
 import { makeSandbox } from "../test/integration/helpers.ts";
@@ -126,11 +127,14 @@ test("a run gives the session, the tool call and its result, the usage and last 
 
 test("a tool that prints is told from one that is silent", async () => {
   const t = await setup();
+  using held = holdCommand();
   t.core.setResponses([
-    fauxAssistantMessage([fauxToolCall("bash", { command: "echo a; sleep 0.3; echo b" }, { id: "c1" })]),
+    fauxAssistantMessage([fauxToolCall("bash", { command: `echo a; ${held.command}; echo b` }, { id: "c1" })]),
     fauxAssistantMessage("ok"),
   ]);
-  const events = await collect(t.adapter().start({ prompt: "x" }, t.ws));
+  const events = await collect(t.adapter().start({ prompt: "x" }, t.ws), (e) => {
+    if (e.type === "status" && e.status === "tool_output") void held.started.then(held.release);
+  });
   expect(events).toContainEqual({ type: "status", status: "tool_output", callId: brand("c1") });
 });
 
@@ -349,11 +353,12 @@ test("a question in a batch with another tool ends the run after both", async ()
 test("steer reaches a running session, and before a resume it is the message to continue with", async () => {
   const t = await setup();
   const seen: string[] = [];
-  t.core.setResponses([fauxAssistantMessage([fauxToolCall("bash", { command: "sleep 0.5" })]), capture("ok", seen)]);
+  using held = holdCommand();
+  t.core.setResponses([fauxAssistantMessage([fauxToolCall("bash", { command: held.command })]), capture("ok", seen)]);
   const adapter = t.adapter();
   let steered = Promise.resolve();
   const events = await collect(adapter.start({ prompt: "x" }, t.ws), (e) => {
-    if (e.type === "tool_call") steered = adapter.steer("use tabs");
+    if (e.type === "tool_call") steered = Promise.all([adapter.steer("use tabs"), held.started]).then(held.release);
   });
   await steered;
   expect(seen[0]).toContain("use tabs");
@@ -382,11 +387,12 @@ test("fork copies the history into a new session", async () => {
 
 test("abort ends a run with a hanging tool, and one that has not started", async () => {
   const t = await setup();
-  t.core.setResponses([fauxAssistantMessage([fauxToolCall("bash", { command: "sleep 30" })])]);
+  using held = holdCommand();
+  t.core.setResponses([fauxAssistantMessage([fauxToolCall("bash", { command: held.command })])]);
   const adapter = t.adapter();
-  const events = await collect(adapter.start({ prompt: "x" }, t.ws), (e) => {
-    if (e.type === "tool_call") setTimeout(() => void adapter.abort(), 200);
-  });
+  const aborted = held.started.then(() => adapter.abort());
+  const events = await collect(adapter.start({ prompt: "x" }, t.ws));
+  await aborted;
   expect(events.at(-1)).toMatchObject({ type: "result", outcome: "aborted" });
   const early = t.adapter();
   const run = early.start({ prompt: "x" }, t.ws);
@@ -403,19 +409,23 @@ test("abort while the sign-in hangs runs no model request", async () => {
       return fauxAssistantMessage("x");
     },
   ]);
-  let release = () => {};
-  const gate = new Promise<void>((resolve) => (release = resolve));
+  const [signingIn, gate] = [Promise.withResolvers<null>(), Promise.withResolvers<null>()];
   t.modelRuntime.hasConfiguredAuth = () => false;
   t.modelRuntime.checkAuth = async () => {
-    await gate;
+    signingIn.resolve(null);
+    await gate.promise;
     return { type: "api_key" };
   };
   const adapter = t.adapter();
-  const events = await collect(adapter.start({ prompt: "x" }, t.ws), () => void adapter.abort());
+  const aborted = signingIn.promise.then(() => adapter.abort());
+  const events = await collect(adapter.start({ prompt: "x" }, t.ws));
+  await aborted;
   expect(events.at(-1)).toMatchObject({ outcome: "aborted" });
-  release();
-  await Bun.sleep(100);
-  expect(calls).toBe(0);
+  gate.resolve(null);
+  // A request of the aborted run would come before that of the next one, and take its answer.
+  const next = await collect(t.adapter().start({ prompt: "y" }, t.workspace("e2")));
+  expect(next.at(-1)).toMatchObject({ outcome: "completed", summary: "x" });
+  expect(calls).toBe(1);
 }, 15_000);
 
 test("a tool call in a message that failed is not reported: Pi never runs it", async () => {

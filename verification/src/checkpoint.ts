@@ -66,7 +66,7 @@ export async function packCheckpoint({ transcript, base, ...outcome }: Checkpoin
     if (bundle.bytes.length === 0) throw new Error("a bundle without bytes is an empty one");
     entries.set(BUNDLE, bundle.bytes);
   }
-  return Bun.zstdCompress(await new Bun.Archive(Object.fromEntries(entries)).bytes());
+  return Bun.zstdCompressSync(await new Bun.Archive(Object.fromEntries(entries)).bytes());
 }
 
 export async function unpackCheckpoint(archive: Uint8Array): Promise<Checkpoint> {

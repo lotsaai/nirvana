@@ -45,6 +45,10 @@ let interruptCall: string | undefined;
 for await (const event of events) {
   if ("sessionId" in input && event.type === "status" && event.status === "session_started") strictEqual(event.sessionId, input.sessionId);
   if (event.type === "question") await rejects(agent.answer(event.questionId, "late"));
+  if (!interrupted && probe.onToolCall && event.type === "tool_call") {
+    await agent.steer(probe.onToolCall.steer);
+    interrupted = true;
+  }
   console.log(JSON.stringify(event));
   if (interrupted) continue;
   if (
@@ -62,10 +66,6 @@ for await (const event of events) {
   ) {
     interrupted = true;
     await agent.abort();
-  }
-  if (probe.onToolCall && event.type === "tool_call") {
-    interrupted = true;
-    await agent.steer(probe.onToolCall.steer);
   }
 }
 if (probe.interrupt === "before-start") {

@@ -2,6 +2,8 @@
 
 #MISE description="Typecheck all Quint specs and run all deterministic Quint test suites"
 #MISE dir="{{config_root}}"
+# TLC takes many cores and has a time limit, so the models wait for everything else that the same run includes.
+#MISE wait_for=["check", "test"]
 
 set -euo pipefail
 

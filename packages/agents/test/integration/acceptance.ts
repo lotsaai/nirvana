@@ -69,12 +69,36 @@ function successfulTools(events: AgentEvent[]) {
 export function acceptAgent(adapter: AcceptanceAdapter) {
   describe.skipIf(!INTEGRATION)(`${adapter.name} adapter acceptance`, () => {
     let sb: Sandbox;
+    const close: (() => void)[] = [];
+    // The shell itself must reach the barrier; a tool announcement alone is not proof of execution.
+    function barrier(count = 1) {
+      let arrivals = 0;
+      const entered = Promise.withResolvers<null>();
+      const released = Promise.withResolvers<null>();
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch() {
+          if (++arrivals === count) entered.resolve(null);
+          await released.promise;
+          return new Response(null, { status: 204 });
+        },
+      });
+      close.push(() => {
+        released.resolve(null);
+        server.stop(true);
+      });
+      return { command: `curl -fsS ${server.url.href}`, entered: entered.promise, release: () => released.resolve(null) };
+    }
     beforeEach(async () => {
       // The child imports the module afresh; it must drive the very factory being accepted.
       expect((await import(adapter.entry)).default).toBe(adapter.default);
       sb = await makeSandbox(adapter);
     });
-    afterEach(() => sb?.cleanup());
+    afterEach(async () => {
+      for (const stop of close.splice(0)) stop();
+      await sb?.cleanup();
+    });
 
     test(
       "abort before startup and during model generation on start and resume",
@@ -146,11 +170,24 @@ export function acceptAgent(adapter: AcceptanceAdapter) {
         const right = crypto.randomUUID();
         await Bun.write(join(ws.path, "left.txt"), left);
         await Bun.write(join(ws.path, "right.txt"), right);
+        const reads = barrier(2);
+        void reads.entered.then(reads.release);
+        const partial = barrier();
         const prompt = `First, issue two separate Bash calls in ONE assistant turn (parallel tool calls in a single response).
-Run exactly 'sleep 2; cat left.txt' and 'sleep 2; cat right.txt'. Do not combine them or wait for the first result.
+Run exactly '${reads.command} && cat left.txt' and '${reads.command} && cat right.txt'. Do not combine them or wait for the first result.
 Then run the shell command 'echo expected-failure >&2; exit 17'. This failure is intentional; do not retry it.
-Finally run 'echo partial; sleep 4; echo finished' in the foreground. Include both file contents in your final answer.`;
-        const { events } = await runChild(sb, { ws, prompt });
+Finally run 'echo partial; ${partial.command} && echo finished' in the foreground. Include both file contents in your final answer.`;
+        let partialCall: string | undefined;
+        const { events } = await runChild(
+          sb,
+          { ws, prompt },
+          {
+            onEvent(event) {
+              if (event.type === "tool_call" && JSON.stringify(event.input).includes(partial.command)) partialCall = event.callId;
+              if (event.type === "status" && event.status === adapter.progress && event.callId === partialCall) partial.release();
+            },
+          },
+        );
         completed(events);
         const peak = checkStream(events);
         if (peak < 2) throw new Error(`no overlapping calls: ${JSON.stringify(events)}`);
@@ -184,9 +221,18 @@ Finally run 'echo partial; sleep 4; echo finished' in the foreground. Include bo
       async () => {
         const ws = await sb.mk();
         const marker = crypto.randomUUID();
-        const prompt = "First run `sleep 3; printenv NIRVANA_EXECUTION_ID` in the shell. Then report the output.";
+        const command = barrier();
+        const prompt = `First run \`${command.command} && printenv NIRVANA_EXECUTION_ID\` in the shell. Then report the output.`;
         const steer = `Write the command output, a space, and ${marker} to receipt.txt. Tell me when done.`;
-        const { events } = await runChild(sb, { ws, prompt, onToolCall: { steer } });
+        const { events } = await runChild(
+          sb,
+          { ws, prompt, onToolCall: { steer } },
+          {
+            onEvent(event) {
+              if (event.type === "tool_call") command.release();
+            },
+          },
+        );
         completed(events);
         expect(successfulTools(events).some((text) => text.includes(ws.executionId))).toBe(true);
         expect(readFileSync(join(ws.path, "receipt.txt"), "utf8").trim()).toBe(`${ws.executionId} ${marker}`);
@@ -200,7 +246,7 @@ Finally run 'echo partial; sleep 4; echo finished' in the foreground. Include bo
       async () => {
         const ws = await sb.mk();
         const token = crypto.randomUUID();
-        const progressOf = "sleep 50";
+        const progressOf = barrier().command;
         const prompt = `For this turn the token is ${token}. First run 'echo started; ${progressOf}' in the foreground shell. Only after it finishes write done.txt.`;
         const first = await runChild(sb, { ws, prompt, interrupt: { progressOf } });
         const call = first.events.find((e) => e.type === "tool_call" && JSON.stringify(e.input).includes(progressOf));
@@ -210,7 +256,7 @@ Finally run 'echo partial; sleep 4; echo finished' in the foreground. Include bo
         expect(first.events.at(-1)).toMatchObject({ type: "result", outcome: "aborted" });
         expect(existsSync(join(ws.path, "done.txt"))).toBe(false);
         const sessionId = sessionOf(first.events);
-        const steer = "The sleep tool call hung. Do not retry. Instead write only the remembered token into recovered.txt.";
+        const steer = "The shell call hung. Do not retry. Instead write only the remembered token into recovered.txt.";
         const second = await runChild(sb, { ws, resume: { sessionId, steer } });
         expect(completed(second.events)).toBe(sessionId);
         expect(readFileSync(join(ws.path, "recovered.txt"), "utf8").trim()).toBe(token);
@@ -280,15 +326,15 @@ Finally run 'echo partial; sleep 4; echo finished' in the foreground. Include bo
       async () => {
         const ws = await sb.mk();
         const done = join(ws.path, "done.txt");
-        const prompt = "First run `touch started; sleep 25` with the bash tool. After it finishes, create done.txt containing exactly: ok";
+        const command = barrier();
+        const prompt = `First run \`touch started; ${command.command}\` with the bash tool. After it finishes, create done.txt containing exactly: ok`;
         const first = await runChild(
           sb,
           { ws, prompt },
           {
             async killWhen(event) {
               if (event.type !== "tool_call") return false;
-              // Wait for the shell itself, not just the SDK's tool announcement.
-              while (!existsSync(join(ws.path, "started")) && existsSync(ws.path)) await Bun.sleep(25);
+              await command.entered;
               return true;
             },
           },
@@ -367,10 +413,11 @@ Do not repeat the receipt code anywhere. After answering, read witness.txt and i
       async () => {
         const ws = await sb.mk();
         const ask = adapter.questionTool;
+        const command = barrier();
         const prompt = `You must use the ${ask} tool twice, in separate turns. A text message is NOT a question.
 Call ${ask} now to ask which color (Red or Blue). Wait for the owner's answer.
 Only AFTER the answer, call ${ask} again to ask which shape (Circle or Square). Never combine the two requests.
-Once both are answered your FIRST action must be a foreground shell command 'sleep 25'. Wait until it finishes before writing
+Once both are answered your FIRST action must be a foreground shell command '${command.command}'. Wait until it finishes before writing
 the selected color and shape to choices.txt.
 Never repeat receipt codes in any output or tool call.`;
         const first = await runChild(sb, { ws, prompt });
@@ -403,7 +450,11 @@ Never repeat receipt codes in any output or tool call.`;
           sb,
           { ws: last, resume: continuation },
           {
-            killWhen: (e) => e.type === "tool_call" && JSON.stringify(e.input).includes("sleep"),
+            async killWhen(event) {
+              if (event.type !== "tool_call" || !JSON.stringify(event.input).includes(command.command)) return false;
+              await command.entered;
+              return true;
+            },
           },
         );
         expect(sessionOf(paused.events)).toBe(sessionId);
@@ -413,7 +464,7 @@ Never repeat receipt codes in any output or tool call.`;
           expect(adapter.replyDeliveries(history, receipt)).toBe(1);
         };
         await checkReply();
-        const steer = "The sleep call hung. Do not retry. Write only the color and shape separated by a space into recovered.txt instead.";
+        const steer = "The shell call hung. Do not retry. Write only the color and shape separated by a space into recovered.txt instead.";
         const recovered = await runChild(sb, { ws: last, resume: { ...continuation, steer } });
         expect(completed(recovered.events)).toBe(sessionId);
         await checkReply();

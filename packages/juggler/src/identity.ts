@@ -11,7 +11,6 @@ export interface ProcessIdentity {
   readonly startSinceBoot: number | null;
 }
 
-const POLL_MS = 20;
 /** For a clock that was set in between. */
 const CLOCK_TOLERANCE = 60_000_000;
 
@@ -27,6 +26,25 @@ function observe(pid: number): Observed | null {
 }
 
 export const isRunning = (pid: number): boolean => observe(pid) !== null;
+
+/** A restarted worker has no child handle. Wait for the OS to report exit, not for a polling interval. */
+export async function waitForExit(pid: number, signal?: AbortSignal): Promise<void> {
+  if (!isRunning(pid) || signal?.aborted) return;
+  const command =
+    process.platform === "win32"
+      ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `Wait-Process -Id ${pid}`]
+      : process.platform === "darwin"
+        ? [
+            "python3",
+            "-c",
+            "import select,sys; q=select.kqueue(); q.control([select.kevent(int(sys.argv[1]),filter=select.KQ_FILTER_PROC,flags=select.KQ_EV_ADD,fflags=select.KQ_NOTE_EXIT)],1)",
+            String(pid),
+          ]
+        : ["pidwait", "-F", "-"];
+  const waiter = Bun.spawn(command, { stdin: new Blob([`${pid}\n`]), stdout: "ignore", stderr: "pipe", signal });
+  const [code, error] = await Promise.all([waiter.exited, new Response(waiter.stderr).text()]);
+  if (!signal?.aborted && isRunning(pid)) throw new Error(`waiting for pid ${pid} failed (${code}): ${error.trim()}`);
+}
 
 /** What a child that leads its group is known by after a restart. Null when it has ended. */
 export function identifyLeader(pid: number): ProcessIdentity | null {
@@ -47,10 +65,8 @@ export function signalProcess(pid: number, signal: "SIGTERM" | "SIGKILL"): void 
 
 /** Stops a recorded process, and returns when it has ended. Another one that has its id now is left alone. */
 export async function stopIdentified(identity: ProcessIdentity): Promise<void> {
-  for (let isAsked = false; ; isAsked = true) {
-    const found = observe(identity.pid);
-    if (!found || !isSame(identity, found)) return;
-    if (!isAsked) signalProcess(identity.pid, "SIGTERM");
-    await Bun.sleep(POLL_MS);
-  }
+  const found = observe(identity.pid);
+  if (!found || !isSame(identity, found)) return;
+  signalProcess(identity.pid, "SIGTERM");
+  await waitForExit(identity.pid);
 }

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm, stat, watch, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   createJjDriver,
@@ -182,12 +182,18 @@ describe.skipIf(!!unsupported)("jj driver: hub initialization is serialized (tri
     let inits = 0;
     let active = 0;
     let maxActive = 0;
+    let waiting = 0;
+    const everyone = Promise.withResolvers<null>();
     const f = fresh({
       beforeHubInit: async () => {
         inits++;
         maxActive = Math.max(maxActive, ++active);
-        await Bun.sleep(100); // widen the window a racing creator would need
+        if (inits > 1) everyone.resolve(null); // it should have waited
+        await everyone.promise;
         active--;
+      },
+      onLockWait: (lock) => {
+        if (lock === `${jjHubPath(f.root, mirror)}.lock` && ++waiting === 5) everyone.resolve(null);
       },
     });
     const results = await Promise.all([1, 2, 3, 4, 5, 6].map((n) => f.create(`${f.id}-${n}`)));
@@ -201,7 +207,8 @@ describe.skipIf(!!unsupported)("jj driver: hub initialization is serialized (tri
   });
 
   test("a held lock file blocks hub initialization until released (cross-process half)", async () => {
-    const probeDriver = fresh();
+    const waiting = Promise.withResolvers<string>();
+    const probeDriver = fresh({ onLockWait: waiting.resolve });
     // Learn where this root's hub lives, then put the situation back: hub absent, its lock held by "another process".
     const first = await probeDriver.create();
     const hub = first.hubPath;
@@ -213,7 +220,7 @@ describe.skipIf(!!unsupported)("jj driver: hub initialization is serialized (tri
       done = true;
       return w;
     });
-    await Bun.sleep(400);
+    expect(await Promise.race([waiting.promise, pending])).toBe(`${hub}.lock`);
     expect(done).toBe(false); // still waiting on the lock
     expect(existsSync(hub)).toBe(false);
     await rm(`${hub}.lock`, { recursive: true });
@@ -234,7 +241,8 @@ describe.skipIf(!!unsupported)("jj driver: hub initialization is serialized (tri
   // git reads every worktrees/* admin dir of the mirror during `worktree add`; a concurrent add has created its dir before
   // it has written commondir, and the reader dies with "failed to read .../commondir". The add must wait for it.
   test("a workspace add waits while another add is mid-flight in the same mirror", async () => {
-    const f = fresh();
+    const waiting = Promise.withResolvers<string>();
+    const f = fresh({ onLockWait: waiting.resolve });
     await f.create(`${f.id}-a`); // the hub exists now, so only the worktree add is left to serialize
     const admin = join(mirror, "worktrees", `${f.id}-half`);
     const lock = `${jjHubPath(f.root, mirror)}.worktrees.lock`;
@@ -253,8 +261,8 @@ describe.skipIf(!!unsupported)("jj driver: hub initialization is serialized (tri
           (e: Error) => e.message,
         )
         .finally(() => void (settled = true));
-      await Bun.sleep(500);
-      expect(settled).toBe(false); // waiting for the lock, not racing the half-written admin dir
+      expect(await Promise.race([waiting.promise, outcome])).toBe(lock); // waiting for the lock, not racing the half-written admin dir
+      expect(settled).toBe(false);
       await rm(admin, { recursive: true, force: true }); // the other add finishes...
       await rm(lock, { recursive: true, force: true }); // ...and releases
       expect(await outcome).toBe("created");
@@ -526,25 +534,40 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     expect(await ref(mirror, `refs/heads/keeper-${f.id}`)).toBe(moved);
   });
 
-  // The child holds the hub lock for 1.5s on purpose (~1.8s locally); explicit timeout for slower runners.
   test("fix 5: a hub lock held by a live initializer is not reclaimed as stale", async () => {
     const f = fresh({ lockStaleMs: 300 });
     const script = join(import.meta.dir, "fixtures", "create-one.ts");
-    // Child holds the lock for 1.5s (5x the stale threshold) while initializing.
-    const child = run([process.execPath, script, f.root, mirror, `${f.id}-c`, "300", "1500"], home.dir);
-    const lockDir = () =>
-      readdir(join(f.root, ".hub")).then(
-        (e) => e.some((n) => n.endsWith(".lock")),
-        () => false,
-      );
-    while (!(await lockDir())) await Bun.sleep(10);
+    const holding = Promise.withResolvers<null>();
+    const child = Bun.spawn([process.execPath, script, f.root, mirror, `${f.id}-c`, "300"], {
+      cwd: home.dir,
+      env: safeEnv(),
+      stdout: "pipe",
+      ipc: () => holding.resolve(null),
+    });
+    await holding.promise;
+    const lock = `${jjHubPath(f.root, mirror)}.lock`;
     let inits = 0;
-    const mine = createJjDriver({ root: f.root, lockStaleMs: 300, beforeHubInit: () => void inits++ });
-    const ws = (await mine.create({ executionId: brand(`${f.id}-m`), repoPath: mirror, baseRef: "main" })) as JjWorkspace;
-    const c = await child;
-    expect(c.code).toBe(0);
+    const waiting = Promise.withResolvers<string>();
+    const mine = createJjDriver({
+      root: f.root,
+      lockStaleMs: 300,
+      beforeHubInit: () => void inits++,
+      onLockWait: waiting.resolve,
+    });
+    const pending = mine.create({ executionId: brand(`${f.id}-m`), repoPath: mirror, baseRef: "main" });
+    expect(await waiting.promise).toBe(lock);
+    const { mtimeMs: heldSince } = await stat(lock);
+    // The child keeps the lock fresh for five times as long as one may stay untouched. Each touch is an event.
+    for await (const _ of watch(join(f.root, ".hub"))) {
+      const refreshed = await stat(lock).catch(() => null);
+      if (!refreshed || refreshed.mtimeMs - heldSince >= 1500) break;
+    }
+    child.send("go");
+    const ws = (await pending) as JjWorkspace;
+    const stdout = await new Response(child.stdout).text();
+    expect(await child.exited).toBe(0);
     expect(inits).toBe(0); // the child's init was respected; we never initialized a second hub
-    expect(ws.hubPath).toBe(JSON.parse(c.stdout).hubPath);
+    expect(ws.hubPath).toBe(JSON.parse(stdout).hubPath);
   }, 30_000);
 
   /** Block the export, let checkpoint fail, then move the git branch with plain git: the bookmark gets two targets. */

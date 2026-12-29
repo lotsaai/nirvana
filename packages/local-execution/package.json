@@ -1,0 +1,14 @@
+{
+  "name": "@nirvana/local-execution",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@nirvana/juggler": "workspace:*",
+    "@nirvana/wire": "workspace:*",
+    "@nirvana/worker": "workspace:*"
+  }
+}

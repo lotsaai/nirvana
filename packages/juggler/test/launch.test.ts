@@ -3,17 +3,16 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LAUNCH_OPTIONS, launch, release } from "../src/index.ts";
+import { isRunning, LAUNCH_OPTIONS, launch, release, waitForExit } from "../src/index.ts";
 
 const { PATH } = process.env;
-/** Leaves a process in a session of its own, and one that has also lost its parent. */
+/** Leaves a process in a session of its own, and one that has also lost its parent. Writes down both when they run. */
 const SCATTER = `
-  const quiet = { stdio: ["ignore", "ignore", "ignore"] };
-  const stay = "require('fs').appendFileSync('pids', process.pid + '\\\\n'); setInterval(() => {}, 1000)";
-  Bun.spawn([process.execPath, "-e", stay], { ...quiet, detached: true });
-  const orphan = "Bun.spawn([process.execPath, '-e', " + JSON.stringify(stay) + "], { stdio: ['ignore', 'ignore', 'ignore'], detached: true }).unref()";
-  Bun.spawn([process.execPath, "-e", orphan], quiet);
-  while (!(await Bun.file("pids").exists()) || (await Bun.file("pids").text()).split("\\n").length < 3) await Bun.sleep(5);
+  const stay = "console.log(process.pid); require('node:fs').watch('.', () => {})";
+  const one = Bun.spawn([process.execPath, "-e", stay], { stdio: ["ignore", "pipe", "inherit"], detached: true });
+  const orphan = "Bun.spawn([process.execPath, '-e', " + JSON.stringify(stay) + "], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).unref()";
+  const two = Bun.spawn([process.execPath, "-e", orphan], { stdio: ["ignore", "pipe", "inherit"] });
+  for (const { stdout } of [one, two]) require("fs").appendFileSync("pids", (await stdout.getReader().read()).value);
 `;
 const dirs: string[] = [];
 
@@ -34,15 +33,6 @@ function start(cwd: string, command: readonly string[], env: Readonly<Record<str
   return child;
 }
 
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function scattered(cwd: string): Promise<number[]> {
   const pids = (await readFile(join(cwd, "pids"), "utf8")).trim().split("\n").map(Number);
   expect(pids).toHaveLength(2);
@@ -56,7 +46,7 @@ test.each([
   const cwd = await scratch();
   const child = start(cwd, [process.execPath, "-e", `${SCATTER} ${ending}`]);
   expect(await child.exited).toBe(code);
-  expect((await scattered(cwd)).filter(isAlive)).toEqual([]);
+  expect((await scattered(cwd)).filter(isRunning)).toEqual([]);
 });
 
 test.each([
@@ -64,32 +54,32 @@ test.each([
   ["ignores", "process.on('SIGTERM', () => {});", "ready\n"],
 ])("nothing is left after a stop that the program %s", async (_, handler, output) => {
   const cwd = await scratch();
-  const child = start(cwd, [process.execPath, "-e", `${handler} ${SCATTER} console.log('ready'); setInterval(() => {}, 1000)`]);
+  const child = start(cwd, [process.execPath, "-e", `${handler} ${SCATTER} console.log('ready'); process.stdin.resume()`]);
   const reader = child.stdout.getReader();
   const decoder = new TextDecoder();
   let text = "";
   while (!text.includes("ready\n")) text += decoder.decode((await reader.read()).value);
   const pids = await scattered(cwd);
-  expect(pids.every(isAlive)).toBe(true);
+  expect(pids.every(isRunning)).toBe(true);
   child.kill();
   await child.exited;
-  expect(pids.filter(isAlive)).toEqual([]);
+  expect(pids.filter(isRunning)).toEqual([]);
   for (let read = await reader.read(); !read.done; read = await reader.read()) text += decoder.decode(read.value);
   expect(text).toBe(output);
 });
 
 async function killDaemon(): Promise<number[]> {
   const cwd = await scratch();
-  const program = [process.execPath, "-e", `${SCATTER} console.log(process.pid); setInterval(() => {}, 1000)`];
+  const program = [process.execPath, "-e", `${SCATTER} console.log(process.pid); require("node:fs").watch(".", () => {})`];
   const command = [process.execPath, join(import.meta.dir, "fixtures/launching-daemon.ts"), ...program];
-  const daemon = Bun.spawn(command, { cwd, env: { PATH }, stdout: "pipe" });
+  const daemon = Bun.spawn(command, { cwd, env: { PATH }, stdout: "pipe", stderr: "inherit" });
   const { value } = await daemon.stdout.getReader().read();
   const pids = [Number(new TextDecoder().decode(value)), ...(await scattered(cwd))];
-  expect(pids.every(isAlive)).toBe(true);
+  expect(pids.every(isRunning)).toBe(true);
   daemon.kill("SIGKILL");
-  const deadline = Date.now() + 2000;
-  while (pids.some(isAlive) && Date.now() < deadline) await Bun.sleep(5);
-  return pids.filter(isAlive);
+  const deadline = AbortSignal.timeout(2000);
+  await Promise.all([daemon.exited, ...pids.map((pid) => waitForExit(pid, deadline))]);
+  return pids.filter(isRunning);
 }
 
 // Without the guard, about one kill in sixteen left something.

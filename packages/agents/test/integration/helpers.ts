@@ -2,14 +2,15 @@
  * Shared helpers for the opt-in real-model integration tests (not a test file: bun only collects *.test.ts).
  * Opt in with NIRVANA_INTEGRATION=1; see packages/agents/README.md.
  */
+import { watch } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { descendantsOf, findMarked, isRunning, signalProcess } from "@nirvana/juggler";
+import { descendantsOf, findMarked, isRunning, signalProcess, waitForExit } from "@nirvana/juggler";
 import { createWorkspaceDriver, runChecked, safeEnv, type Workspace } from "@nirvana/workspace";
 import type { AcceptanceAdapter, ChildSpec } from "./adapter.ts";
 import type { Probe } from "./child.ts";
 import { brand } from "../helpers.ts";
-import type { AgentEvent } from "../../src/index.ts";
+import type { AgentEvent, AgentSessionId } from "../../src/index.ts";
 
 export const INTEGRATION = process.env.NIRVANA_INTEGRATION === "1";
 /** Whole case, including multiple sessions. Each child also has a progress deadline. */
@@ -109,18 +110,19 @@ export async function makeSandbox(adapter: AcceptanceAdapter): Promise<Sandbox> 
 
 /** Kills the processes of these executions, and the known ones, until none is left: a tool could still write. */
 async function endProcesses(executions: readonly string[], known: ReadonlySet<number>) {
-  const deadline = Date.now() + 5000;
+  const deadline = AbortSignal.timeout(5000);
   for (;;) {
     const marked = await Promise.all(executions.map((id) => findMarked("NIRVANA_EXECUTION_ID", id)));
     const left = new Set([...marked.flat(), ...[...known].filter(isRunning)]);
     if (left.size === 0) return;
-    if (Date.now() > deadline) throw new Error(`agent processes survived: ${[...left].join(", ")}`);
+    if (deadline.aborted) throw new Error(`agent processes survived: ${[...left].join(", ")}`);
     for (const pid of left) signalProcess(pid, "SIGKILL");
-    await Bun.sleep(20);
+    await Promise.all([...left].map((pid) => waitForExit(pid, deadline)));
   }
 }
 
 type RunOptions = {
+  onEvent?: (event: AgentEvent) => void;
   killWhen?: (event: AgentEvent) => boolean | Promise<boolean>;
   firstRequestIncludes?: string[];
   fault?: "reject" | "overload" | "malformed" | "abort" | "crash";
@@ -160,13 +162,23 @@ export async function runChild(sandbox: Sandbox, args: RunCase, opts: RunOptions
         requests.push(body.tools.map((t) => t.name ?? t.function?.name ?? ""));
         if (fault === "crash") {
           // Session announcement can precede the CLI flushing its prompt. Hold the first response until resumable.
-          while (proc.exitCode === null && proc.signalCode === null) {
-            const start = events.find((e) => e.type === "status" && e.status === "session_started");
-            if (start?.type === "status" && start.status === "session_started" && (await adapter.isSessionStored(start.sessionId, args.ws)))
-              break;
-            await Bun.sleep(20);
+          const start = await Promise.race([session.promise, proc.exited.then(() => null)]);
+          if (start === null) return new Response(null, { status: 503 });
+          let changed = Promise.withResolvers<null>();
+          const watcher = watch(join(sandbox.root, "home"), { recursive: true }, () => changed.resolve(null));
+          watcher.on("error", (error) => changed.reject(error));
+          try {
+            while (proc.exitCode === null && proc.signalCode === null) {
+              if (await adapter.isSessionStored(start, args.ws)) {
+                await crash();
+                break;
+              }
+              await Promise.race([changed.promise, proc.exited]);
+              changed = Promise.withResolvers<null>();
+            }
+          } finally {
+            watcher.close();
           }
-          await crash();
           return new Response(null, { status: 503 });
         }
         if (fault === "abort") {
@@ -215,6 +227,7 @@ export async function runChild(sandbox: Sandbox, args: RunCase, opts: RunOptions
   });
   sandbox.track(proc);
   const events: AgentEvent[] = [];
+  const session = Promise.withResolvers<AgentSessionId>();
   const label = `${adapter.name} ${spec.role} ${"resume" in args ? "resume" : "start"}`;
   let progress = "startup";
   const { promise: stalled, reject } = Promise.withResolvers<never>();
@@ -231,6 +244,8 @@ export async function runChild(sandbox: Sandbox, args: RunCase, opts: RunOptions
       for (const line of lines) {
         const event: AgentEvent = JSON.parse(line);
         events.push(event);
+        if (event.type === "status" && event.status === "session_started") session.resolve(event.sessionId);
+        opts.onEvent?.(event);
         if (event.type === "status" && event.status === "retrying" && fault !== "overload" && fault !== "malformed") {
           throw new Error(`${label}: provider retry ${event.attempt}: ${event.message}`);
         }

@@ -502,7 +502,15 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
       if (phase === "ended") return;
       isAborted = true;
       // Lets Pi stop its tools, but does not wait for a sign-in that hangs.
-      if (session) await Promise.race([session.abort().catch(() => {}), Bun.sleep(5000)]);
+      if (session) {
+        const deadline = Promise.withResolvers<null>();
+        const timer = setTimeout(() => deadline.resolve(null), 5000);
+        try {
+          await Promise.race([session.abort().catch(() => {}), deadline.promise]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       signalAbort();
     },
   };

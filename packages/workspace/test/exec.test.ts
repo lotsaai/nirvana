@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isRunning } from "@nirvana/juggler";
@@ -7,19 +7,24 @@ import { interruptible, run, withRepoLock } from "../src/index.ts";
 
 test("an interrupted command ends with everything it has started, also what ignores SIGTERM", async () => {
   const dir = mkdtempSync(join(tmpdir(), "exec-test-"));
+  const started = Promise.withResolvers<number>();
+  const server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: { data: (_socket, bytes) => started.resolve(Number(bytes.toString())) },
+  });
   try {
     const abort = new AbortController();
-    const script = "(trap '' TERM; echo $BASHPID > child; while :; do sleep 0.1; done) & wait";
-    const running = interruptible(abort.signal, () => run(["bash", "-c", script], dir));
-    const child = join(dir, "child");
-    while (!existsSync(child) || !readFileSync(child, "utf8").trim()) await Bun.sleep(10);
+    const deaf = `process.on("SIGTERM", () => {}); require("node:net").connect(${server.port}, "127.0.0.1").write(String(process.pid))`;
+    const running = interruptible(abort.signal, () => run(["bash", "-c", `'${process.execPath}' -e '${deaf}' & wait`], dir));
+    const pid = await started.promise;
     abort.abort(new Error("enough"));
     await expect(running).rejects.toThrow("enough");
-    const pid = Number(readFileSync(child, "utf8"));
     expect(isRunning(pid)).toBe(false);
     await expect(interruptible(abort.signal, () => run(["touch", "late"], dir))).rejects.toThrow("enough");
     expect(await Bun.file(join(dir, "late")).exists()).toBe(false);
   } finally {
+    server.stop(true);
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -34,15 +39,21 @@ test("who gives up waiting for a repository lock leaves it to the next, and neve
     order.push("first");
   });
   await entered;
+  /** Asks for the lock, and tells when it has to wait for it. */
+  const ask = (name: string, signal: AbortSignal) => {
+    const { promise: waits, resolve } = Promise.withResolvers<string>();
+    const outcome = interruptible(signal, () => withRepoLock(tmpdir(), async () => void order.push(name), undefined, resolve));
+    return { waits, outcome };
+  };
   const abort = new AbortController();
-  const second = interruptible(abort.signal, () => withRepoLock(tmpdir(), async () => void order.push("second")));
-  await Bun.sleep(100);
+  const second = ask("second", abort.signal);
+  await second.waits;
   abort.abort(new Error("enough"));
-  await expect(second).rejects.toThrow("enough");
-  const third = withRepoLock(tmpdir(), async () => void order.push("third"));
-  await Bun.sleep(100);
+  await expect(second.outcome).rejects.toThrow("enough");
+  const third = ask("third", new AbortController().signal);
+  await third.waits;
   expect(order).toEqual([]);
   release(null);
-  await Promise.all([first, third]);
+  await Promise.all([first, third.outcome]);
   expect(order).toEqual(["first", "third"]);
 });

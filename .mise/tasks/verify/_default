@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 
-#MISE description="Run the full verification against the real daemons"
-#MISE dir="{{config_root}}/verification"
+#MISE description="Verify everything but the paid contracts: linters, all tests, and the Quint models exhaustively"
+#MISE dir="{{config_root}}"
+#MISE depends=["check", "test", "quint:tlc all"]
+#USAGE about "Takes no arguments. Use bun test verification for the workflow alone."
 
 set -euo pipefail
 
-bun --no-orphans test "$@"
+# Whatever it depends on has passed by now. This says what that does not cover.
+echo "Not included: test:integration, whose requests to Claude Code and Pi models are billed."

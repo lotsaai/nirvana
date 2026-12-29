@@ -1,10 +1,9 @@
 import { ProcSafeError } from "@openclaw/proc-safe/errors";
 import { readProcessCommand } from "@openclaw/proc-safe/inspect";
 import psList from "ps-list";
-import { signalProcess } from "./identity.ts";
+import { signalProcess, waitForExit } from "./identity.ts";
 
 const TERM_GRACE_MS = 2000;
-const POLL_MS = 20;
 /** Of a process that is ending, or that this user may not look into. */
 const UNREADABLE = new Set(["access-denied", "incomplete", "layout-mismatch"]);
 /** ENOENT and ESRCH, for which the library has no code: the process has ended while it was read. */
@@ -28,17 +27,12 @@ export async function findMarked(name: string, value: string): Promise<number[]>
 /** Stops them (docs/design/v0.md, "Stopping an agent"). Returns when none is left. On Windows nothing leaves the Job Object. */
 export async function stopMarked(name: string, value: string): Promise<void> {
   if (process.platform === "win32") return;
-  const deadline = Date.now() + TERM_GRACE_MS;
-  const asked = new Set<number>();
+  const grace = AbortSignal.timeout(TERM_GRACE_MS);
   for (;;) {
     const left = await findMarked(name, value);
     if (left.length === 0) return;
-    const isLate = Date.now() > deadline;
-    for (const pid of left) {
-      if (isLate) signalProcess(pid, "SIGKILL");
-      else if (!asked.has(pid)) signalProcess(pid, "SIGTERM");
-      asked.add(pid);
-    }
-    await Bun.sleep(POLL_MS);
+    const force = grace.aborted;
+    for (const pid of left) signalProcess(pid, force ? "SIGKILL" : "SIGTERM");
+    await Promise.all(left.map((pid) => waitForExit(pid, force ? undefined : grace)));
   }
 }
