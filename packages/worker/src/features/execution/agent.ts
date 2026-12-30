@@ -129,9 +129,11 @@ async function runOnce(
   const { record, effects, lease, stopping } = execution;
   const { environment, time } = effects;
   const field = task.role === "job" ? "jobRun" : "publishingRun";
+  const wasStarted = runs.isStarted;
   const run = await reserve(execution, runs, task);
   // Without a pause between this and the start, so that a worker that stops in the meantime does not miss the agent.
   if (interrupted.aborted) {
+    runs.isStarted = wasStarted;
     await stopRuns(execution);
     return "ended";
   }

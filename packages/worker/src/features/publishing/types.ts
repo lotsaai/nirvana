@@ -72,7 +72,7 @@ export interface Forge {
   ): Promise<
     { readonly kind: "created"; readonly pr: PullRequest } | { readonly kind: "refused"; readonly reason: ForgeRefusal<"forge_create_pr"> }
   >;
-  find(request: ForgeFindPrParams, signal: AbortSignal): Promise<PullRequest | null>;
-  read(url: PullRequestUrl, signal: AbortSignal): Promise<PullRequest>;
+  find(request: ForgeFindPrParams & { readonly base?: BranchName }, signal: AbortSignal): Promise<PullRequest | null>;
+  read(request: { readonly repo: RepositoryUrl; readonly url: PullRequestUrl }, signal: AbortSignal): Promise<PullRequest>;
   update(request: ForgeUpdatePrParams, signal: AbortSignal): Promise<PullRequest>;
 }

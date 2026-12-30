@@ -30,6 +30,8 @@ returns malformed data or interrupts an in-flight request. It never supplies a s
 Publisher checks inspect tools advertised on start and resume as well as actual tool use and effects.
 
 [Claude Code uses OpenRouter's Anthropic endpoint](https://openrouter.ai/docs/cookbook/coding-agents/claude-code-integration);
-compatibility with non-Anthropic models is not guaranteed. The suite stops at the first failure. Agent warnings,
-unexpected provider retries and 60 seconds without progress fail the check. Normal worker model
-selection and retry policy are unchanged.
+compatibility with non-Anthropic models is not guaranteed. The suite stops at the first failure.
+Claude Code can report an [unrecognized model ID](https://code.claude.com/docs/en/errors#unrecognized-model-id-on-a-request)
+and still send the request. The suite prints this notice for the configured OpenRouter ID.
+Other diagnostics, unexpected provider retries and 60 seconds without progress fail the check.
+Normal worker model selection and retry policy are unchanged.

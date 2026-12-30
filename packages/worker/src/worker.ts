@@ -14,6 +14,7 @@ import {
 } from "./features/execution";
 import { Connection, type ControlLink, type HeldLease, LeaseLost, type LeaseSettings, WorkerStopped } from "./features/leases";
 import { findSource, publishWork, recoverPublication, reportCheckpoint } from "./features/publishing";
+import { backoff } from "./lib/timing.ts";
 
 /** A reason can be the whole output of a command. */
 const MAX_REASON = 10_000;
@@ -73,9 +74,9 @@ async function giveUp(execution: Execution, error: Error): Promise<WorkerResultI
   return { reason: "failed", summary: reason, usage: job.usage, ...provenance };
 }
 
-/** Does the work, and leaves nothing of it but its last report, which is in the journal before it is sent. */
+/** Records the final report before the workspace it depends on can be removed. */
 async function settle(execution: Execution): Promise<JobFinishedParams> {
-  const { lease, record, effects } = execution;
+  const { lease, record } = execution;
   const result = await perform(execution).catch((error: Error) => {
     if (error instanceof JournalFailure) throw error;
     // Nothing has failed because it was stopped.
@@ -84,10 +85,24 @@ async function settle(execution: Execution): Promise<JobFinishedParams> {
     return giveUp(execution, error);
   });
   await stopRuns(execution);
-  await effects.environment.destroy(record.grant.execution_id);
   record.settlement = settlementOf(record, result);
   await saveRecord(execution);
   return record.settlement;
+}
+
+/** Cleanup can fail locally without invalidating the lease or the saved report. */
+async function cleanUp({ lease, settings, stopping, effects, record }: Execution): Promise<void> {
+  const id = record.grant.execution_id;
+  for (let attempt = 1; ; attempt += 1) {
+    await lease.confirmed();
+    try {
+      await effects.environment.destroy(id);
+      return;
+    } catch (error) {
+      effects.log("warning", `Could not remove workspace ${id}: ${error instanceof Error ? error.message : String(error)}`);
+      await backoff(effects.time, settings.retry, attempt, AbortSignal.any([stopping, lease.lost]), lease.ttl * 1000);
+    }
+  }
 }
 
 /** Takes one execution to its end, from wherever its record says that it is. */
@@ -96,7 +111,8 @@ async function work(execution: Execution): Promise<void> {
   const { environment, journal } = effects;
   const { execution_id } = record.grant;
   try {
-    await lease.report("job_finished", record.settlement ?? (await settle(execution)));
+    const settlement = record.settlement ?? (await settle(execution));
+    await lease.report("job_finished", settlement, cleanUp(execution));
   } catch (error) {
     if (execution.stopping.aborted) {
       if (!(error instanceof WorkerStopped)) {
@@ -158,7 +174,7 @@ export function createWorker(settings: LeaseSettings & ExecutionSettings, effect
       return { settings, effects, lease, record, stopping: stopping.signal, saving: Promise.resolve() };
     });
     // Nothing of an earlier daemon may still work when the leases are confirmed.
-    await Promise.all(executions.map((execution) => stopRuns(execution)));
+    await Promise.all(executions.map(stopRuns));
     if (stopping.signal.aborted) return;
     for (const execution of executions) start(execution);
     await connection.run();

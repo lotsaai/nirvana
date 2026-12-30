@@ -19,7 +19,7 @@ export type ChildSpec = {
     | { sessionId: AgentSessionId; transcript?: Transcript; reply?: { questionId: QuestionId; text: string }; steer?: string };
 };
 
-export type Factory = (options: Pick<ChildSpec, "role" | "env">) => AgentAdapter;
+export type Factory = (options: Pick<ChildSpec, "role" | "env" | "workspace">) => AgentAdapter;
 
 /** Export the factory as default from `entry`: each run, including recovery, starts in a fresh process. */
 export type AcceptanceAdapter = {
@@ -28,6 +28,7 @@ export type AcceptanceAdapter = {
   entry: string;
   default: Factory;
   credentials(root: string, endpoint?: string): Promise<Record<string, string>>;
+  isModelNotice?(line: string): boolean;
   readTranscript(id: AgentSessionId, ws: Workspace): Promise<Transcript | null>;
   isSessionStored(id: AgentSessionId, ws: Workspace): Promise<boolean>;
   sessionWrittenAt(id: AgentSessionId, ws: Workspace): Promise<number>;

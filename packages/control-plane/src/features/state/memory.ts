@@ -1,4 +1,5 @@
 import type { Comment, CommentId, ExecutionId, IdempotencyKey, JobId, JobStatus, LeaseId, Timestamp, WorkerId } from "@nirvana/wire";
+import { compareIds } from "../../lib/pages.ts";
 import type { JobRecord } from "../jobs";
 import type { Attempt } from "../leases";
 import type { StoredQuestion } from "../questions";
@@ -7,6 +8,14 @@ import { isThenable } from "./thenable.ts";
 import type { ControlRecords, ControlState } from "./types.ts";
 
 const ENDED: ReadonlySet<JobStatus> = new Set<JobStatus>(["completed", "failed", "cancelled", "input_required"]);
+
+function ordered<T>(rows: IteratorObject<T>, id: (row: T) => string, after: string | undefined, limit: number): T[] {
+  const remaining = after === undefined ? rows : rows.filter((row) => id(row) > after);
+  return remaining
+    .toArray()
+    .sort((a, b) => compareIds(id(a), id(b)))
+    .slice(0, limit);
+}
 
 /** Keeps everything in this process, and loses it with the process. Records are never changed in place. */
 export function createMemoryState(): ControlState {
@@ -51,7 +60,7 @@ export function createMemoryState(): ControlState {
         const id = workersByToken.get(hash);
         return read((id && workers.get(id)) ?? null);
       },
-      workers: () => read([...workers.values()]),
+      workers: (after, limit) => ordered(read(workers.values()), (worker) => worker.id, after, limit),
       saveWorker(worker) {
         put(workers, worker.id, worker);
         put(workersByToken, worker.tokenHash, worker.id);
@@ -59,7 +68,14 @@ export function createMemoryState(): ControlState {
 
       job,
       jobByKey: (key) => job(jobsByKey.get(key)),
-      jobs: () => read([...jobs.values()]),
+      latestContinuation(reply) {
+        let latest: JobRecord | null = null;
+        for (const record of read(jobs.values())) {
+          if (record.job.reply_id === reply && (!latest || record.job.id > latest.job.id)) latest = record;
+        }
+        return latest;
+      },
+      jobs: (after, limit) => ordered(read(jobs.values()), (record) => record.job.id, after, limit),
       jobsWithStatus(statuses) {
         const source = statuses.some((status) => ENDED.has(status)) ? jobs : unfinished;
         return read([...source.values()].filter((record) => statuses.includes(record.job.status)));
@@ -93,10 +109,22 @@ export function createMemoryState(): ControlState {
       },
 
       comment: (id) => read(comments.get(id) ?? null),
-      commentsOf: (id) => read([...comments.values()].filter((comment) => comment.job_id === id)),
+      commentsOf: (id, after, limit) =>
+        ordered(
+          read(comments.values()).filter((comment) => comment.job_id === id),
+          (comment) => comment.id,
+          after,
+          limit,
+        ),
       saveComment: (comment) => put(comments, comment.id, comment),
       question: (id) => read(questions.get(id) ?? null),
-      questions: () => read([...questions.values()]),
+      questions: (after, limit) =>
+        ordered(
+          read(questions.values()).filter((question) => !question.isAnswered),
+          (question) => question.comment,
+          after,
+          limit,
+        ),
       saveQuestion: (question) => put(questions, question.job, question),
 
       announcements: () => read(announced.get("times") ?? []),

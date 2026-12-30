@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, statSync, watch } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { executionId, timestamp } from "@nirvana/wire";
@@ -52,36 +53,23 @@ test("an upload writes each part to disk before it asks for the next one, and st
 });
 
 test("each chunk on disk resets the idle deadline before the next one is sent", async () => {
+  const { dataDir, signed, transfer } = start((request) => new Response(parts(request.signal)));
+  const file = join(executionFolder(dataDir, EXECUTION), "checkpoint.tar.zst");
+
+  async function* parts(signal: AbortSignal) {
+    yield partAt(0);
+    for (let index = 1; index < PARTS; index += 1) {
+      // File watchers can miss the final write of a part.
+      while ((await stat(file, { throwIfNoEntry: false }))?.size !== index * PART) {
+        signal.throwIfAborted();
+      }
+      vi.advanceTimersByTime(4999);
+      yield partAt(index);
+    }
+  }
+
   vi.useFakeTimers();
   try {
-    const folder = { path: "" };
-    /** Until the file has this size, which only the download can bring about. */
-    const written = async (size: number): Promise<void> => {
-      const { promise, resolve } = Promise.withResolvers<null>();
-      const file = join(folder.path, "checkpoint.tar.zst");
-      const look = () => {
-        if (statSync(file, { throwIfNoEntry: false })?.size === size) resolve(null);
-      };
-      const watcher = watch(folder.path, look);
-      look();
-      await promise;
-      watcher.close();
-    };
-    const { dataDir, signed, transfer } = start(
-      () =>
-        new Response(
-          (async function* () {
-            for (let index = 0; index < PARTS; index += 1) {
-              if (index > 0) {
-                await written(index * PART);
-                vi.advanceTimersByTime(4999);
-              }
-              yield partAt(index);
-            }
-          })(),
-        ),
-    );
-    folder.path = executionFolder(dataDir, EXECUTION);
     const content = await transfer.download(signed, EXECUTION, NEVER);
     if (typeof content === "number") throw new Error(`refused with ${content}`);
     expect(Buffer.concat(await Array.fromAsync(content.open())).equals(WHOLE)).toBe(true);

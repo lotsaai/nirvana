@@ -432,11 +432,7 @@ test("a changed job goes from its submission to its completion", async () => {
     },
   });
 
-  const destroying = await world.next(world.destroy);
-  expect(destroying.args).toBe(execution);
-  await world.nothingElse("the destruction of the workspace", "job_finished");
-  destroying.complete(null);
-  const settled = await world.nextSave("anything after the destruction of the workspace", () => true);
+  const settled = await world.nextSave("the final report", (record) => record.settlement !== null);
   const finishReport = settled.args.settlement;
   expect(finishReport).toEqual({
     key: expect.any(String),
@@ -451,6 +447,10 @@ test("a changed job goes from its submission to its completion", async () => {
   const finishedAt = later(publishedAt, 1);
   await world.advanceTo(finishedAt);
   settled.complete(null);
+  const destroying = await world.next(world.destroy);
+  expect(destroying.args).toBe(execution);
+  await world.nothingElse("the destruction of the workspace", "job_finished");
+  destroying.complete(null);
 
   await world.settle();
   expect(world.sent("job_finished")).toEqual([finishReport ?? {}]);

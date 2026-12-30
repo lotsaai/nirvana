@@ -82,13 +82,19 @@ export function renewLeases({ lease_ids }: LeaseRenewParams, connection: WorkerC
   return { leases: lease_ids.map((id) => renew(ownLease(records, id, connection), connection, operation)) };
 }
 
-/** The jobs of which the worker has the active lease. */
-export const jobsHeldBy = (records: ControlRecords, worker: WorkerId): readonly JobId[] =>
-  records
-    .unreleasedAttempts()
-    .filter((attempt) => attempt.worker === worker && attempt.lease === "active")
-    .map(({ job }) => job)
-    .toSorted(compareIds);
+/** Active leases grouped by worker for the requested page, with each worker's jobs in ID order. */
+export function jobsHeldBy(records: ControlRecords, workers: ReadonlySet<WorkerId>): ReadonlyMap<WorkerId, readonly JobId[]> {
+  const jobs = new Map<WorkerId, JobId[]>();
+  if (workers.size === 0) return jobs;
+  for (const { worker, job, lease } of records.unreleasedAttempts()) {
+    if (lease !== "active" || !workers.has(worker)) continue;
+    const held = jobs.get(worker);
+    if (held) held.push(job);
+    else jobs.set(worker, [job]);
+  }
+  for (const held of jobs.values()) held.sort(compareIds);
+  return jobs;
+}
 
 const executionOf = ({ started, published, finished, ...attempt }: Attempt): Execution => ({
   id: attempt.id,

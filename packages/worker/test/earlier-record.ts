@@ -12,7 +12,7 @@ export const runs = {
   usage: { input_tokens: 1, output_tokens: 2 },
   end: null,
 };
-export const EARLIER: EarlierRecord = {
+export const EARLIER = {
   grant: {
     lease_id: leaseId(id(2)),
     execution_id: execution,
@@ -65,4 +65,4 @@ export const EARLIER: EarlierRecord = {
   },
   isWorkspaceReady: true,
   result: null,
-};
+} satisfies EarlierRecord;

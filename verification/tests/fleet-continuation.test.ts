@@ -175,3 +175,21 @@ test("the draft publisher hands the author's question and session to a third wor
   expect(forge.calls.filter((c) => c.method === "forge_create_pr")).toHaveLength(1);
   expect(forge.calls.filter((c) => c.method === "forge_update_pr")).toHaveLength(1);
 });
+
+test("a continuation cancelled before its agent starts does not re-upload the asking transcript", async () => {
+  const { admin, startWorker, settled, until, asked } = await askedBy();
+  const reply = await admin.call("question_reply", { job_id: asked.job.id, text: ANSWER });
+  const hold = Promise.withResolvers<null>();
+  const second = await startWorker({
+    tags: { ...TAGS, agents: ["claude"] },
+    faults: ({ machine }) => machine.failNext("environment.reserve", { until: hold.promise }),
+  });
+  await until("transcript restored", () => (second.machine.countOf("environment.restoreSession") === 1 ? true : null));
+  const renewals = second.network.callsOf("lease_renew").length;
+  await admin.call("job_cancel", { job_id: reply.job_id });
+  await until("cancel observed", () => (second.network.callsOf("lease_renew").length > renewals ? true : null));
+  hold.resolve(null);
+  const { last } = await settled(reply.job_id);
+  expect(last.result?.reason).toBe("cancelled");
+  expect(second.machine.transfers.map((t) => [t.operation, t.execution])).toEqual([["GET", asked.last.id]]);
+});

@@ -1,7 +1,7 @@
 import type { Validator, XSchema } from "typebox/schema";
 import schema from "../../../docs/design/wire-v0.schema.json" with { type: "json" };
 import type { AdminMethod, ForgeMethod, MethodName, Params, Result, WorkerMethod } from "./rpc-types.ts";
-import { compile, refTo } from "./validators.ts";
+import { compile, refTo, requireDefName } from "./validators.ts";
 
 interface MethodValidators<M extends MethodName> {
   readonly params: Validator<XSchema, Params<M>>;
@@ -11,8 +11,8 @@ interface MethodValidators<M extends MethodName> {
 const catalog = schema["x-methods"];
 
 const method = <M extends MethodName>(name: M): MethodValidators<M> => ({
-  params: compile<Params<M>>(refTo(catalog[name].params)),
-  result: compile<Result<M>>(refTo(catalog[name].result)),
+  params: compile<Params<M>>(refTo(requireDefName(catalog[name].params))),
+  result: compile<Result<M>>(refTo(requireDefName(catalog[name].result))),
 });
 
 export const methods: { readonly [M in MethodName]: MethodValidators<M> } = {

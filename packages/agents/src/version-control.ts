@@ -40,8 +40,28 @@ function need(value: string | undefined, name: string): string {
 }
 
 /** `env` is that of the agent's tool commands. The answer to a failed operation is an error. */
-export function createVersionControlTool(ws: Workspace, env: Record<string, string> = {}): (input: VersionControlInput) => Promise<string> {
+export function createVersionControlTool(
+  ws: Workspace,
+  env: Record<string, string> | undefined,
+  workExecution: Workspace["executionId"],
+): (input: VersionControlInput) => Promise<string> {
   const vc = createVersionControl(ws, env);
+  function commitMessage(input: string | undefined): string {
+    const message = need(input, "message").replaceAll("\r\n", "\n").trimEnd();
+    if (!message.trim()) throw new Error("the commit needs a final message");
+    const trailer = `Nirvana-Execution: ${workExecution}`;
+    const block = message.lastIndexOf("\n\n");
+    const stated =
+      block < 0
+        ? []
+        : message
+            .slice(block + 2)
+            .split("\n")
+            .filter((line) => line.startsWith("Nirvana-Execution:"));
+    if (stated.length === 0) return `${message}\n\n${trailer}`;
+    if (stated.length !== 1 || stated[0] !== trailer) throw new Error(`the commit must end with ${trailer}`);
+    return message;
+  }
   function call({ operation, commit, message, path, content }: VersionControlInput): Promise<string> {
     switch (operation) {
       case "status":
@@ -51,9 +71,9 @@ export function createVersionControlTool(ws: Workspace, env: Record<string, stri
       case "log":
         return vc.log(commit);
       case "commit":
-        return vc.commit(need(message, "message"));
+        return vc.commit(commitMessage(message));
       case "merge":
-        return vc.merge(need(commit, "commit"), need(message, "message"));
+        return vc.merge(need(commit, "commit"), commitMessage(message));
       case "resolve":
         return vc.resolve(need(path, "path"), need(content, "content"));
       case "accept_deletion":

@@ -31,7 +31,7 @@ function questionOf(events: AgentEvent[]) {
   const question = events.at(-1);
   if (question?.type !== "question") throw new Error(`no question: ${JSON.stringify(question)}`);
   expect(question.questionId).toBeTruthy();
-  expect(question.text.trim()).toBeTruthy();
+  expect(question.questions.every(({ text }) => text.trim() !== "")).toBe(true);
   return question;
 }
 
@@ -367,10 +367,10 @@ When answered, write just the selected ${grouped ? "color and shape separated by
 Do not repeat the receipt code anywhere. After answering, read witness.txt and include its contents in your final message.`;
           const first = await runChild(sb, { ws, prompt });
           const question = questionOf(first.events);
-          const request = [question.text, ...(question.options ?? [])].join("\n");
+          const request = question.questions.flatMap(({ text, options }) => [text, ...(options ?? [])]).join("\n");
           if (free) {
             expect(request).toMatch(/color/iu);
-            expect(question.options ?? []).toEqual([]);
+            expect(question.questions.flatMap(({ options }) => options ?? [])).toEqual([]);
           } else {
             expect(request).toMatch(grouped ? /color.*red.*blue.*shape.*circle.*square/isu : /color.*red.*blue/isu);
           }
@@ -423,7 +423,7 @@ Never repeat receipt codes in any output or tool call.`;
         const first = await runChild(sb, { ws, prompt });
         const sessionId = sessionOf(first.events);
         const color = questionOf(first.events);
-        expect(color.text).toMatch(/color/iu);
+        expect(color.questions[0]?.text).toMatch(/color/iu);
         const transcript = await adapter.readTranscript(sessionId, ws);
         if (!transcript) throw new Error("missing first question transcript");
         const next = await sb.mk();
@@ -437,7 +437,7 @@ Never repeat receipt codes in any output or tool call.`;
         const second = await runChild(sb, { ws: next, resume });
         expect(sessionOf(second.events)).toBe(sessionId);
         const shape = questionOf(second.events);
-        expect(shape.text).toMatch(/shape/iu);
+        expect(shape.questions[0]?.text).toMatch(/shape/iu);
         expect(shape.questionId).not.toBe(color.questionId);
         expect(existsSync(join(next.path, "choices.txt"))).toBe(false);
         const saved = await adapter.readTranscript(sessionId, next);

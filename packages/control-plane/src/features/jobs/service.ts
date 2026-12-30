@@ -1,6 +1,5 @@
-import { refuse, refusePrConflict } from "@nirvana/wire";
+import { pullRequestIdentity, refuse, refusePrConflict } from "@nirvana/wire";
 import type {
-  CommentId,
   Job,
   JobCreateParams,
   JobCreateResult,
@@ -11,7 +10,7 @@ import type {
   PageParams,
   PullRequestUrl,
 } from "@nirvana/wire";
-import { compareIds, pageOf } from "../../lib/pages.ts";
+import { pageOf } from "../../lib/pages.ts";
 import { timestampOf } from "../../lib/time.ts";
 import { announceJob } from "../connections";
 import type { ControlRecords, Operation } from "../state";
@@ -27,12 +26,10 @@ function recordOf(records: ControlRecords, id: JobId): JobRecord {
 
 export const getJob = (records: ControlRecords, id: JobId): Job => recordOf(records, id).job;
 
-export const listJobs = (params: PageParams<JobId>, { records }: Operation): JobListResult =>
-  pageOf(
-    records.jobs().map(({ job }) => job),
-    ({ id }) => id,
-    params,
-  );
+export function listJobs(params: PageParams<JobId>, { records }: Operation): JobListResult {
+  const { items, next } = pageOf(records.jobs, ({ job }) => job.id, params);
+  return { items: items.map(({ job }) => job), next };
+}
 
 export function setJobStatus(records: ControlRecords, id: JobId, status: JobStatus): void {
   const record = recordOf(records, id);
@@ -40,17 +37,12 @@ export function setJobStatus(records: ControlRecords, id: JobId, status: JobStat
 }
 
 /** Another job that works on this PR and has not ended. */
-export const jobOnPr = (records: ControlRecords, pr: PullRequestUrl, except?: JobId): Job | undefined =>
-  records.jobsWithStatus(UNFINISHED).find(({ job }) => job.target_pr === pr && job.id !== except)?.job;
-
-/** The job that last resumed from this reply, unless it was deleted. */
-export const latestContinuation = (records: ControlRecords, reply: CommentId): Job | undefined =>
-  records
-    .jobs()
-    .map(({ job }) => job)
-    .filter(({ reply_id }) => reply_id === reply)
-    .toSorted((a, b) => compareIds(a.id, b.id))
-    .at(-1);
+export function jobOnPr(records: ControlRecords, pr: PullRequestUrl, except?: JobId): Job | undefined {
+  const target = pullRequestIdentity(pr);
+  return records
+    .jobsWithStatus(UNFINISHED)
+    .find(({ job }) => job.id !== except && job.target_pr !== null && pullRequestIdentity(job.target_pr) === target)?.job;
+}
 
 /** The job that a call with this key has already created. It is looked up before anything else about the call is checked. */
 export function findCreated(records: ControlRecords, { method, key }: Creation): Job | null {

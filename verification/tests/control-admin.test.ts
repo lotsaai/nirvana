@@ -90,6 +90,26 @@ test("a PR has one job that has not ended, and the refusal names it", async () =
   await create(PR_JOB);
 });
 
+test("PR exclusivity ignores owner and repository case but preserves the submitted URL", async () => {
+  const { admin, create } = await startPlane();
+  const target_pr = pullRequestUrl("https://forge.test/Install/Org/Repo/pull/7/");
+  const job = await create({ ...PR_JOB, target_pr });
+  for (const url of ["https://forge.test/Install/org/repo/pull/7", "https://FORGE.test:443/Install/ORG/repo/pull/7//?tab=files#review"]) {
+    expect(await rejection(create({ ...PR_JOB, target_pr: pullRequestUrl(url) }))).toMatchObject({
+      refusal: { code: -32008, data: { conflict_job_id: job } },
+    });
+  }
+  expect((await admin.call("job_get", { job_id: job })).job.target_pr).toBe(target_pr);
+  for (const url of [
+    "https://other.test/Install/org/repo/pull/7",
+    "https://forge.test/install/org/repo/pull/7",
+    "https://forge.test/pr/Case",
+    "https://forge.test/pr/case",
+  ]) {
+    await create({ ...PR_JOB, target_pr: pullRequestUrl(url) });
+  }
+});
+
 test("pages are in id order, start after the cursor, and the last one says so even when it is full", async () => {
   const { admin, create, addWorker } = await startPlane();
   const jobs = [await create(), await create(), await create(), await create()] as const;
@@ -115,6 +135,47 @@ test("pages are in id order, start after the cursor, and the last one says so ev
     items: [{ id: secondWorker.id }],
     next: null,
   });
+});
+
+test("job pages use UUID order even when Welsh collation puts dd after de", async () => {
+  const { admin, create, state } = await startPlane();
+  const dd = jobId("01940000-0000-7000-8000-0000000000dd");
+  const de = jobId("01940000-0000-7000-8000-0000000000de");
+  await create();
+  await state.transaction((records) => {
+    const row = only(records.jobs(undefined, 1));
+    records.deleteJob(row.job.id);
+    for (const id of [de, dd]) records.saveJob({ ...row, job: { ...row.job, id } });
+  });
+  const first = await admin.call("job_list", { limit: 1 });
+  expect(first).toMatchObject({ items: [{ id: dd }], next: dd });
+  expect(await admin.call("job_list", { limit: 1, after: dd })).toMatchObject({ items: [{ id: de }], next: null });
+});
+
+test("worker pages list only active leases for each worker, in job ID order", async () => {
+  const { admin, create, join, time } = await startPlane({ leaseTtlSeconds: 2 });
+  const first = await join();
+  const second = await join();
+  const idle = await join();
+  await create({ ...JOB, required_tags: { role: ["light"] } });
+  const expired = await first.claimOne({ tags: { ...TAGS, role: "light" } });
+  await time.advance(1000);
+  const older = await create();
+  const newer = await create({ ...JOB, priority: 90 });
+  expect((await first.claim()).map(({ job }) => job.id)).toEqual([newer, older]);
+  const other = await create();
+  expect((await second.claimOne()).job.id).toBe(other);
+  await time.advance(1000);
+  expect(await admin.call("worker_list", { limit: 2 })).toMatchObject({
+    items: [
+      { id: first.id, jobs: [older, newer] },
+      { id: second.id, jobs: [other] },
+    ],
+    next: second.id,
+  });
+  expect(await admin.call("worker_list", { after: second.id })).toMatchObject({ items: [{ id: idle.id, jobs: [] }], next: null });
+  expect(await first.renew(expired)).toMatchObject({ status: "active" });
+  expect((await admin.call("worker_list", { limit: 1 })).items).toMatchObject([{ id: first.id, jobs: [expired.job.id, older, newer] }]);
 });
 
 test("without a limit, a page has 50 items", async () => {

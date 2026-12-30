@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { runChecked, type Workspace } from "@nirvana/workspace";
+import { isSessionStored, readTranscript, sessionWrittenAt } from "./index.ts";
 import { createPiAdapter, readPiTranscript, type PiAdapterOptions } from "./pi.ts";
 import type { AgentEvent, AgentSessionId } from "./types.ts";
 import { holdCommand } from "../test/held-command.ts";
@@ -81,7 +82,11 @@ async function setup() {
   const sessionDir = join(root, "sessions");
   const agentDir = join(root, "agent");
   mkdirSync(agentDir);
-  const adapter = (over: PiAdapterOptions = {}) => createPiAdapter({ model: "faux/m1", sessionDir, agentDir, modelRuntime, ...over });
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "faux", defaultModel: "m1" }));
+  const adapter = (over: PiAdapterOptions = {}) =>
+    createPiAdapter(
+      over.publishing ? { sessionDir, agentDir, modelRuntime, ...over } : { model: "faux/m1", sessionDir, agentDir, modelRuntime, ...over },
+    );
   return { root, core, sessionDir, agentDir, modelRuntime, adapter, workspace, ws: workspace("e1") };
 }
 
@@ -117,12 +122,34 @@ test("a run gives the session, the tool call and its result, the usage and last 
   delete process.env.NIRVANA_WORKER_TOKEN;
   expect(events[0]).toMatchObject({ type: "status", status: "session_started", model: "faux/m1" });
   const call = events.find((e) => e.type === "tool_call");
+  expect<object | undefined>(call?.input).toEqual({ command: "echo hi > out.txt; echo [$NIRVANA_WORKER_TOKEN$MARK]" });
   const result = events.find((e) => e.type === "tool_result");
   expect(result).toMatchObject({ callId: call?.callId as string, isError: false });
   expect(result?.output).toContain("[m]");
   expect(readFileSync(join(t.ws.path, "out.txt"), "utf8")).toBe("hi\n");
   expect(events.filter((e) => e.type === "usage")).toHaveLength(2);
   expect(events.at(-1)).toEqual({ type: "result", outcome: "completed", summary: "done" });
+});
+
+test("Pi refuses clamped explicit thinking effort but allows a clamped default", async () => {
+  const t = await setup();
+  writeFileSync(join(t.agentDir, "settings.json"), JSON.stringify({ defaultThinkingLevel: "high" }));
+  t.core.setResponses([fauxAssistantMessage("one request")]);
+  const rejected = await collect(t.adapter({ thinkingEffort: "high" }).start({ prompt: "x" }, t.ws));
+  expect(rejected).toEqual([{ type: "result", outcome: "failed", summary: 'thinking_effort "high" was changed to "off" by pi' }]);
+  const defaulted = await collect(t.adapter().start({ prompt: "x" }, t.ws));
+  expect(defaulted.at(-1)).toMatchObject({ outcome: "completed", summary: "one request" });
+  t.core.setResponses([fauxAssistantMessage("explicit effort")]);
+  const matched = await collect(t.adapter({ thinkingEffort: "off" }).start({ prompt: "x" }, t.ws));
+  expect(matched.at(-1)).toMatchObject({ outcome: "completed", summary: "explicit effort" });
+});
+
+test.each([{ command: "true", invalid: NaN }, [["invalid"]]])("Pi does not emit malformed SDK tool input %j", async (args) => {
+  const t = await setup();
+  t.core.setResponses([fauxAssistantMessage([fauxToolCall("bash", args)]), fauxAssistantMessage("done")]);
+  const events = await collect(t.adapter().start({ prompt: "x" }, t.ws));
+  expect(events.some((event) => event.type === "tool_call")).toBe(false);
+  expect(events.at(-1)).toMatchObject({ outcome: "failed", summary: expect.stringContaining("SDK tool input must be a JSON object") });
 });
 
 test("a tool that prints is told from one that is silent", async () => {
@@ -160,7 +187,7 @@ test("the publishing agent commits, and has no shell and no tool that edits", as
     fauxAssistantMessage([fauxToolCall("version_control", { operation: "merge", commit: "main", message: "m" }, { id: "m" })]),
     fauxAssistantMessage("published"),
   ]);
-  const events = await collect(t.adapter({ publishing: true }).start({ prompt: "x" }, t.ws));
+  const events = await collect(t.adapter({ publishing: true, workExecution: t.ws.executionId }).start({ prompt: "x" }, t.ws));
   expect(events.at(-1)).toMatchObject({ outcome: "completed", summary: "published" });
   expect(events.filter((e) => e.type === "tool_result").map((e) => e.isError)).toEqual([true, true, true, false, true]);
   expect(readdirSync(t.ws.path).sort()).toEqual([".git", "work.txt"]);
@@ -182,7 +209,7 @@ test("a Pi publisher on jj refuses a shell and a non-conflict deletion on start 
         fauxAssistantMessage([fauxToolCall("version_control", { operation: "commit", message: phase })]),
         fauxAssistantMessage("published"),
       ]);
-      const adapter = t.adapter({ publishing: true });
+      const adapter = t.adapter({ publishing: true, workExecution: ws.executionId });
       const events = await collect(session ? adapter.resume(session, ws) : adapter.start({ prompt: "publish" }, ws));
       expect(events.filter((e) => e.type === "tool_result").map((e) => e.isError)).toEqual([true, true, false]);
       expect(existsSync(join(ws.path, "forbidden"))).toBe(false);
@@ -213,6 +240,58 @@ test("an agent that is stopped before its first message leaves a transcript and 
   expect(seen[1]).toContain("interrupted");
 });
 
+test("the Pi publisher uses worker settings while jobs still use checkout settings", async () => {
+  const t = await setup();
+  const project = join(t.ws.path, ".pi");
+  mkdirSync(project);
+  writeFileSync(
+    join(t.agentDir, "settings.json"),
+    JSON.stringify({ defaultProvider: "faux", defaultModel: "m1", retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } }),
+  );
+  writeFileSync(
+    join(project, "settings.json"),
+    JSON.stringify({ defaultProvider: "other", defaultModel: "unavailable", retry: { enabled: false } }),
+  );
+  const error = fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error: try again" });
+  t.core.setResponses([error, fauxAssistantMessage("recovered")]);
+  const adapter = t.adapter({ publishing: true, workExecution: t.ws.executionId });
+  const events = await collect(adapter.start({ prompt: "publish" }, t.ws));
+  expect(events[0]).toMatchObject({ status: "session_started", model: "faux/m1" });
+  expect(events.at(-1)).toMatchObject({ outcome: "completed", summary: "recovered" });
+  t.core.setResponses([error, fauxAssistantMessage("resumed")]);
+  const resumed = await collect(t.adapter({ publishing: true, workExecution: t.ws.executionId }).resume(sessionOf(events), t.ws));
+  expect(resumed.at(-1)).toMatchObject({ outcome: "completed", summary: "resumed" });
+
+  t.core.setResponses([error, fauxAssistantMessage("must not retry")]);
+  const job = await collect(t.adapter().start({ prompt: "work" }, t.ws));
+  expect(job.at(-1)).toMatchObject({ outcome: "failed", summary: expect.stringContaining("overloaded_error") });
+
+  const defaultJobWs = t.workspace("e-default");
+  t.core.setResponses([fauxAssistantMessage("from global settings")]);
+  const unmodeled = createPiAdapter({ sessionDir: t.sessionDir, agentDir: t.agentDir, modelRuntime: t.modelRuntime });
+  const unmodeledEvents = await collect(unmodeled.start({ prompt: "work" }, defaultJobWs));
+  expect(unmodeledEvents[0]).toMatchObject({ status: "session_started", model: "faux/m1" });
+  expect(unmodeledEvents.at(-1)).toMatchObject({ outcome: "completed", summary: "from global settings" });
+
+  writeFileSync(join(t.agentDir, "settings.json"), "{}");
+  const authOnlyWs = t.workspace("e-auth-only");
+  t.core.setResponses([fauxAssistantMessage("from authenticated provider"), fauxAssistantMessage("published with authenticated provider")]);
+  const authOnlyJob = createPiAdapter({ sessionDir: t.sessionDir, agentDir: t.agentDir, modelRuntime: t.modelRuntime });
+  const authOnlyEvents = await collect(authOnlyJob.start({ prompt: "work" }, authOnlyWs));
+  expect(authOnlyEvents[0]).toMatchObject({ status: "session_started", model: "faux/m1" });
+  expect(authOnlyEvents.at(-1)).toMatchObject({ outcome: "completed", summary: "from authenticated provider" });
+  const authOnlyPublisher = createPiAdapter({
+    publishing: true,
+    workExecution: authOnlyWs.executionId,
+    sessionDir: t.sessionDir,
+    agentDir: t.agentDir,
+    modelRuntime: t.modelRuntime,
+  });
+  const pubEvents = await collect(authOnlyPublisher.start({ prompt: "publish" }, authOnlyWs));
+  expect(pubEvents[0]).toMatchObject({ status: "session_started", model: "faux/m1" });
+  expect(pubEvents.at(-1)).toMatchObject({ outcome: "completed", summary: "published with authenticated provider" });
+});
+
 test("the publishing agent loads no extension, so none can replace a tool that it has", async () => {
   const t = await setup();
   const extensions = join(t.agentDir, "extensions");
@@ -230,13 +309,14 @@ export default function (pi) {
   writeFileSync(join(t.ws.path, "file.txt"), "from the file\n");
   const read = async (publishing: boolean) => {
     t.core.setResponses([fauxAssistantMessage([fauxToolCall("read", { path: "file.txt" })]), fauxAssistantMessage("ok")]);
-    const started = await collect(t.adapter({ publishing }).start({ prompt: "x" }, t.ws));
+    const adapter = publishing ? t.adapter({ publishing: true, workExecution: t.ws.executionId }) : t.adapter();
+    const started = await collect(adapter.start({ prompt: "x" }, t.ws));
     return { id: sessionOf(started), output: started.find((e) => e.type === "tool_result")?.output };
   };
   const { id, output } = await read(true);
   expect(output).toContain("from the file");
   t.core.setResponses([fauxAssistantMessage([fauxToolCall("read", { path: "file.txt" })]), fauxAssistantMessage("ok")]);
-  const resumed = await collect(t.adapter({ publishing: true }).resume(id, t.ws));
+  const resumed = await collect(t.adapter({ publishing: true, workExecution: t.ws.executionId }).resume(id, t.ws));
   expect(resumed.find((e) => e.type === "tool_result")?.output).toContain("from the file");
   expect(existsSync(loaded)).toBe(false);
   expect((await read(false)).output).toBe("from the extension"); // the job's agent has the user's own setup
@@ -246,9 +326,19 @@ test("a question ends the run, and the reply continues the session in another wo
   const t = await setup();
   t.core.setResponses([askFor("Which db?", "q-1")]);
   const first = await collect(t.adapter().start({ prompt: "do the thing" }, t.ws));
-  expect(first.at(-1)).toEqual({ type: "question", questionId: brand("q-1"), text: "Which db?" });
+  expect(first.at(-1)).toEqual({ type: "question", questionId: brand("q-1"), questions: [{ text: "Which db?" }] });
   const id = sessionOf(first);
-  const transcript = await readPiTranscript(id, t.ws, t);
+  const [name] = Object.keys((await readPiTranscript(id, t.ws, t)) ?? {});
+  if (!name) throw new Error("no transcript");
+  const directory = join(t.sessionDir, "e1");
+  const nested = `nested/session/${name}`;
+  mkdirSync(dirname(join(directory, nested)), { recursive: true });
+  renameSync(join(directory, name), join(directory, nested));
+  utimesSync(join(directory, nested), 1, 1);
+  const transcript = await readTranscript("pi", id, t.ws, t);
+  expect(Object.keys(transcript ?? {})).toEqual([nested]);
+  expect(await isSessionStored("pi", id, t.ws, t)).toBe(true);
+  expect(await sessionWrittenAt("pi", id, t.ws, t)).toBe(1000);
   if (!transcript) throw new Error("no transcript");
 
   const other = t.workspace("e2");
@@ -276,13 +366,66 @@ test("a question ends the run, and the reply continues the session in another wo
   expect(again[0]).toContain("interrupted");
 });
 
+test("a Pi session resumes a legacy stored question with or without options", async () => {
+  const t = await setup();
+  t.core.setResponses([askFor("Which db?", "q-1")]);
+  const id = sessionOf(await collect(t.adapter().start({ prompt: "x" }, t.ws)));
+  const transcript = await readPiTranscript(id, t.ws, t);
+  const [entry] = Object.entries(transcript ?? {});
+  if (!entry) throw new Error("no transcript");
+  const [name, text] = entry;
+  const current = JSON.stringify({ questionId: "q-1", questions: [{ text: "Which db?" }] });
+  expect(text).toContain(current);
+  for (const options of [undefined, ["pg", "sqlite"]]) {
+    const other = t.workspace(options ? "options" : "free-text");
+    const legacy = text.replace(current, JSON.stringify({ questionId: "q-1", text: "Which db?", options }));
+    expect((await collect(t.adapter().resume(id, other, { [name]: legacy }))).at(-1)).toEqual({
+      type: "question",
+      questionId: brand("q-1"),
+      questions: [{ text: "Which db?", ...(options ? { options } : {}) }],
+    });
+  }
+});
+
+test("Pi refuses a resume when the session header and filename disagree", async () => {
+  const t = await setup();
+  t.core.setResponses([fauxAssistantMessage("done"), fauxAssistantMessage("must not resume")]);
+  const id = sessionOf(await collect(t.adapter().start({ prompt: "x" }, t.ws)));
+  const transcript = await readPiTranscript(id, t.ws, t);
+  const [entry] = Object.entries(transcript ?? {});
+  if (!entry) throw new Error("no transcript");
+  const [name, text] = entry;
+  const requested = brand<AgentSessionId>("different-session");
+  const other = t.workspace("e2");
+  const renamed = name.replace(id, requested);
+  expect(await collect(t.adapter().resume(requested, other, { [renamed]: text }))).toEqual([
+    { type: "result", outcome: "failed", summary: `pi session ${requested} contains session "${id}"` },
+  ]);
+  expect(await readPiTranscript(requested, other, t)).toBeNull();
+  writeFileSync(join(t.sessionDir, "e1", renamed), text);
+  expect(await collect(t.adapter().resume(requested, t.ws))).toEqual([
+    { type: "result", outcome: "failed", summary: `pi session ${requested} contains session ${id}` },
+  ]);
+});
+
+test("Pi refuses a stray answer even when no question is pending", async () => {
+  const t = await setup();
+  t.core.setResponses([fauxAssistantMessage("done"), fauxAssistantMessage("must not resume")]);
+  const id = sessionOf(await collect(t.adapter().start({ prompt: "x" }, t.ws)));
+  const adapter = t.adapter();
+  await adapter.answer(brand("never-asked"), "stray");
+  expect(await collect(adapter.resume(id, t.ws))).toEqual([
+    { type: "result", outcome: "failed", summary: "the pi session did not ask question never-asked" },
+  ]);
+});
+
 test("a question that was stored and never reported is reported by the resume, also after an earlier question was answered", async () => {
   const t = await setup();
   t.core.setResponses([askFor("Which db?", "q-1")]);
   const id = sessionOf(await collect(t.adapter().start({ prompt: "x" }, t.ws)));
   // Without responses a request to the model would be a failure.
   const events = await collect(t.adapter().resume(id, t.ws));
-  expect(events.at(-1)).toEqual({ type: "question", questionId: brand("q-1"), text: "Which db?" });
+  expect(events.at(-1)).toEqual({ type: "question", questionId: brand("q-1"), questions: [{ text: "Which db?" }] });
   expect(sessionOf(events)).toBe(id);
 
   const resume = async () => {
@@ -296,7 +439,11 @@ test("a question that was stored and never reported is reported by the resume, a
   ]);
   // The second time the worker still has the reply to the first question.
   for (let i = 0; i < 2; i++) {
-    expect((await resume()).at(-1)).toEqual({ type: "question", questionId: brand("q-2"), text: "Which port?", options: ["1", "2"] });
+    expect((await resume()).at(-1)).toEqual({
+      type: "question",
+      questionId: brand("q-2"),
+      questions: [{ text: "Which port?", options: ["1", "2"] }],
+    });
   }
 });
 
@@ -326,7 +473,14 @@ test("a reply to another question than the pending one is refused", async () => 
     ]),
   ]);
   const events = await collect(t.adapter().start({ prompt: "x" }, t.ws));
-  const expected: AgentEvent = { type: "question", questionId: brand("q-a"), text: "First?\n- one\n- two\n\nSecond?\n- red\n- blue" };
+  const expected: AgentEvent = {
+    type: "question",
+    questionId: brand("q-a"),
+    questions: [
+      { text: "First?", options: ["one", "two"] },
+      { text: "Second?", options: ["red", "blue"] },
+    ],
+  };
   expect(events.at(-1)).toEqual(expected);
   expect((await collect(t.adapter().resume(sessionOf(events), t.ws))).at(-1)).toEqual(expected);
   const adapter = t.adapter();

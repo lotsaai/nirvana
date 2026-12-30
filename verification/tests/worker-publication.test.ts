@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { branchName, gitRef, pullRequestUrl } from "@nirvana/wire";
+import { branchName, gitRef, pullRequestUrl, repositoryUrl } from "@nirvana/wire";
 import type { JobId } from "@nirvana/wire";
 import { readBundle } from "../src/commits.ts";
 import { only, TAGS } from "../src/plane.ts";
@@ -82,13 +82,37 @@ test("a target pull request is worked on and updated, and keeps its base", async
   const { remote, forge, startWorker, create, settled } = await startWorld();
   const branch = branchName("feature/x");
   const tip = remote.pushCommit(branch, { message: "Before", files: { "b.txt": "b" } });
-  const target_pr = forge.seed({ repo: remote.url, branch, base: branchName("release"), commit: tip, draft: true });
-  await startWorker();
-  const { last } = await settled(await create({ target_pr }));
-  expect(last).toMatchObject({ branch, pr: target_pr, workspace: { branch, baseSha: tip }, result: { reason: "completed" } });
+  const canonical = pullRequestUrl("https://forge.test/Install/org/repo/pulls/7");
+  const target_pr = pullRequestUrl("https://FORGE.test:443/Install/Org/Repo/pulls/7/?tab=files#review");
+  forge.seed({ repo: remote.url, url: canonical, branch, base: branchName("release"), commit: tip, draft: true });
+  const worker = await startWorker();
+  const { job, last } = await settled(await create({ target_pr }));
+  expect(job.target_pr).toBe(target_pr);
+  expect(last).toMatchObject({
+    branch,
+    pr: target_pr,
+    workspace: { branch, baseSha: tip },
+    result: { reason: "completed", pr: target_pr },
+  });
+  expect(only(worker.network.callsOf("job_finished")).params.result.pr).toBe(target_pr);
   expect(remote.history(branch)[0]?.parents).toEqual([tip]);
-  expect(forge.pullRequest(target_pr)).toMatchObject({ draft: false, body: MESSAGE, base: "release", commit: last.commit });
+  expect(forge.pullRequest(canonical)).toMatchObject({ draft: false, body: MESSAGE, base: "release", commit: last.commit });
   expect(forge.calls.map(({ method }) => method)).toEqual(["forge_read_pr", "forge_update_pr"]);
+});
+
+test("a target pull request in another repository is refused before preparing or pushing its branch", async () => {
+  const { remote, forge, startWorker, create, settled } = await startWorld();
+  const branch = branchName("feature");
+  const commit = remote.pushCommit(branch, { message: "Before", files: { "b.txt": "b" } });
+  const repo = repositoryUrl("https://example.test/other.git");
+  const target_pr = forge.seed({ repo, branch, base: MAIN, commit, draft: true, body: "Original" });
+  const worker = await startWorker();
+  const { last } = await settled(await create({ target_pr }));
+
+  expect(last.result).toMatchObject({ reason: "failed", summary: expect.stringContaining("job repository") });
+  expect(worker.machine.countOf("environment.prepare")).toBe(0);
+  expect(remote.tip(branch)).toBe(commit);
+  expect(forge.pullRequest(target_pr)).toMatchObject({ body: "Original", draft: true });
 });
 
 test("a target pull request gets the final message also without changes", async () => {
@@ -409,6 +433,7 @@ test("a competing push is merged, without a second checkpoint", async () => {
   expect(remote.readFile(branch, "gone.txt")).toBeNull();
   expect(forge.pullRequest(target_pr)).toMatchObject({ body: merged, commit: last.commit });
   expect(worker.machine.publishingRunsOf(last.id)).toHaveLength(3);
+  expect(worker.machine.publishingRunsOf(last.id)[1]?.prompt).toContain(competing);
   expect(worker.machine.transfers).toHaveLength(1);
   expect(worker.network.callsOf("job_publishing")).toHaveLength(1);
 });
@@ -689,7 +714,7 @@ test("a pull request that was found is not updated while the worker is disconnec
   expect(forge.pullRequest(url)).toMatchObject({ draft: false, body: MESSAGE });
 });
 
-test("a pull request that is open already is reused", async () => {
+test("a collision reuses the pull request with the same head and destination", async () => {
   const { remote, base, forge, startWorker, create, settled, callOf } = await startWorld();
   const worker = await startWorker();
   const release = Promise.withResolvers<null>();
@@ -697,11 +722,13 @@ test("a pull request that is open already is reused", async () => {
   const id = await create();
   await callOf(worker, "job_publishing");
   const { branch } = only(worker.network.callsOf("job_started")).params.workspace;
+  const other = forge.seed({ repo: remote.url, branch, base: branchName("release"), commit: base, draft: true, body: "Release" });
   const url = forge.seed({ repo: remote.url, branch, base: MAIN, commit: base, draft: true, body: "Old" });
   release.resolve(null);
   const { last } = await settled(id);
   expect(last).toMatchObject({ pr: url, result: { reason: "completed" } });
   expect(forge.pullRequest(url)).toMatchObject({ draft: false, body: MESSAGE, commit: last.commit });
+  expect(forge.pullRequest(other)).toMatchObject({ draft: true, body: "Release" });
   expect(forge.calls.map(({ method }) => method)).toEqual(["forge_create_pr", "forge_find_pr", "forge_update_pr"]);
 });
 
@@ -774,9 +801,9 @@ test.each([
   const { remote, forge, startWorker, create, settled } = await startWorld();
   const branch = branchName("feature");
   const commit = remote.pushCommit(branch, { message: "Before", files: { "b.txt": "b" } });
-  const target_pr = forge.seed({ repo: remote.url, branch, base: MAIN, commit });
+  const target_pr = forge.seed({ repo: remote.url, url: pullRequestUrl("https://forge.test/org/repo/pull/7"), branch, base: MAIN, commit });
   const worker = await startWorker();
-  const other = pullRequestUrl("https://forge.test/pulls/other");
+  const other = pullRequestUrl("https://forge.test/Org/Repo/pull/8?tab=files");
   for (let time = 0; time < times; time += 1) forge.alterNext("forge_update_pr", { url: other });
   const { last } = await settled(await create({ target_pr }));
   expect(last.result?.reason).toBe(reason);

@@ -2,7 +2,7 @@ import { JSONRPCErrorException, type JSONRPCErrorResponse } from "json-rpc-2.0";
 import schema from "../../../docs/design/wire-v0.schema.json" with { type: "json" };
 import type { ErrorCode, Refusal } from "./rpc-types.ts";
 import type { JobId } from "./types.ts";
-import { compile, explain, refTo, WireViolation } from "./validators.ts";
+import { compile, explain, refTo, requireDefName, WireViolation } from "./validators.ts";
 
 /** docs/design/wire-v0.md, 2.3. */
 const HTTP_STATUS = {
@@ -43,7 +43,7 @@ const refusals = new Map(
       properties: {
         code: { const: Number(code) },
         message: { type: "string" },
-        data: { allOf: [refTo(data), { properties: { reason: { const: reason } } }] },
+        data: { allOf: [refTo(requireDefName(data)), { properties: { reason: { const: reason } } }] },
       },
     }),
   ]),

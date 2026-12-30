@@ -13,6 +13,7 @@
     "@nirvana/local-execution": "workspace:*",
     "@nirvana/runtime": "workspace:*",
     "@nirvana/wire": "workspace:*",
-    "@nirvana/worker": "workspace:*"
+    "@nirvana/worker": "workspace:*",
+    "@nirvana/workspace": "workspace:*"
   }
 }

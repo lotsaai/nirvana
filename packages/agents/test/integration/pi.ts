@@ -10,14 +10,24 @@ export const freeText = true;
 export const { storage, readTranscript, sessionWrittenAt, isSessionStored, replyDeliveries } = sessions(name);
 
 export async function credentials(root: string, endpoint?: string): Promise<Record<string, string>> {
-  if (!endpoint) return { OPENROUTER_API_KEY: openRouterKey(), NIRVANA_IT_MODEL: model };
-  const isolated = join(root, "fault-provider");
-  await Bun.write(join(isolated, "models.json"), JSON.stringify({ providers: { openrouter: { baseUrl: endpoint } } }));
-  await Bun.write(join(isolated, "settings.json"), JSON.stringify({ retry: { maxRetries: 2, baseDelayMs: 10 } }));
-  return { OPENROUTER_API_KEY: "local-only", PI_CODING_AGENT_DIR: isolated, NIRVANA_IT_MODEL: model };
+  const isolated = join(root, endpoint ? "fault-provider" : "live-provider");
+  if (endpoint) await Bun.write(join(isolated, "models.json"), JSON.stringify({ providers: { openrouter: { baseUrl: endpoint } } }));
+  await Bun.write(
+    join(isolated, "settings.json"),
+    JSON.stringify({
+      defaultProvider: "openrouter",
+      defaultModel: model,
+      ...(endpoint ? { retry: { maxRetries: 2, baseDelayMs: 10 } } : {}),
+    }),
+  );
+  return { OPENROUTER_API_KEY: endpoint ? "local-only" : openRouterKey(), PI_CODING_AGENT_DIR: isolated, NIRVANA_IT_MODEL: model };
 }
 
-const create: Factory = ({ role, env }) => createAgent(name, { model: `openrouter/${model}`, publishing: role === "publishing", env });
+const create: Factory = ({ role, env, workspace }) =>
+  createAgent(name, {
+    env,
+    ...(role === "publishing" ? { publishing: true, workExecution: workspace.executionId } : { model: `openrouter/${model}` }),
+  });
 export default create;
 
 export function turns(transcript: Transcript) {

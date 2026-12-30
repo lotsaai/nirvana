@@ -1,12 +1,13 @@
-import type { CommitId, PullRequest, PullRequestUrl } from "@nirvana/wire";
+import { type CommitId, type PullRequest, pullRequestIdentity, type PullRequestUrl } from "@nirvana/wire";
 import type { Execution } from "../execution";
 import { whileConfirmed } from "../leases";
 import { mismatchOf, problemOf } from "./rules.ts";
 import type { Forge, IntendedPullRequest } from "./types.ts";
 
-/** The forge can have answered about another pull request, whose address would then be reported. */
 function requireSame(pr: PullRequest, url: PullRequestUrl): void {
-  if (pr.url !== url) throw new Error(`the forge returned the pull request ${pr.url} instead of ${url}`);
+  if (pullRequestIdentity(pr.url) !== pullRequestIdentity(url)) {
+    throw new Error(`the forge returned the pull request ${pr.url} instead of ${url}`);
+  }
 }
 
 /** Every call waits until the worker is connected and has the lease, and is given up when that ends. */
@@ -17,7 +18,8 @@ async function call<T>({ effects, lease }: Execution, operation: (forge: Forge, 
 
 /** The pull request that the job names, which has to accept work. */
 export async function readTarget(execution: Execution, url: PullRequestUrl): Promise<PullRequest> {
-  const pr = await call(execution, (forge, signal) => forge.read(url, signal));
+  const { repo } = execution.record.grant.job;
+  const pr = await call(execution, (forge, signal) => forge.read({ repo, url }, signal));
   requireSame(pr, url);
   if (!pr.open) throw new Error(`the pull request ${url} is closed`);
   if (pr.is_from_fork) throw new Error(`the pull request ${url} is from a fork, to which nothing can be pushed`);
@@ -42,22 +44,22 @@ export async function publishPullRequest(
   const { job, publishing } = execution.record.grant;
   const { repo } = job;
   const { branch, base, title, body, draft, commit } = intended;
-  const accept = async (pr: PullRequest): Promise<PullRequestUrl> => {
+  const accept = async (pr: PullRequest, url = pr.url): Promise<PullRequestUrl> => {
     const problem = problemOf(pr, intended);
     if (problem !== null) throw new Error(`the pull request ${pr.url} is not as intended: ${problem}`);
     await requireCommit(execution, pr, commit);
-    return pr.url;
+    return url;
   };
   const update = async (url: PullRequestUrl): Promise<PullRequestUrl> => {
     const pr = await call(execution, (forge, signal) => forge.update({ url, body, draft }, signal));
     requireSame(pr, url);
-    return accept(pr);
+    return accept(pr, url);
   };
 
   if (job.target_pr !== null) return update(job.target_pr);
   if (base === null) throw new Error("a new pull request needs a base");
   const reuse = async (): Promise<PullRequestUrl | null> => {
-    const pr = await call(execution, (forge, signal) => forge.find({ repo, branch }, signal));
+    const pr = await call(execution, (forge, signal) => forge.find({ repo, branch, base }, signal));
     if (!pr) return null;
     // Another pull request than this one is not touched, although the forge has found it for the branch.
     const mismatch = mismatchOf(pr, intended);

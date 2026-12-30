@@ -111,6 +111,31 @@ test("a worker is not given a job whose last attempt it still holds, and that jo
   expect(await jobsOf(worker.claim(held))).toContain(job);
 });
 
+test("a batch skips a live publication and its own expired attempt, and reassigns an expired publication", async () => {
+  const { create, join, executionsOf, time } = await startPlane({ leaseTtlSeconds: 2 });
+  const publisher = await join();
+  const claimant = await join();
+  const expired = await create({ ...JOB, priority: 80 });
+  const published = await publisher.claimAndPublish();
+  const held = await create({ ...JOB, priority: 90 });
+  const own = await claimant.claimOne();
+  await time.advance(1000);
+  const active = await create({ ...JOB, priority: 100 });
+  const live = await publisher.claimAndPublish();
+  await time.advance(1000);
+  const fresh = await create();
+
+  const grants = await claimant.claim({ slots: 2, execution_ids: [own.execution_id] });
+  expect(grants).toMatchObject([
+    { job: { id: expired, status: "publishing" }, publishing: { work_execution_id: published.execution_id } },
+    { job: { id: fresh, status: "leased" } },
+  ]);
+  expect(await executionsOf(active)).toMatchObject([{ id: live.execution_id }]);
+  expect(await executionsOf(held)).toMatchObject([{ id: own.execution_id }]);
+  expect(await publisher.renew(published)).toMatchObject({ status: "stale" });
+  expect(await publisher.renew(live)).toMatchObject({ status: "active" });
+});
+
 test("a claim that names an execution which is not the worker's own is refused, and claims nothing", async () => {
   const { create, join, jobOf, executionsOf, expiry, newExecutionId } = await startPlane({ leaseTtlSeconds: 1 });
   const former = await join();

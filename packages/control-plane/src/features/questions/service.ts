@@ -14,7 +14,7 @@ import type {
 } from "@nirvana/wire";
 import { pageOf } from "../../lib/pages.ts";
 import { timestampOf } from "../../lib/time.ts";
-import { addJob, type Creation, findCreated, getJob, latestContinuation, requireFreePr } from "../jobs";
+import { addJob, type Creation, findCreated, getJob, requireFreePr } from "../jobs";
 import type { ControlRecords, Operation } from "../state";
 import type { AskedQuestion, StoredQuestion } from "./types.ts";
 
@@ -30,8 +30,7 @@ export function storeQuestion(asked: AskedQuestion, operation: Operation): void 
 }
 
 export function listQuestions(params: PageParams<CommentId>, { records }: Operation): QuestionListResult {
-  const open = records.questions().filter(({ isAnswered }) => !isAnswered);
-  const { items, next } = pageOf(open, ({ comment }) => comment, params);
+  const { items, next } = pageOf(records.questions, ({ comment }) => comment, params);
   return {
     items: items.map(({ comment, job, question, createdAt }) => ({
       comment_id: comment,
@@ -46,7 +45,11 @@ export function listQuestions(params: PageParams<CommentId>, { records }: Operat
 
 export function listComments({ job_id: job, ...params }: CommentListParams, { records }: Operation): CommentListResult {
   getJob(records, job);
-  return pageOf(records.commentsOf(job), ({ id }) => id, params);
+  return pageOf(
+    (after, limit) => records.commentsOf(job, after, limit),
+    ({ id }) => id,
+    params,
+  );
 }
 
 function questionOf(records: ControlRecords, job: JobId): StoredQuestion {
@@ -91,7 +94,7 @@ export function resumeReply({ key, reply_id }: ReplyResumeParams, operation: Ope
   const created = findCreated(records, creation);
   if (created) return { job_id: created.id };
   const { asked } = findReply(records, reply_id);
-  const latest = latestContinuation(records, reply_id);
+  const latest = records.latestContinuation(reply_id)?.job;
   if (latest && latest.status !== "failed" && latest.status !== "cancelled") throw refuse(-32010);
   return { job_id: continueJob(asked, reply_id, creation, operation) };
 }

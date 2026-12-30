@@ -1,12 +1,12 @@
 import { refuse } from "@nirvana/wire";
-import type { Job, LeaseAcquireParams, LeaseAcquireResult, LeaseGrant, RequiredTags, WorkerRole, WorkerTags } from "@nirvana/wire";
+import type { Job, JobId, LeaseAcquireParams, LeaseAcquireResult, LeaseGrant, RequiredTags, WorkerRole, WorkerTags } from "@nirvana/wire";
 import { compareIds } from "../../lib/pages.ts";
 import { secondsAfter, timestampOf } from "../../lib/time.ts";
 import { requireRegistered, type WorkerConnection } from "../connections";
 import { announceRemaining, setJobStatus } from "../jobs";
 import { findReply } from "../questions";
 import type { ControlRecords, Operation } from "../state";
-import { release, unreleasedOf, workOf } from "./attempts.ts";
+import { release } from "./attempts.ts";
 import { expireLeases } from "./service.ts";
 import type { Attempt } from "./types.ts";
 
@@ -29,26 +29,39 @@ const inOrderOf =
     return b.priority - a.priority || heavier[role] || compareIds(a.id, b.id);
   };
 
-function selectJobs(records: ControlRecords, { tags, capacity, slots, execution_ids }: LeaseAcquireParams): readonly Job[] {
-  const { role = "neutral" } = tags;
-  const held = new Set(execution_ids);
-  const candidates = records
-    .jobsWithStatus(["queued", "publishing"])
-    .map(({ job }) => job)
-    .filter((job) => {
-      if (job.weight > capacity || !matches(job.required_tags, tags)) return false;
-      // A job that was claimed before keeps its last attempt unreleased until it is claimed again.
-      const last = unreleasedOf(records, job.id);
-      return (job.status === "queued" || last?.lease === "expired") && !(last && held.has(last.id));
-    })
-    .toSorted(inOrderOf(role));
+interface Candidate {
+  readonly job: Job;
+  previous?: Attempt;
+}
 
-  const selected: Job[] = [];
+function selectJobs(records: ControlRecords, { tags, capacity, slots, execution_ids }: LeaseAcquireParams): readonly Candidate[] {
+  const { role = "neutral" } = tags;
+  const candidates = new Map<JobId, Candidate>();
+  for (const { job } of records.jobsWithStatus(["queued", "publishing"])) {
+    if (job.weight <= capacity && matches(job.required_tags, tags)) candidates.set(job.id, { job });
+  }
+  if (candidates.size === 0) return [];
+
+  // A job keeps its last attempt unreleased until it is claimed again.
+  for (const attempt of records.unreleasedAttempts()) {
+    const candidate = candidates.get(attempt.job);
+    if (candidate) candidate.previous = attempt;
+  }
+  const held = new Set(execution_ids);
+  const eligible: Candidate[] = [];
+  for (const candidate of candidates.values()) {
+    const { job, previous } = candidate;
+    if ((job.status !== "queued" && previous?.lease !== "expired") || (previous && held.has(previous.id))) continue;
+    eligible.push(candidate);
+  }
+
+  const order = inOrderOf(role);
+  const selected: Candidate[] = [];
   let free = slots;
-  for (const job of candidates) {
-    if (job.weight <= free) {
-      selected.push(job);
-      free -= job.weight;
+  for (const candidate of eligible.sort((a, b) => order(a.job, b.job))) {
+    if (candidate.job.weight <= free) {
+      selected.push(candidate);
+      free -= candidate.job.weight;
     } else if (role !== "light") {
       break;
     }
@@ -59,10 +72,11 @@ function selectJobs(records: ControlRecords, { tags, capacity, slots, execution_
 interface Claim {
   readonly attempt: Attempt;
   readonly grant: LeaseGrant;
+  readonly previous: Attempt | undefined;
 }
 
 /** The attempt and the grant for a job that was selected. */
-function prepareClaim(job: Job, { worker, peer }: WorkerConnection, operation: Operation): Claim {
+function prepareClaim({ job, previous }: Candidate, { worker, peer }: WorkerConnection, operation: Operation): Claim {
   const { records, identities, checkpoints, now, settings } = operation;
   const createdAt = timestampOf(now);
   const urlExpiresAt = timestampOf(secondsAfter(now, settings.checkpointUrlTtl));
@@ -87,8 +101,11 @@ function prepareClaim(job: Job, { worker, peer }: WorkerConnection, operation: O
     checkpoint_upload: checkpoints.grantUpload(attempt.id, urlExpiresAt, peer.origin),
   });
 
-  // Also for a continuation: what is left to do is to publish, and not to resume.
-  const work = workOf(records, job.id);
+  // A publication retry carries the original work's execution ID.
+  let work: Attempt | null | undefined;
+  if (job.status === "publishing" && previous) {
+    work = previous.published ? previous : previous.source && records.attempt(previous.source);
+  }
   if (work?.started) {
     const attempt = newAttempt(work.id);
     const publishing = {
@@ -96,12 +113,12 @@ function prepareClaim(job: Job, { worker, peer }: WorkerConnection, operation: O
       branch: work.started.workspace.branch,
       checkpoint_download: checkpoints.grantDownload(work.id, urlExpiresAt, peer.origin),
     };
-    return { attempt, grant: { ...leaseOf(attempt), job: { ...job, status: "publishing" }, publishing } };
+    return { attempt, previous, grant: { ...leaseOf(attempt), job: { ...job, status: "publishing" }, publishing } };
   }
 
   if (job.reply_id === null) {
     const attempt = newAttempt(null);
-    return { attempt, grant: { ...leaseOf(attempt), job: { ...job, status: "leased", reply_id: null } } };
+    return { attempt, previous, grant: { ...leaseOf(attempt), job: { ...job, status: "leased", reply_id: null } } };
   }
 
   const { reply, asked } = findReply(records, job.reply_id);
@@ -114,12 +131,11 @@ function prepareClaim(job: Job, { worker, peer }: WorkerConnection, operation: O
     reply: { id: reply.id, text: reply.text },
     checkpoint_download: checkpoints.grantDownload(question.execution_id, urlExpiresAt, peer.origin),
   };
-  return { attempt, grant: { ...leaseOf(attempt), job: { ...job, status: "leased", reply_id: job.reply_id }, resume } };
+  return { attempt, previous, grant: { ...leaseOf(attempt), job: { ...job, status: "leased", reply_id: job.reply_id }, resume } };
 }
 
 /** Replaces the last attempt of the job, whose lease has expired. */
-function applyClaim(records: ControlRecords, { attempt, grant }: Claim): void {
-  const previous = unreleasedOf(records, attempt.job);
+function applyClaim(records: ControlRecords, { attempt, grant, previous }: Claim): void {
   if (previous) release(records, previous, "reassigned");
   records.saveAttempt(attempt);
   setJobStatus(records, attempt.job, grant.job.status);
@@ -133,8 +149,8 @@ export function acquireLeases(params: LeaseAcquireParams, connection: WorkerConn
   expireLeases(operation);
   const selected = selectJobs(records, params);
   // Every grant is made before the first job is claimed, so a refusal claims none.
-  const claims = selected.map((job) => prepareClaim(job, connection, operation));
+  const claims = selected.map((candidate) => prepareClaim(candidate, connection, operation));
   for (const claim of claims) applyClaim(records, claim);
-  if (selected.some(({ status }) => status === "queued")) announceRemaining(operation);
+  if (selected.some(({ job }) => job.status === "queued")) announceRemaining(operation);
   return { lease_ttl: settings.leaseTtl, notify_interval: settings.announcements.interval, leases: claims.map(({ grant }) => grant) };
 }

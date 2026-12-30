@@ -4,7 +4,6 @@ import type { JobPublishingParams, WorkerResultInputWire } from "@nirvana/wire";
 import { ASKING, CANCELLED, COMMIT, COMPLETED, FAILED, JOB, REPO, USAGE, refused, startPlane, workspaceOf } from "../src/plane.ts";
 
 const PR = pullRequestUrl("https://forge.test/pr/1");
-const OTHER_PR = pullRequestUrl("https://forge.test/pr/2");
 
 test("a job runs from its claim to its result", async () => {
   const { create, join, jobOf, executionsOf, upload } = await startPlane();
@@ -142,9 +141,10 @@ test("a report is refused when the state of the job rules it out", async () => {
 });
 
 test("a result whose members contradict its reason or the PR is refused, and settles nothing", async () => {
-  const { create, join, jobOf, newKey } = await startPlane();
+  const { create, join, jobOf, executionsOf, newKey } = await startPlane();
   const worker = await join();
-  const job = await create({ title: "", prompt: "p", repo: REPO, target_pr: PR });
+  const target_pr = pullRequestUrl("https://forge.test/Install/Org/Repo/pull/7/?tab=files#review");
+  const job = await create({ title: "", prompt: "p", repo: REPO, target_pr });
   const grant = await worker.claimAndPublish();
   const { question } = ASKING;
   if (!question) throw new Error("expected a question");
@@ -158,13 +158,16 @@ test("a result whose members contradict its reason or the PR is refused, and set
     { ...FAILED, pr: PR },
     { ...FAILED, question },
     { ...CANCELLED, pr: PR },
-    { ...COMPLETED, commit: COMMIT, pr: OTHER_PR },
+    { ...COMPLETED, commit: COMMIT, pr: pullRequestUrl("https://forge.test/Install/org/repo/pull/8") },
+    { ...COMPLETED, commit: COMMIT, pr: pullRequestUrl("https://forge.test/install/org/repo/pull/7") },
   ];
   const key = newKey();
   for (const result of contradictions) await refused(worker.finish(grant, result, key), -32602);
   expect((await jobOf(job)).status).toBe("publishing");
   // A refused finish is not recorded, so its key is still new.
-  expect(await worker.finish(grant, { ...COMPLETED, commit: COMMIT, pr: PR }, key)).toEqual({});
+  const equivalent = pullRequestUrl("https://FORGE.test:443/Install/org/repo/pull/7");
+  expect(await worker.finish(grant, { ...COMPLETED, commit: COMMIT, pr: equivalent }, key)).toEqual({});
+  expect((await executionsOf(job))[0]).toMatchObject({ pr: target_pr, result: { reason: "completed", pr: target_pr } });
 });
 
 test("a result cannot name the PR of another job that has not ended", async () => {

@@ -1,5 +1,6 @@
 export { ERROR_CODES, httpStatus, RefusalError, refuse, refusePrConflict } from "./errors.ts";
 export { ADMIN_METHODS, FORGE_METHODS, WORKER_METHODS } from "./methods.ts";
+export { pullRequestIdentity, pullRequestParts } from "./pull-request.ts";
 export { type Checked, checkResultValid, checkResultWire, renderQuestions } from "./results.ts";
 export {
   createWireClient,
@@ -25,6 +26,7 @@ export {
   branchName,
   commentId,
   commitId,
+  compile,
   DEF_NAMES,
   encodeDef,
   executionId,
@@ -34,9 +36,11 @@ export {
   leaseId,
   parseAgentCommand,
   parseAgentEvent,
+  parseAs,
   parseCheckpointResult,
   parseDef,
   pullRequestUrl,
+  refTo,
   repositoryUrl,
   subscriptionId,
   timestamp,

@@ -45,7 +45,7 @@ test("commits and rolls back the job, its key and its unfinished index together"
     expect(r.jobsWithStatus(["queued", "completed"])).toEqual([ended]);
     expect(r.jobByKey(key)).toEqual(ended);
     r.deleteJob(id);
-    expect(r.jobs()).toEqual([]);
+    expect(r.jobs(undefined, 1)).toEqual([]);
     expect(r.jobByKey(key)).toBeNull();
     r.saveJob(row);
     r.deleteJob(id);
@@ -92,10 +92,10 @@ test("comments, questions and announcement history persist only on commit", asyn
     }),
   ).rejects.toThrow("cannot wait");
   await state.transaction((r) => {
-    expect(r.commentsOf(id)).toEqual([comment]);
-    expect(r.commentsOf(jobId("01950000-0000-7000-8000-000000000004"))).toEqual([]);
+    expect(r.commentsOf(id, undefined, 1)).toEqual([comment]);
+    expect(r.commentsOf(jobId("01950000-0000-7000-8000-000000000004"), undefined, 1)).toEqual([]);
     expect(r.comment(comment.id)).toEqual(comment);
-    expect(r.questions()).toEqual([question]);
+    expect(r.questions(undefined, 1)).toEqual([question]);
     expect(r.question(id)).toEqual(question);
     expect(r.announcements()).toEqual([created]);
   });
@@ -108,5 +108,5 @@ test("even empty scans and writes reject use of expired transaction handles", as
   expect(() => records.unreleasedAttempts()).toThrow("transaction has ended");
   expect(() => records.job(id)).toThrow("transaction has ended");
   expect(() => records.saveJob(row)).toThrow("transaction has ended");
-  expect(await state.transaction((r) => r.jobs())).toEqual([]);
+  expect(await state.transaction((r) => r.jobs(undefined, 1))).toEqual([]);
 });

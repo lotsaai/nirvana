@@ -1,0 +1,11 @@
+{
+  "name": "@nirvana/cli",
+  "private": true,
+  "bin": {
+    "nirvana": "./src/cli.ts"
+  },
+  "type": "module",
+  "dependencies": {
+    "@nirvana/wire": "workspace:*"
+  }
+}

@@ -42,7 +42,7 @@ test("a created pull request is returned, and one that is open already is a refu
 test("any other refusal fails the call", async () => {
   const { forge } = answering({ error: { code: -32603, message: "transient_error", data: { reason: "transient_error" } } });
   await expect(forge.create(REQUEST, signal)).rejects.toThrow();
-  await expect(forge.read(PR.url, signal)).rejects.toThrow();
+  await expect(forge.read({ repo: REQUEST.repo, url: PR.url }, signal)).rejects.toThrow();
 });
 
 test("find, read and update send the exact PR selectors and return the forge receipt", async () => {
@@ -54,8 +54,8 @@ test("find, read and update send the exact PR selectors and return the forge rec
   });
   const query = { repo: REQUEST.repo, branch: REQUEST.branch };
   const update = { url: PR.url, draft: true };
-  expect<object | null>(await forge.find(query, signal)).toEqual(PR);
-  expect<object>(await forge.read(PR.url, signal)).toEqual(PR);
+  expect<object | null>(await forge.find({ ...query, base: REQUEST.base }, signal)).toEqual(PR);
+  expect<object>(await forge.read({ repo: REQUEST.repo, url: PR.url }, signal)).toEqual(PR);
   expect<object>(await forge.update(update, signal)).toEqual({ ...PR, draft: true });
   expect(calls).toEqual([
     { method: "forge_find_pr", params: query },
@@ -75,7 +75,7 @@ test("cancelling a pending forge read interrupts the transport", async () => {
         started.resolve(null);
       }),
   );
-  const read = forge.read(PR.url, abort.signal);
+  const read = forge.read({ repo: REQUEST.repo, url: PR.url }, abort.signal);
   await started.promise;
   abort.abort(new Error("lease lost"));
   await expect(read).rejects.toThrow("lease lost");

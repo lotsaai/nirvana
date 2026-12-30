@@ -1,8 +1,8 @@
-import { rmSync } from "node:fs";
 import { commitId } from "@nirvana/wire";
 import type { CommitId, WorkspaceMeta } from "@nirvana/wire";
 import type { BaselineFacts, WorkspaceFacts } from "@nirvana/worker";
 import { runChecked } from "./lib/commands.ts";
+import { removeTree } from "./lib/files.ts";
 import {
   changedFiles,
   exclusively,
@@ -23,6 +23,8 @@ const JJ = ["jj", "--no-pager", "--color=never", "--config=snapshot.max-new-file
 const jj = async (mirror: Mirror, cwd: string, args: readonly string[]): Promise<string> =>
   (await runChecked([...JJ, ...args], optionsFor(mirror, cwd))).toString().trimEnd();
 
+export const workspaceHub = (path: string): string => `${path}.jj`;
+
 /** Makes the workspace on its branch. */
 export async function createWorkspace(mirror: Mirror, { driver, path, branch, baseSha }: WorkspaceMeta): Promise<void> {
   const repoPath = mirrorPath(mirror);
@@ -32,15 +34,18 @@ export async function createWorkspace(mirror: Mirror, { driver, path, branch, ba
       return;
     }
     await git(mirror, ["update-ref", `refs/heads/${branch}`, baseSha]);
-    await jj(mirror, repoPath, ["git", "init", "--git-repo", repoPath, path]);
-    await jj(mirror, path, ["new", baseSha]);
+    const hub = workspaceHub(path);
+    await jj(mirror, repoPath, ["git", "init", "--git-repo", repoPath, hub]);
+    await jj(mirror, hub, ["workspace", "add", "--colocate", "-r", `commit_id(${baseSha})`, path]);
+    await git(mirror, ["switch", "--quiet", branch], path);
   });
 }
 
 /** Removes the workspace with all that is in it, and its branch in the mirror. Nothing may be running in it. */
-export async function destroyWorkspace(from: Mirror, { path, branch }: WorkspaceMeta): Promise<void> {
+export async function destroyWorkspace(from: Mirror, { driver, path, branch }: WorkspaceMeta): Promise<void> {
   const mirror = { ...from, signal: NEVER };
-  rmSync(path, { recursive: true, force: true });
+  removeTree(path);
+  if (driver === "jj") removeTree(workspaceHub(path));
   await exclusively(mirror, async () => {
     // Git keeps one that it was making locked, which `prune` leaves alone. There is none to remove otherwise.
     await tryGit(mirror, ["worktree", "remove", "--force", "--force", path]);
@@ -66,12 +71,14 @@ export async function resetWorkspace(
   snapshot: string | null,
 ): Promise<void> {
   if (driver === "jj") {
-    // What was fetched into the mirror since is not known to jj yet.
-    await jj(mirror, path, ["git", "import"]);
-    await jj(mirror, path, ["new", commit]);
-    if (snapshot !== null) await jj(mirror, path, ["restore", "--from", snapshot]);
-    await jj(mirror, path, ["bookmark", "set", branch, "-r", commit, "--allow-backwards"]);
-    await jj(mirror, path, ["git", "export"]);
+    await exclusively(mirror, async () => {
+      // What was fetched into the mirror since is not known to jj yet.
+      await jj(mirror, path, ["git", "import"]);
+      await jj(mirror, path, ["new", commit]);
+      if (snapshot !== null) await jj(mirror, path, ["restore", "--from", snapshot]);
+      await jj(mirror, path, ["bookmark", "set", branch, "-r", commit, "--allow-backwards"]);
+      await jj(mirror, path, ["git", "export"]);
+    });
     return;
   }
   await git(mirror, ["checkout", "--quiet", "--force", "-B", branch, commit], path);
@@ -129,7 +136,7 @@ export async function compareWithBase(mirror: Mirror, { baseSha }: WorkspaceMeta
 /** What is in the workspace. It is compared with the base as the snapshot has it, or as the head does without one. */
 export async function workspaceFacts(mirror: Mirror, workspace: WorkspaceMeta, snapshot: string | null): Promise<WorkspaceFacts> {
   const { driver, path, branch, baseSha } = workspace;
-  if (driver === "jj") await jj(mirror, path, ["git", "export"]);
+  if (driver === "jj") await exclusively(mirror, () => jj(mirror, path, ["git", "export"]));
   const { head, ...leftovers } = await (driver === "jj" ? leftoversOfJj(mirror, workspace) : leftoversOfGit(mirror, workspace));
   return {
     ...leftovers,

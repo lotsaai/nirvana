@@ -58,17 +58,35 @@ export function createState(): ObservedState {
     const find = <T>(table: ReadonlyMap<string, T>, accepts: (item: T) => boolean): readonly T[] =>
       copy([...table.values()].filter(accepts).reverse());
     const first = <T>(items: readonly T[]): T | null => items[0] ?? null;
+    function ordered<T>(rows: IteratorObject<T>, id: (row: T) => string, after: string | undefined, limit: number): T[] {
+      const remaining = after === undefined ? rows : rows.filter((row) => id(row) > after);
+      return copy(
+        remaining
+          .toArray()
+          .sort((a, b) => {
+            const left = id(a);
+            const right = id(b);
+            if (left === right) return 0;
+            return left < right ? -1 : 1;
+          })
+          .slice(0, limit),
+      );
+    }
     return {
       worker: (id) => copy(draft.workers.get(id) ?? null),
       workerByTokenHash: (hash) => first(find(draft.workers, ({ tokenHash }) => tokenHash === hash)),
-      workers: () => find(draft.workers, () => true),
+      workers: (after, limit) => ordered(draft.workers.values(), (worker) => worker.id, after, limit),
       saveWorker(worker) {
         writes.push({ kind: "worker", value: copy(worker) });
         draft.workers.set(worker.id, copy(worker));
       },
       job: (id) => copy(draft.jobs.get(id) ?? null),
       jobByKey: (key) => first(find(draft.jobs, ({ creation }) => creation.key === key)),
-      jobs: () => find(draft.jobs, () => true),
+      latestContinuation(reply) {
+        const matches = draft.jobs.values().filter(({ job }) => job.reply_id === reply);
+        return copy(matches.reduce<JobRecord | null>((last, row) => (last && last.job.id > row.job.id ? last : row), null));
+      },
+      jobs: (after, limit) => ordered(draft.jobs.values(), (record) => record.job.id, after, limit),
       jobsWithStatus: (statuses) => find(draft.jobs, ({ job }) => statuses.includes(job.status)),
       saveJob(record) {
         const key = record.creation.key;
@@ -101,13 +119,25 @@ export function createState(): ObservedState {
         draft.attempts.set(attempt.id, copy(attempt));
       },
       comment: (id) => copy(draft.comments.get(id) ?? null),
-      commentsOf: (id) => find(draft.comments, ({ job_id }) => job_id === id),
+      commentsOf: (id, after, limit) =>
+        ordered(
+          draft.comments.values().filter(({ job_id }) => job_id === id),
+          (comment) => comment.id,
+          after,
+          limit,
+        ),
       saveComment(comment) {
         writes.push({ kind: "comment", value: copy(comment) });
         draft.comments.set(comment.id, copy(comment));
       },
       question: (id) => copy(draft.questions.get(id) ?? null),
-      questions: () => find(draft.questions, () => true),
+      questions: (after, limit) =>
+        ordered(
+          draft.questions.values().filter(({ isAnswered }) => !isAnswered),
+          (question) => question.comment,
+          after,
+          limit,
+        ),
       saveQuestion(question) {
         writes.push({ kind: "question", value: copy(question) });
         draft.questions.set(question.job, copy(question));

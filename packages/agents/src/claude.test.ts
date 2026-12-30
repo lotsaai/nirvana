@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -11,7 +11,9 @@ import {
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import type { Workspace } from "@nirvana/workspace";
-import { createClaudeAdapter, readClaudeTranscript } from "./claude.ts";
+import { createClaudeAdapter } from "./claude.ts";
+import { SDK_ENV } from "./native.ts";
+import { isSessionStored, readTranscript, sessionWrittenAt } from "./index.ts";
 import type { AgentEvent, AgentSessionId, QuestionId } from "./types.ts";
 import { brand } from "../test/helpers.ts";
 
@@ -117,6 +119,7 @@ test("a run gives the session id, the tool call and its result, the usage and la
   const call = events.find((e) => e.type === "tool_call");
   const result = events.find((e) => e.type === "tool_result");
   expect(call?.name).toBe("Bash");
+  expect<object | undefined>(call?.input).toEqual({ command: "bash probe.sh", description: "Run probe.sh script" });
   expect(call?.callId).toBeString();
   expect<string | undefined>(result?.callId).toBe(call?.callId);
   expect(events.filter((e) => e.type === "usage")).toHaveLength(1);
@@ -124,6 +127,140 @@ test("a run gives the session id, the tool call and its result, the usage and la
   expect(seen.prompts).toEqual(["do it"]);
   expect(seen.options).toMatchObject({ cwd: ws.path, systemPrompt: { append: expect.stringMatching(/do not commit[^]*BE BRIEF$/u) } });
   expect(seen.options?.env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: "tok", ...env });
+});
+
+test.each(["init", "assistant"])("Claude refuses an explicit model substitution reported by %s", async (source) => {
+  const model = "anthropic/requested";
+  const substituted = "claude-haiku-5-5";
+  const messages = (await fixture("tool-completion")).map((m) => {
+    if (m.type === "system" && m.subtype === "init") return { ...m, model: source === "init" ? substituted : model };
+    if (m.type === "assistant") return { ...m, message: { ...m.message, model: source === "assistant" ? substituted : model } };
+    return m;
+  });
+  const { queryFn } = recording(messages);
+  const events = await collect(createClaudeAdapter({ queryFn, env, model }).start({ prompt: "x" }, ws));
+  expect(events.some((event) => event.type === "tool_call")).toBe(false);
+  expect(events.at(-1)).toEqual({
+    type: "result",
+    outcome: "failed",
+    summary: `claude model "${model}": SDK reported model "${substituted}" instead`,
+  });
+});
+
+test("Claude accepts a matching OpenRouter model despite the stderr notice", async () => {
+  const model = "~deepseek/deepseek-flash-latest";
+  const messages = (await fixture("tool-completion")).map((m) => {
+    if (m.type === "system" && m.subtype === "init") return { ...m, model };
+    if (m.type === "assistant") return { ...m, message: { ...m.message, model } };
+    return m;
+  });
+  const queryFn = async function* (args: QueryArgs) {
+    expect(args.options.model).toBe(model);
+    args.options.stderr?.(`[claude-code:unrecognized_model] ${JSON.stringify({ model, query_source: "sdk" })}\n`);
+    yield* recording(messages).queryFn(args);
+  };
+  expect((await collect(createClaudeAdapter({ queryFn, env, model }).start({ prompt: "x" }, ws))).at(-1)).toMatchObject({
+    outcome: "completed",
+  });
+});
+
+test.each([
+  ["sonnet", "claude-sonnet-4-6", "claude-sonnet-4-6-20260301"],
+  ["sonnet[1m]", "claude-sonnet-4-6[1m]", "claude-sonnet-4-6"],
+  ["sonnet[2m]", "claude-sonnet-4-6[2m]", "claude-sonnet-4-6"],
+  ["claude-sonnet-4-6[1M]", "claude-sonnet-4-6[1m]", "claude-sonnet-4-6"],
+  ["Claude-Sonnet-4-6", "claude-sonnet-4-6", "claude-sonnet-4-6-20260301"],
+  ["opusplan", "claude-opus-4-6", "claude-sonnet-4-6"],
+  ["claude-sonnet-4-6", "claude-sonnet-4-6", "claude-sonnet-4-6-20260301"],
+] as const)("Claude accepts alias or canonical model %s resolved to %s and %s", async (model, initModel, turnModel) => {
+  const messages = (await fixture("tool-completion")).map((m) => {
+    if (m.type === "system" && m.subtype === "init") return { ...m, model: initModel };
+    if (m.type === "assistant") return { ...m, message: { ...m.message, model: turnModel } };
+    return m;
+  });
+  const events = await collect(createClaudeAdapter({ queryFn: recording(messages).queryFn, env, model }).start({ prompt: "x" }, ws));
+  expect(events.at(-1)).toMatchObject({ outcome: "completed" });
+});
+
+test.each([
+  ["sonnet", "claude-haiku-5-5", "claude-haiku-5-5"],
+  ["sonnet[1m]", "claude-sonnet-4-6", "claude-sonnet-4-6"],
+  ["sonnet[1m]", "claude-sonnet-4-6[2m]", "claude-sonnet-4-6"],
+] as const)("Claude rejects mismatched family or dropped context tag for %s (%s)", async (model, initModel, turnModel) => {
+  const messages = (await fixture("tool-completion")).map((m) => {
+    if (m.type === "system" && m.subtype === "init") return { ...m, model: initModel };
+    if (m.type === "assistant") return { ...m, message: { ...m.message, model: turnModel } };
+    return m;
+  });
+  const events = await collect(createClaudeAdapter({ queryFn: recording(messages).queryFn, env, model }).start({ prompt: "x" }, ws));
+  expect(events.at(-1)).toMatchObject({ outcome: "failed", summary: expect.stringContaining("SDK reported model") });
+});
+
+test("Claude forwards default model overrides from process env", async () => {
+  expect(SDK_ENV.claude).toEqual(
+    expect.arrayContaining([
+      "ANTHROPIC_DEFAULT_SONNET_MODEL",
+      "ANTHROPIC_DEFAULT_OPUS_MODEL",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+      "ANTHROPIC_DEFAULT_FABLE_MODEL",
+      "CLAUDE_CODE_SUBAGENT_MODEL",
+    ]),
+  );
+  const customModel = "openrouter/anthropic/claude-sonnet-custom";
+  const messages = (await fixture("tool-completion")).map((m) => {
+    if (m.type === "system" && m.subtype === "init") return { ...m, model: customModel };
+    if (m.type === "assistant") return { ...m, message: { ...m.message, model: customModel } };
+    return m;
+  });
+  const events = await collect(
+    createClaudeAdapter({
+      queryFn: recording(messages).queryFn,
+      env: { ...env, ANTHROPIC_DEFAULT_SONNET_MODEL: customModel },
+      model: "sonnet",
+    }).start({ prompt: "x" }, ws),
+  );
+  expect(events.at(-1)).toMatchObject({ outcome: "completed" });
+});
+
+test("Claude preserves provider errors carried by a synthetic assistant message", async () => {
+  const model = "~deepseek/deepseek-flash-latest";
+  const messages = (await fixture("tool-completion")).map((m): SDKMessage => {
+    if (m.type === "system" && m.subtype === "init") return { ...m, model };
+    if (m.type === "assistant") {
+      return { ...m, error: "invalid_request" as const, message: { ...m.message, model: "<synthetic>", content: [] } };
+    }
+    if (m.type === "result" && m.subtype === "success") return { ...m, is_error: true, result: "contract rejection" };
+    return m;
+  });
+  const events = await collect(createClaudeAdapter({ queryFn: recording(messages).queryFn, env, model }).start({ prompt: "x" }, ws));
+  expect(events.at(-1)).toMatchObject({ outcome: "failed", summary: expect.stringContaining("contract rejection") });
+});
+
+test.each([{ input: { bad: NaN } }, { input: ["array"] }, { input: "scalar" }, { input: null }])(
+  "Claude does not emit malformed SDK tool input %j",
+  async ({ input }) => {
+    const messages = (await fixture("tool-completion")).map((m) =>
+      m.type === "assistant"
+        ? { ...m, message: { ...m.message, content: m.message.content.map((b) => (b.type === "tool_use" ? { ...b, input } : b)) } }
+        : m,
+    );
+    const events = await collect(createClaudeAdapter({ queryFn: recording(messages).queryFn, env }).start({ prompt: "x" }, ws));
+    expect(events.some((event) => event.type === "tool_call")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ outcome: "failed", summary: expect.stringContaining("SDK tool input must be a JSON object") });
+  },
+);
+
+test("Claude preserves nested JSON and own keys in tool input", async () => {
+  const input: object = JSON.parse('{"__proto__":{"nested":[true,null,3,{"text":"ok"}]}}');
+  const messages = (await fixture("tool-completion")).map((m) =>
+    m.type === "assistant"
+      ? { ...m, message: { ...m.message, content: m.message.content.map((b) => (b.type === "tool_use" ? { ...b, input } : b)) } }
+      : m,
+  );
+  const events = await collect(createClaudeAdapter({ queryFn: recording(messages).queryFn, env }).start({ prompt: "x" }, ws));
+  expect(JSON.stringify(events.find((event) => event.type === "tool_call")?.input)).toBe(
+    '{"__proto__":{"nested":[true,null,3,{"text":"ok"}]}}',
+  );
 });
 
 test("the environment of this process does not reach the agent", async () => {
@@ -143,8 +280,12 @@ test("a question is deferred and ends the run", async () => {
   expect(events.at(-1)).toEqual({
     type: "question",
     questionId: QUESTION_ID,
-    text: "Which color should I write to color.txt?",
-    options: ["Red: Write 'Red' to color.txt", "Blue: Write 'Blue' to color.txt"],
+    questions: [
+      {
+        text: "Which color should I write to color.txt?",
+        options: ["Red: Write 'Red' to color.txt", "Blue: Write 'Blue' to color.txt"],
+      },
+    ],
   });
   expect(await ask(seen.options, QUESTION_ID, [{ question: "q" }])).toMatchObject({ hookSpecificOutput: { permissionDecision: "defer" } });
 });
@@ -165,7 +306,10 @@ test("a request with several questions is one question, with every option in ord
   expect((await collect(adapter.start({ prompt: "x" }, ws))).at(-1)).toEqual({
     type: "question",
     questionId: QUESTION_ID,
-    text: "Which branch?\n- main: Development\n- release\n\nWhich region?\n- east\n- west",
+    questions: [
+      { text: "Which branch?", options: ["main: Development", "release"] },
+      { text: "Which region?", options: ["east", "west"] },
+    ],
   });
   expect(await ask(seen.options, "another", questions)).toMatchObject({ hookSpecificOutput: { permissionDecision: "defer" } });
   const answers = { "Which branch?": "release, in the east", "Which region?": "release, in the east" };
@@ -175,10 +319,60 @@ test("a request with several questions is one question, with every option in ord
   expect(await ask(seen.options, "t", [])).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
 });
 
+test.each([
+  [{ label: { value: "Blue" } }, "label"],
+  [{ label: "Blue", description: { text: "Use blue" } }, "description"],
+])("Claude rejects a malformed question option %j", async (option, field) => {
+  const messages = (await fixture("deferred-question")).map((m) =>
+    m.type === "result" && m.subtype === "success"
+      ? {
+          ...m,
+          deferred_tool_use: {
+            id: QUESTION_ID,
+            name: "AskUserQuestion",
+            input: { questions: [{ question: "Which?", options: [option] }] },
+          },
+        }
+      : m,
+  );
+  const events = await collect(createClaudeAdapter({ queryFn: recording(messages).queryFn, env }).start({ prompt: "x" }, ws));
+  expect(events.at(-1)).toMatchObject({ outcome: "failed", summary: expect.stringContaining(`question option ${field}`) });
+});
+
+test("Claude's SDK receives inherited transport and OS settings but no unrelated credentials", async () => {
+  const inherited = {
+    HTTP_PROXY: "http://proxy.invalid:8080",
+    HTTPS_PROXY: "http://proxy.invalid:8443",
+    NO_PROXY: "localhost",
+    SSL_CERT_FILE: join(dir, "ca.pem"),
+    NODE_EXTRA_CA_CERTS: join(dir, "extra-ca.pem"),
+    SYSTEMROOT: join(dir, "windows"),
+    USERPROFILE: join(dir, "profile"),
+    COMSPEC: join(dir, "cmd.exe"),
+    ANTHROPIC_AUTH_TOKEN: "gateway-test-token",
+    CLAUDE_CODE_OAUTH_TOKEN: "claude-test-token",
+  };
+  const ambient = { ...inherited, NIRVANA_WORKER_TOKEN: "worker-test-token", PI_CODING_AGENT_DIR: join(dir, "pi") };
+  const before = Object.entries(ambient).map(([key]) => [key, process.env[key]] as const);
+  Object.assign(process.env, ambient);
+  try {
+    const { seen, queryFn } = recording(await fixture("tool-completion"));
+    await collect(createClaudeAdapter({ queryFn, env }).start({ prompt: "x" }, ws));
+    expect(seen.options?.env).toMatchObject({ ...inherited, ...env });
+    expect(seen.options?.env).not.toHaveProperty("NIRVANA_WORKER_TOKEN");
+    expect(seen.options?.env).not.toHaveProperty("PI_CODING_AGENT_DIR");
+  } finally {
+    for (const [key, value] of before) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("the publishing agent has only read-only tools and version control, also when it is resumed", async () => {
   for (const start of [true, false]) {
     const { seen, queryFn } = recording(await fixture("tool-completion"));
-    const adapter = createClaudeAdapter({ queryFn, env, publishing: true });
+    const adapter = createClaudeAdapter({ queryFn, env, publishing: true, workExecution: ws.executionId });
     await collect(start ? adapter.start({ prompt: "x" }, ws) : adapter.resume(SESSION, ws));
     expect(seen.options).toMatchObject({ tools: ["Read", "Grep", "Glob"], strictMcpConfig: true, env: { ENABLE_TOOL_SEARCH: "false" } });
     expect(seen.options?.settingSources).toEqual([]); // the hooks of the user and the project are in their settings
@@ -189,9 +383,14 @@ test("the publishing agent has only read-only tools and version control, also wh
 
 test("a reply continues the session in another workspace from the transcript", async () => {
   writeSession(ws, '{"type":"user"}\n');
-  mkdirSync(join(dirname(sessionFile(ws)), SESSION, "subagents"), { recursive: true });
-  writeFileSync(join(dirname(sessionFile(ws)), SESSION, "subagents", "a.jsonl"), "sub\n");
-  const transcript = await readClaudeTranscript(SESSION, ws, env);
+  const subagent = join(dirname(sessionFile(ws)), SESSION, "subagents", "a.jsonl");
+  mkdirSync(dirname(subagent), { recursive: true });
+  writeFileSync(subagent, "sub\n");
+  utimesSync(sessionFile(ws), 1, 1);
+  utimesSync(subagent, 2, 2);
+  expect(await isSessionStored("claude", SESSION, ws, { env })).toBe(true);
+  expect(await sessionWrittenAt("claude", SESSION, ws, { env })).toBe(2000);
+  const transcript = await readTranscript("claude", SESSION, ws, { env });
   if (!transcript) throw new Error("no transcript");
   expect(Object.keys(transcript).sort()).toEqual([`${SESSION}.jsonl`, `${SESSION}/subagents/a.jsonl`]);
 

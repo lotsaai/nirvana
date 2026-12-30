@@ -14,8 +14,8 @@ export function createRpcForge(post: (body: string, signal: AbortSignal) => Prom
         throw error;
       }
     },
-    find: async (request, signal) => (await client(signal).call("forge_find_pr", request)).pr,
-    read: async (url, signal) => (await client(signal).call("forge_read_pr", { url })).pr,
+    find: async ({ repo, branch }, signal) => (await client(signal).call("forge_find_pr", { repo, branch })).pr,
+    read: async ({ url }, signal) => (await client(signal).call("forge_read_pr", { url })).pr,
     update: async (request, signal) => (await client(signal).call("forge_update_pr", request)).pr,
   };
 }

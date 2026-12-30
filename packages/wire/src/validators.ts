@@ -34,7 +34,7 @@ Format.Set("date-time", IsDateTime);
 /** A validator for a rule that can refer to the `$defs` of the schema. The caller says which type the rule describes. */
 export const compile = <T>(rule: object): Validator<XSchema, T> => new Validator<XSchema, T>({}, { $defs: schema.$defs, ...rule });
 
-export const refTo = (def: string): { readonly $ref: string } => ({ $ref: `#/$defs/${def}` });
+export const refTo = (def: DefName): { readonly $ref: string } => ({ $ref: `#/$defs/${def}` });
 
 const def = <K extends DefName>(name: K): Validator<XSchema, Defs[K]> => compile<Defs[K]>(refTo(name));
 
@@ -120,6 +120,11 @@ export const defs: { readonly [K in DefName]: Validator<XSchema, Defs[K]> } = {
 };
 
 const isDefName = (name: string): name is DefName => Object.hasOwn(defs, name);
+
+export function requireDefName(name: string): DefName {
+  if (isDefName(name)) return name;
+  throw new WireViolation(`unknown schema definition: ${name}`);
+}
 
 export const DEF_NAMES: readonly DefName[] = Object.keys(defs).filter(isDefName);
 

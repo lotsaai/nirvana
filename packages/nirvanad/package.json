@@ -10,7 +10,6 @@
     "dev": "./src/main.ts"
   },
   "dependencies": {
-    "@nirvana/control-plane": "workspace:*",
-    "@nirvana/runtime": "workspace:*"
+    "@nirvana/cloudflare": "workspace:*"
   }
 }

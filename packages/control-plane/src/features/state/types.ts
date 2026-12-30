@@ -17,16 +17,17 @@ import type { Attempt, LeaseSettings } from "../leases";
 import type { StoredQuestion } from "../questions";
 import type { Worker } from "../workers";
 
-/** Access to records, and no decision about them. No list has an order that means anything. */
+/** Cursor reads return at most `limit` records in ascending id order, strictly after the cursor. */
 export interface ControlRecords {
   worker(id: WorkerId): Worker | null;
   workerByTokenHash(hash: string): Worker | null;
-  workers(): readonly Worker[];
+  workers(after: WorkerId | undefined, limit: number): readonly Worker[];
   saveWorker(worker: Worker): void;
 
   job(id: JobId): JobRecord | null;
   jobByKey(key: IdempotencyKey): JobRecord | null;
-  jobs(): readonly JobRecord[];
+  latestContinuation(reply: CommentId): JobRecord | null;
+  jobs(after: JobId | undefined, limit: number): readonly JobRecord[];
   jobsWithStatus(statuses: readonly JobStatus[]): readonly JobRecord[];
   saveJob(record: JobRecord): void;
   /** Its key goes with it. */
@@ -41,10 +42,11 @@ export interface ControlRecords {
   saveAttempt(attempt: Attempt): void;
 
   comment(id: CommentId): Comment | null;
-  commentsOf(job: JobId): readonly Comment[];
+  commentsOf(job: JobId, after: CommentId | undefined, limit: number): readonly Comment[];
   saveComment(comment: Comment): void;
   question(job: JobId): StoredQuestion | null;
-  questions(): readonly StoredQuestion[];
+  /** Open questions only, ordered by the asking comment's id. */
+  questions(after: CommentId | undefined, limit: number): readonly StoredQuestion[];
   saveQuestion(question: StoredQuestion): void;
 
   /** The times of the last announcements. */

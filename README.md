@@ -5,47 +5,61 @@ a job, a worker claims it, runs an agent on it in a workspace of its own, and pu
 
 The design is [docs/design/v0.md](docs/design/v0.md).
 
-| Package                                                | Contents                                                    |
-| ------------------------------------------------------ | ----------------------------------------------------------- |
-| `packages/control-plane`                               | All decisions of the control plane, as a library            |
-| `packages/worker`                                      | All decisions of a worker, as a library                     |
-| `packages/runtime`                                     | The environment, clock, server and sockets of a process     |
-| `packages/local-execution`                             | Agents, workspaces and files on the worker machine          |
-| `packages/nirvanad`                                    | The control plane, on Cloudflare: jobs, leases, checkpoints |
-| [`packages/workspaced`](packages/workspaced/README.md) | The daemon on each worker machine                           |
-| [`packages/agents`](packages/agents/README.md)         | The adapters for Claude Code and Pi                         |
-| [`packages/workspace`](packages/workspace/README.md)   | The workspace drivers, jj and git worktree                  |
-| `packages/cli`                                         | `nirvana`, the admin's command                              |
+| Package                                              | Contents                                                |
+| ---------------------------------------------------- | ------------------------------------------------------- |
+| `packages/control-plane`                             | All decisions of the control plane, as a library        |
+| `packages/worker`                                    | All decisions of a worker, as a library                 |
+| `packages/runtime`                                   | The environment, clock, server and sockets of a process |
+| `packages/local-execution`                           | Agents, workspaces and files on the worker machine      |
+| `packages/cloudflare`                                | Cloudflare Worker, Durable Object, SQLite and R2        |
+| `packages/nirvanad`                                  | Launcher for the local Cloudflare runtime               |
+| `packages/workspaced`                                | The daemon on each worker machine                       |
+| [`packages/agents`](packages/agents/README.md)       | The adapters for Claude Code and Pi                     |
+| [`packages/workspace`](packages/workspace/README.md) | The workspace drivers, jj and git worktree              |
+| `packages/cli`                                       | `nirvana`, the admin's command                          |
 
 ## Running it
 
-A worker requires Linux, Bun, git, and jj >= 0.46 for the default workspace driver. Its user is signed in to the agents, and
-to the forge with `gh` (GitHub) or `gt` (Gitea).
+Install Bun, Git and jj. Set `NIRVANA_WORKSPACE_DRIVER=worktree` to use Git alone.
+Sign in to the agents you advertise. Configure Git credentials separately for fetch and push.
+Set `NIRVANA_GITHUB_TOKEN` for GitHub. For GitHub Enterprise, also set `NIRVANA_GITHUB_URL` to its HTTPS origin.
+For Gitea, set `NIRVANA_GITEA_URL` to the installation URL and set `NIRVANA_GITEA_TOKEN`.
+If the server uses custom draft prefixes, set `NIRVANA_GITEA_DRAFT_PREFIXES` to its comma-separated list.
 
 ```sh
 bun install
 
-# 1. the control plane in Cloudflare's local runtime, on 127.0.0.1:7878
-bun run nirvanad --var ADMIN_TOKEN:<admin token>
+# Start the control plane in one terminal. Supply NIRVANA_ADMIN_TOKEN in the admin terminals only.
+NIRVANA_DATA_DIR="$PWD/.data/control" bun run nirvanad
 
-# 2. register a worker: prints its token once
-export NIRVANA_ADMIN_TOKEN=<admin token>     # NIRVANA_URL defaults to http://127.0.0.1:7878
-bun run nirvana worker add --host "$(hostname)"
+# In a second terminal, register the worker. Save its token now.
+export NIRVANA_CONTROL_URL=http://127.0.0.1:8787
+bun run nirvana worker_add "$(hostname)"
 
-# 3. the worker
-NIRVANA_WORKER_TOKEN=<worker token> bun run workspaced
+# In the worker terminal, set NIRVANA_CONTROL_URL and NIRVANA_WORKER_TOKEN.
+export NIRVANA_TAGS='{"agents":["pi"],"os":"linux","arch":"x64","type":"host"}'
+NIRVANA_DATA_DIR="$PWD/.data/worker" bun run workspaced
 
-# 4. a job, and what became of it
-bun run nirvana job create --title T --prompt "..." --repo git@github.com:owner/repo.git --base-ref main
-bun run nirvana job get <job-id>
-bun run nirvana questions                    # answer one with: nirvana job reply <job-id> --text "..."
+# In the admin terminal, submit a JobCreateParams file and inspect the result.
+bun run nirvana job_create job.json
+bun run nirvana job_get <job-id>
+bun run nirvana question_list
+bun run nirvana question_reply <job-id> "Your answer"
+bun run nirvana --help
 ```
+
+Keep both data directories across restarts. The worker stores pending reports and process identities in `worker.db`.
+See [the wire contract](docs/design/wire-v0.md) for job fields and settings.
 
 ## Deploying the control plane
 
-`bun run --cwd packages/nirvanad deploy` deploys the mode `smoke`, a Worker of its own, runs the smoke test against it, and deploys the
-version that receives traffic only if the test has passed. It needs `NIRVANA_SMOKE_URL` and `NIRVANA_SMOKE_ADMIN_TOKEN`. Both
-Workers need their R2 bucket (`packages/nirvanad/wrangler.jsonc`) and the secret `ADMIN_TOKEN`.
+Create the two R2 buckets named in `packages/cloudflare/wrangler.json`. Configure each Worker with
+`NIRVANA_ADMIN_TOKEN`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` as Wrangler secrets.
+Scope each R2 key to its own bucket. Never share the production admin token with the smoke Worker.
+
+Set `NIRVANA_SMOKE_URL` to the smoke Worker's HTTPS origin and `NIRVANA_SMOKE_ADMIN_TOKEN` to its admin token.
+Run `bun run --cwd packages/cloudflare deploy`. It deploys the smoke Worker first and checks its release ID.
+Two local workers then ask and answer a question through that deployment. Production deploys only after the check passes.
 
 ## Development
 

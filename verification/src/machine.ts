@@ -245,7 +245,7 @@ export class Machine {
       forge: {
         create: (request, signal) => effect("forge.create", null, () => forge.provider.create(request, signal), signal),
         find: (request, signal) => effect("forge.find", null, () => forge.provider.find(request, signal), signal),
-        read: (url, signal) => effect("forge.read", null, () => forge.provider.read(url, signal), signal),
+        read: (request, signal) => effect("forge.read", null, () => forge.provider.read(request, signal), signal),
         update: (request, signal) => effect("forge.update", null, () => forge.provider.update(request, signal), signal),
       },
     };

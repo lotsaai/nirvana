@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -20,9 +19,18 @@ import { safeEnv, type Workspace } from "@nirvana/workspace";
 import { z } from "zod";
 import { createGroupBoundBashOperations } from "./pi-shell.ts";
 import { Queue } from "./queue.ts";
-import { restoreTranscript } from "./transcript.ts";
-import type { AgentAdapter, AgentEvent, AgentSessionId, JsonValue, QuestionId, Transcript } from "./types.ts";
-import { agentSessionId, callId, questionId } from "./validators.ts";
+import { findPiSession, restoreTranscript } from "./transcript.ts";
+import type {
+  AgentAdapter,
+  AgentEvent,
+  AgentOptions,
+  AgentSessionId,
+  JsonValue,
+  QuestionId,
+  Transcript,
+  TranscriptInput,
+} from "./types.ts";
+import { agentSessionId, callId, questionId, sdkToolInput } from "./validators.ts";
 import { createVersionControlTool, JOB_RULES, VERSION_CONTROL, type VersionControlInput } from "./version-control.ts";
 
 // Drives Pi through `createAgentSession`. Like the Pi CLI, a session loads the machine's own setup: settings, context
@@ -32,7 +40,6 @@ import { createVersionControlTool, JOB_RULES, VERSION_CONTROL, type VersionContr
 type SessionOptions = NonNullable<Parameters<typeof createAgentSession>[0]>;
 type PiModel = NonNullable<SessionOptions["model"]>;
 
-const DEFAULT_MODEL = "openai-codex/gpt-6.2-sol";
 const PI_THINKING_LEVELS: readonly NonNullable<SessionOptions["thinkingLevel"]>[] = [
   "off",
   "minimal",
@@ -59,33 +66,19 @@ const PI_SESSION_VARS = ["PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_
 /** How often a message that is being written is reported, in milliseconds. */
 const OUTPUT_EVERY = 250;
 
-export type PiAdapterOptions = {
-  /** Provider-qualified, e.g. `openai-codex/gpt-6.2-sol`, which is the default. */
-  model?: string;
-  thinkingLevel?: SessionOptions["thinkingLevel"];
-  thinkingEffort?: string;
-  appendSystemPrompt?: string;
-  /** Environment of the agent's tool commands, besides the allowlisted variables of this process. */
-  env?: Record<string, string>;
-  /** Session files, in one directory per workspace. Default `~/.nirvana/sessions/pi`. */
-  sessionDir?: string;
+export type PiAdapterOptions = AgentOptions & {
+  readonly thinkingLevel?: SessionOptions["thinkingLevel"];
   /** Pi's configuration. Default `~/.pi/agent`. */
-  agentDir?: string;
-  /** Only Pi's read-only tools and version control. */
-  publishing?: boolean;
+  readonly agentDir?: string;
   /** For tests: models that need no login. */
-  modelRuntime?: ModelRuntime;
+  readonly modelRuntime?: ModelRuntime;
 };
 
 const sessionRoot = (opts: Pick<PiAdapterOptions, "sessionDir">) =>
   opts.sessionDir ?? join(process.env.HOME ?? homedir(), ".nirvana", "sessions", "pi");
 
-async function findSession(dir: string, sessionId: AgentSessionId): Promise<string | null> {
-  if (!/^[\w-]+$/u.test(sessionId)) throw new Error(`invalid pi session id: ${sessionId}`);
-  const glob = new Bun.Glob(`**/*_${sessionId}.jsonl`);
-  for await (const name of glob.scan({ cwd: dir })) return name;
-  return null;
-}
+export const piSessionDirectory = (ws: Workspace, opts: Pick<PiAdapterOptions, "sessionDir">): string =>
+  join(sessionRoot(opts), basename(ws.path));
 
 /** The session file, by its path in `dir`. None when the session has no file. */
 export async function piSessionFiles(
@@ -93,8 +86,8 @@ export async function piSessionFiles(
   ws: Workspace,
   opts: Pick<PiAdapterOptions, "sessionDir"> = {},
 ): Promise<{ dir: string; names: string[] }> {
-  const dir = join(sessionRoot(opts), basename(ws.path));
-  const name = existsSync(dir) ? await findSession(dir, sessionId) : null;
+  const dir = piSessionDirectory(ws, opts);
+  const name = await findPiSession(dir, sessionId);
   return { dir, names: name ? [name] : [] };
 }
 
@@ -106,18 +99,22 @@ export async function readPiTranscript(
 ): Promise<Transcript | null> {
   const { dir, names } = await piSessionFiles(sessionId, ws, opts);
   const [name] = names;
-  return name ? { [name]: await Bun.file(join(dir, name)).text() } : null;
+  return name ? { [name.replaceAll("\\", "/")]: await Bun.file(join(dir, name)).text() } : null;
 }
 
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+
 /** Pi refuses to continue a session in another directory than the one in its header. */
-function moveSession(transcript: Transcript, cwd: string): { name: string; moved: Transcript } {
+function moveSession(transcript: TranscriptInput, cwd: string, sessionId: AgentSessionId): { name: string; moved: Transcript } {
   const [entry, ...others] = Object.entries(transcript);
   if (!entry || others.length > 0) throw new Error("the transcript of a pi session is one file");
-  const [name, text] = entry;
+  const [name, raw] = entry;
+  const text = typeof raw === "string" ? raw : utf8.decode(raw);
   const end = text.indexOf("\n");
   const header: JsonValue = JSON.parse(end < 0 ? text : text.slice(0, end));
   if (header === null || typeof header !== "object" || Array.isArray(header) || header.type !== "session")
     throw new Error("the transcript does not start with a pi session header");
+  if (header.id !== sessionId) throw new Error(`pi session ${sessionId} contains session ${JSON.stringify(header.id)}`);
   return { name, moved: { [name]: JSON.stringify({ ...header, cwd }) + (end < 0 ? "\n" : text.slice(end)) } };
 }
 
@@ -136,25 +133,20 @@ function parseModelRef(ref: string): { provider: string; id: string } | undefine
   return { provider: ref.slice(0, i), id: ref.slice(i + 1) };
 }
 
-type Question = { questionId: QuestionId; text: string; options?: string[] };
-const ownerQuestions = z.object({
-  questions: z
-    .array(
-      z.object({
-        text: z.string().min(1).describe("The question."),
-        options: z.array(z.string()).optional().describe("Suggested answers to this question."),
-      }),
-    )
-    .min(1),
+type Question = Omit<Extract<AgentEvent, { type: "question" }>, "type">;
+const ownerQuestion = z.object({
+  text: z.string().min(1).describe("The question."),
+  options: z.array(z.string().min(1)).optional().describe("Suggested answers to this question."),
 });
-
-function withOptions({ text, options }: Omit<Question, "questionId">): string {
-  return [text, ...(options ?? []).map((option) => `- ${option}`)].join("\n");
-}
+const ownerQuestions = z.object({ questions: z.array(ownerQuestion).min(1) });
+const savedQuestionId = { questionId: z.string().min(1) };
+const savedQuestion = z.union([ownerQuestions.extend(savedQuestionId), ownerQuestion.extend(savedQuestionId)]);
+const questionItems = (items: z.infer<typeof ownerQuestions>["questions"]): Question["questions"] =>
+  items.map(({ text, options }) => ({ text, ...(options?.length ? { options } : {}) }));
 
 function appendQuestion(previous: Question | undefined, current: Question): Question {
   if (!previous) return current;
-  return { questionId: previous.questionId, text: `${withOptions(previous)}\n\n${withOptions(current)}` };
+  return { questionId: previous.questionId, questions: [...previous.questions, ...current.questions] };
 }
 
 /**
@@ -170,11 +162,9 @@ function questionsOf(sm: SessionManager): { asked: Set<QuestionId>; pending?: Qu
     const m = entry.message;
     if (m.role === "user") pending = undefined;
     else if (m.role === "toolResult" && m.toolName === ASK_OWNER_TOOL && !m.isError) {
-      const details = m.details as { questionId?: string; text?: string; options?: string[] } | undefined;
-      if (typeof details?.questionId !== "string") continue;
-      const { text = "", options } = details;
-      const id = questionId(details.questionId);
-      pending = appendQuestion(pending, { questionId: id, text, ...(options ? { options } : {}) });
+      const details = savedQuestion.parse(m.details);
+      const items = "questions" in details ? details.questions : [details];
+      pending = appendQuestion(pending, { questionId: questionId(details.questionId), questions: questionItems(items) });
       asked.add(pending.questionId);
     }
   }
@@ -184,9 +174,9 @@ function questionsOf(sm: SessionManager): { asked: Set<QuestionId>; pending?: Qu
 /** The restrictions of the publishing agent. It loads no extensions either: one could replace a tool that is listed here. */
 function publishingTools(
   ws: Workspace,
-  env: Record<string, string> | undefined,
+  { env, workExecution }: Extract<PiAdapterOptions, { publishing: true }>,
 ): Pick<SessionOptions, "tools" | "excludeTools" | "customTools"> {
-  const call = createVersionControlTool(ws, env);
+  const call = createVersionControlTool(ws, env, workExecution);
   // An error in `execute` marks the tool result as one.
   const versionControl: ToolDefinition = {
     name: VERSION_CONTROL.name,
@@ -236,8 +226,9 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
   let session: AgentSession | undefined;
   let sm: SessionManager | undefined;
   let reply: { questionId: QuestionId; text: string } | undefined;
-  let question: { questionId: QuestionId; text: string; options?: string[] } | undefined;
+  let question: Question | undefined;
   let modelError: string | undefined;
+  let payloadError: Error | undefined;
   let lastText = "";
   let isAborted = false;
   /** `agent_settled` has arrived since the prompt: the agent has run, and its run is over. */
@@ -246,10 +237,9 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
   let signalAbort = () => {};
   const aborted = new Promise<void>((resolve) => (signalAbort = resolve));
 
-  async function resolveModel(rt: ModelRuntime): Promise<PiModel> {
-    const ref = opts.model ?? DEFAULT_MODEL;
+  function resolveExplicitModel(rt: ModelRuntime, ref: string): PiModel {
     const parsed = parseModelRef(ref);
-    if (!parsed) throw new Error(`model "${ref}" is not recognized by pi (must be provider-qualified, e.g. ${DEFAULT_MODEL})`);
+    if (!parsed) throw new Error(`model "${ref}" is not recognized by pi (must be provider-qualified, e.g. provider/model)`);
     const model = rt.getPhysicalModel(parsed.provider, parsed.id);
     if (!model) throw new Error(`model "${ref}" is not known to the pi model runtime`);
     return model as PiModel;
@@ -265,12 +255,7 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
     parameters: z.toJSONSchema(ownerQuestions) as ToolDefinition["parameters"],
     async execute(toolCallId, params: z.infer<typeof ownerQuestions>) {
       const { questions } = ownerQuestions.parse(params);
-      const [only, ...rest] = questions;
-      const id = questionId(toolCallId);
-      const sent: Question =
-        only && rest.length === 0
-          ? { questionId: id, text: only.text, ...(only.options?.length ? { options: only.options } : {}) }
-          : { questionId: id, text: questions.map(withOptions).join("\n\n") };
+      const sent: Question = { questionId: questionId(toolCallId), questions: questionItems(questions) };
       question = appendQuestion(question, sent);
       return {
         content: [{ type: "text", text: "Question sent to the owner; the answer will follow as the next user message." }],
@@ -281,6 +266,7 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
   };
 
   function onEvent(event: AgentSessionEvent): void {
+    if (payloadError) return;
     switch (event.type) {
       case "message_update":
         if (event.message.role !== "assistant" || Date.now() - reportedAt < OUTPUT_EVERY) return;
@@ -297,8 +283,14 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
         // Pi runs no tool of a message that failed.
         const ran = m.stopReason !== "error" && m.stopReason !== "aborted";
         for (const block of m.content) {
-          if (ran && block.type === "toolCall")
-            events.push({ type: "tool_call", callId: callId(block.id), name: block.name, input: block.arguments as JsonValue });
+          if (!ran || block.type !== "toolCall") continue;
+          const parsed = sdkToolInput.safeParse(block.arguments);
+          if (!parsed.success) {
+            payloadError = parsed.error;
+            void session?.abort().catch(() => {});
+            return;
+          }
+          events.push({ type: "tool_call", callId: callId(block.id), name: block.name, input: parsed.data });
         }
         const { input, cacheRead, cacheWrite, output, cost } = m.usage;
         events.push({ type: "usage", inputTokens: input + cacheRead + cacheWrite, outputTokens: output, costUsd: cost.total });
@@ -347,8 +339,8 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
     const modelRuntime =
       opts.modelRuntime ??
       (await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json") }));
-    const model = await resolveModel(modelRuntime);
-    const settingsManager = SettingsManager.create(ws.path, agentDir);
+    const settingsManager = SettingsManager.create(ws.path, agentDir, { projectTrusted: !opts.publishing });
+    const model = opts.model === undefined ? undefined : resolveExplicitModel(modelRuntime, opts.model);
     initTheme(settingsManager.getTheme(), false); // extensions rely on it
     const resourceLoader = new DefaultResourceLoader({
       cwd: ws.path,
@@ -363,31 +355,39 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
     await resourceLoader.reload();
     const { errors } = resourceLoader.getExtensions();
     if (errors.length > 0) throw new Error(`pi extension failed to load: ${errors.map((e) => `${e.path}: ${e.error}`).join("; ")}`);
+    const thinkingLevel =
+      opts.thinkingEffort === undefined
+        ? (opts.thinkingLevel ?? settingsManager.getDefaultThinkingLevel())
+        : piThinkingLevel(opts.thinkingEffort);
     const created = await createAgentSession({
       cwd: ws.path,
       agentDir,
       modelRuntime,
-      model,
-      thinkingLevel:
-        opts.thinkingEffort !== undefined
-          ? piThinkingLevel(opts.thinkingEffort)
-          : (opts.thinkingLevel ?? settingsManager.getDefaultThinkingLevel()),
+      ...(model === undefined ? {} : { model }),
+      ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
       sessionManager: manager,
       settingsManager,
       resourceLoader,
       ...(opts.publishing
-        ? publishingTools(ws, opts.env)
+        ? publishingTools(ws, opts)
         : // A tool with the name of Pi's own bash tool replaces it.
           { customTools: [createPiBashTool(ws.path, opts.env) as ToolDefinition, askOwner] }),
     });
     session = created.session;
+    const activeModel = session.model;
+    if (!activeModel || (model === undefined && activeModel.provider === "unknown" && activeModel.id === "unknown")) {
+      throw new Error(created.modelFallbackMessage ?? "no pi model is available");
+    }
+    if (opts.thinkingEffort !== undefined && session.thinkingLevel !== thinkingLevel) {
+      throw new Error(`thinking_effort "${opts.thinkingEffort}" was changed to "${session.thinkingLevel}" by pi`);
+    }
     guardStart(session);
     session.subscribe(onEvent);
     events.push({
       type: "status",
       status: "session_started",
       sessionId: agentSessionId(session.sessionId),
-      model: `${model.provider}/${model.id}`,
+      model: `${activeModel.provider}/${activeModel.id}`,
     });
     // As the Pi CLI does before it prompts: extensions initialise on session_start.
     const extensionErrors: string[] = [];
@@ -403,10 +403,13 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
 
   /** The message that a resumed session continues with, or the question that it still waits on. */
   function continueWith(manager: SessionManager): string | Question {
-    const undelivered = undeliveredPrompt(manager);
-    if (undelivered !== undefined) return [undelivered, ...steers.splice(0)].join("\n\n");
     const { asked, pending } = questionsOf(manager);
-    if (!pending) return steers.length ? steers.splice(0).join("\n\n") : CONTINUE;
+    if (!pending) {
+      if (reply && !asked.has(reply.questionId)) throw new Error(`the pi session did not ask question ${reply.questionId}`);
+      const undelivered = undeliveredPrompt(manager);
+      if (undelivered !== undefined) return [undelivered, ...steers.splice(0)].join("\n\n");
+      return steers.length ? steers.splice(0).join("\n\n") : CONTINUE;
+    }
     if (reply?.questionId === pending.questionId) {
       return [`Answer from the owner to your question (${pending.questionId}):\n${reply.text}`, ...steers.splice(0)].join("\n\n");
     }
@@ -422,7 +425,7 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
     prepare: (dir: string) => Promise<{ manager: SessionManager; prompt: string | Question }>,
   ): Promise<AgentEvent> {
     try {
-      const dir = join(sessionRoot(opts), basename(ws.path));
+      const dir = piSessionDirectory(ws, opts);
       await mkdir(dir, { recursive: true });
       const { manager, prompt } = await prepare(dir);
       if (typeof prompt !== "string" && !isAborted) {
@@ -439,6 +442,7 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
         await Promise.race([prompting, aborted]);
       }
       if (isAborted) return { type: "result", outcome: "aborted", summary: "aborted" };
+      if (payloadError) throw payloadError;
       if (question) {
         // A resume depends on the stored result of the tool call.
         if (questionsOf(sm).pending?.questionId !== question.questionId) throw new Error("the question was not stored in the pi session");
@@ -470,18 +474,21 @@ export function createPiAdapter(opts: PiAdapterOptions = {}): AgentAdapter {
     start: (spec, ws) => run(ws, async (dir) => ({ manager: await createSession(ws.path, dir, spec.prompt), prompt: spec.prompt })),
     resume: (sessionId, ws, transcript) =>
       run(ws, async (dir) => {
-        if (transcript) {
-          const { name, moved } = moveSession(transcript, ws.path);
-          await restoreTranscript(dir, name, moved);
+        let name = await findPiSession(dir, sessionId);
+        if (!name && transcript) {
+          const moved = moveSession(transcript, ws.path, sessionId);
+          await restoreTranscript(dir, moved.name, moved.moved);
+          name = await findPiSession(dir, sessionId);
         }
-        const name = await findSession(dir, sessionId);
         if (!name) throw new Error(`pi session ${sessionId} does not exist in ${dir}`);
         const manager = SessionManager.open(join(dir, name), dir);
+        const actual = manager.getSessionId();
+        if (actual !== sessionId) throw new Error(`pi session ${sessionId} contains session ${actual}`);
         return { manager, prompt: continueWith(manager) };
       }),
     async fork(sessionId, atMessage) {
       const root = sessionRoot(opts);
-      const name = await findSession(root, sessionId);
+      const name = await findPiSession(root, sessionId);
       if (!name) throw new Error(`pi session ${sessionId} does not exist in ${root}`);
       const path = join(root, name);
       const manager = SessionManager.open(path, join(path, ".."));

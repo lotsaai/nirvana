@@ -5,6 +5,8 @@
 import { watch } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
 import { descendantsOf, findMarked, isRunning, signalProcess, waitForExit } from "@nirvana/juggler";
 import { createWorkspaceDriver, runChecked, safeEnv, type Workspace } from "@nirvana/workspace";
 import type { AcceptanceAdapter, ChildSpec } from "./adapter.ts";
@@ -144,7 +146,7 @@ export async function runChild(sandbox: Sandbox, args: RunCase, opts: RunOptions
     proc.kill("SIGKILL");
   }
   const server =
-    fault &&
+    (fault || args.interrupt === "before-start") &&
     Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -232,10 +234,13 @@ export async function runChild(sandbox: Sandbox, args: RunCase, opts: RunOptions
   let progress = "startup";
   const { promise: stalled, reject } = Promise.withResolvers<never>();
   const idle = setTimeout(() => reject(new Error(`${label}: no progress for 60s after ${progress}`)), 60_000);
-  const diagnostics = async () => {
-    const { value } = await proc.stderr.pipeThrough(new TextDecoderStream()).getReader().read();
-    if (value) throw new Error(`${label}: ${value.trim()}`);
-  };
+  async function diagnostics() {
+    const lines = createInterface({ input: Readable.fromWeb(proc.stderr), crlfDelay: Infinity });
+    for await (const line of lines) {
+      if (!adapter.isModelNotice?.(line)) throw new Error(`${label}: ${line}`);
+      process.stderr.write(`${line}\n`);
+    }
+  }
   const collect = async () => {
     let rest = "";
     for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
@@ -267,6 +272,7 @@ export async function runChild(sandbox: Sandbox, args: RunCase, opts: RunOptions
   if (code !== 0 && proc.signalCode !== "SIGKILL") throw new Error(`agent child exited ${proc.signalCode ?? code}`);
   const last = events.at(-1);
   if (missing.length) throw new Error(`${label}: first model request omitted ${missing.join(", ")}`);
+  if (args.interrupt === "before-start" && requests.length) throw new Error(`${label}: requested a model after abort`);
   if (fault && !requests.length) throw new Error(`${label}: no tool-bearing stream at fault endpoint: ${JSON.stringify(last)}`);
   if (fault === "reject" || fault === "overload" || fault === "malformed") {
     if (last?.type !== "result" || last.outcome !== "failed" || !last.summary.trim()) {

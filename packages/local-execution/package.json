@@ -6,9 +6,18 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "scripts": {
+    "generate": "drizzle-kit generate --dialect sqlite --schema ./src/schema.ts --out ./drizzle"
+  },
   "dependencies": {
+    "@nirvana/agents": "workspace:*",
     "@nirvana/juggler": "workspace:*",
     "@nirvana/wire": "workspace:*",
-    "@nirvana/worker": "workspace:*"
+    "@nirvana/worker": "workspace:*",
+    "@nirvana/workspace": "workspace:*",
+    "drizzle-orm": "^0.45.1"
+  },
+  "devDependencies": {
+    "drizzle-kit": "^0.31.8"
   }
 }

@@ -9,6 +9,7 @@ import {
   type JobCreateParams,
   type LeaseGrant,
   type LeaseRenewEntry,
+  refTo,
   WireViolation,
   type WorkerResultInputValid,
 } from "../src/index.ts";
@@ -141,4 +142,6 @@ test("a forge call is only refused for a reason of its own", () => {
     { method: "forge_update_pr", reason: "already_open" },
   ];
   expect(faults).toHaveLength(7);
+  // @ts-expect-error unknown schema definition
+  expect(() => refTo("NotADef")).toBeDefined();
 });

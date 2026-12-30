@@ -169,7 +169,7 @@ test("a competing push is merged by the replacement", async () => {
       workExecution: work.id,
       agent: "claude",
       branch,
-      prompt: expect.stringContaining(merge.theirs),
+      prompt: expect.stringContaining(competing),
     },
   ]);
   expect(first.machine.transfers).toHaveLength(1);

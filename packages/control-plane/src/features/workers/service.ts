@@ -53,7 +53,8 @@ export function unsubscribeWorker(
 }
 
 export function listWorkers(params: PageParams<WorkerId>, { records, connections }: Operation): WorkerListResult {
-  const { items, next } = pageOf(records.workers(), ({ id }) => id, params);
+  const { items, next } = pageOf(records.workers, ({ id }) => id, params);
+  const jobs = jobsHeldBy(records, new Set(items.map(({ id }) => id)));
   return {
     items: items.map(({ id, host, version, tags, capacity }) => ({
       id,
@@ -62,7 +63,7 @@ export function listWorkers(params: PageParams<WorkerId>, { records, connections
       tags,
       capacity,
       active: connections.isActive(id),
-      jobs: jobsHeldBy(records, id),
+      jobs: jobs.get(id) ?? [],
     })),
     next,
   };

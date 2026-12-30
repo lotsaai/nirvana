@@ -1,4 +1,4 @@
-import type { BranchName, ExecutionId, GitRef } from "@nirvana/wire";
+import type { BranchName, CommitId, ExecutionId } from "@nirvana/wire";
 
 const RULES = `Rules:
 - Change nothing but version control. Do not delete a file that is in the workspace now. Keep the deletions that were made.
@@ -23,7 +23,7 @@ The last message of the agent was:
 
 ${lastMessage}`;
 
-export const mergePrompt = (branch: BranchName, execution: ExecutionId, theirs: GitRef, message: string): string => `Someone else has
+export const mergePrompt = (branch: BranchName, execution: ExecutionId, theirs: CommitId, message: string): string => `Someone else has
 pushed to the branch ${branch}, so the work on it cannot be pushed. Merge ${theirs} into ${branch}, resolve every conflict so that
 both sides keep their purpose, and commit the merge.
 

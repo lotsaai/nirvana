@@ -10,14 +10,18 @@ export interface Page<Item, Id> {
   readonly next: Id | null;
 }
 
-/** The first `limit` items in id order whose id is greater than `after`. */
+const MAX_PAGE_LIMIT = 0x7fff_ffff;
+
+/** Read one extra row to distinguish a full final page from one with a successor. */
 export function pageOf<Item, Id extends string>(
-  all: Iterable<Item>,
+  select: (after: Id | undefined, limit: number) => readonly Item[],
   idOf: (item: Item) => Id,
   { after, limit = 50 }: { readonly after?: Id; readonly limit?: number },
 ): Page<Item, Id> {
-  const rest = [...all].filter((item) => after === undefined || idOf(item) > after).toSorted((a, b) => compareIds(idOf(a), idOf(b)));
-  const items = rest.slice(0, limit);
-  const last = items.at(-1);
-  return { items, next: last !== undefined && rest.length > items.length ? idOf(last) : null };
+  const pageLimit = Math.min(limit, MAX_PAGE_LIMIT);
+  const rows = select(after, pageLimit + 1);
+  const last = rows[pageLimit - 1];
+  return rows.length > pageLimit && last !== undefined
+    ? { items: rows.slice(0, pageLimit), next: idOf(last) }
+    : { items: rows, next: null };
 }

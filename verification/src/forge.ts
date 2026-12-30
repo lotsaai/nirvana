@@ -1,9 +1,10 @@
-import { pullRequestUrl } from "@nirvana/wire";
+import { pullRequestIdentity, pullRequestUrl } from "@nirvana/wire";
 import type { BranchName, CommitId, ForgeFault, ForgeMethod, Params, PullRequest, PullRequestUrl, RepositoryUrl } from "@nirvana/wire";
 import type { Forge } from "@nirvana/worker";
 import type { Remote } from "./commits.ts";
 
 export interface SeedPullRequest extends Partial<Omit<PullRequest, "url">> {
+  readonly url?: PullRequestUrl;
   readonly repo: RepositoryUrl;
   readonly branch: BranchName;
   readonly base: BranchName;
@@ -27,7 +28,7 @@ const perMethod = <T>(): Record<ForgeMethod, T[]> => ({
 /** The pull requests that there are. It does single operations on them, or fails them when the test says so. */
 export class PullRequests {
   readonly #remote: Remote;
-  readonly #entries = new Map<PullRequestUrl, Entry>();
+  readonly #entries = new Map<string, Entry>();
   /** Those that were refused included. */
   readonly calls: ForgeCall[] = [];
   readonly #faults: ForgeFault[] = [];
@@ -54,9 +55,8 @@ export class PullRequests {
   }
 
   /** Adds a pull request: by default an open one that is ready for review. */
-  seed({ repo, ...fields }: SeedPullRequest): PullRequestUrl {
-    const url = pullRequestUrl(`https://forge.test/pulls/${this.#entries.size + 1}`);
-    this.#entries.set(url, { repo, pr: { url, open: true, draft: false, body: "", is_from_fork: false, ...fields } });
+  seed({ repo, url = pullRequestUrl(`https://forge.test/pulls/${this.#entries.size + 1}`), ...fields }: SeedPullRequest): PullRequestUrl {
+    this.#entries.set(pullRequestIdentity(url), { repo, pr: { url, open: true, draft: false, body: "", is_from_fork: false, ...fields } });
     return url;
   }
 
@@ -70,15 +70,18 @@ export class PullRequests {
   }
 
   #known(url: PullRequestUrl): Entry {
-    const entry = this.#entries.get(url);
+    const entry = this.#entries.get(pullRequestIdentity(url));
     if (!entry) throw new Error("not_found");
     return entry;
   }
 
-  #openFor(repo: RepositoryUrl, branch: BranchName): Entry | undefined {
-    return [...this.#entries.values()].find(
-      (entry) => entry.repo === repo && entry.pr.branch === branch && entry.pr.open && !entry.pr.is_from_fork,
-    );
+  #openFor(repo: RepositoryUrl, branch: BranchName, base?: BranchName): Entry | undefined {
+    for (const entry of this.#entries.values()) {
+      const { pr } = entry;
+      if (entry.repo === repo && pr.branch === branch && pr.open && !pr.is_from_fork && (base === undefined || pr.base === base)) {
+        return entry;
+      }
+    }
   }
 
   /** An open pull request follows its branch, unless the branch is in a fork. */
@@ -108,18 +111,20 @@ export class PullRequests {
       if (repo !== this.#remote.url || !this.#remote.tip(base)) throw new Error("missing repository or base branch");
       const commit = this.#remote.tip(branch);
       if (commit === null) throw new Error(`the branch ${branch} does not exist`);
-      if (this.#openFor(repo, branch)) return { kind: "refused", reason: "already_open" };
+      if (this.#openFor(repo, branch, base)) return { kind: "refused", reason: "already_open" };
       const url = this.seed({ repo, branch, base, body, draft, commit });
       return { kind: "created", pr: await this.#returned("forge_create_pr", this.#known(url), signal) };
     },
-    find: async (params, signal) => {
-      this.#begin({ method: "forge_find_pr", params });
-      const entry = this.#openFor(params.repo, params.branch);
+    find: async ({ repo, branch, base }, signal) => {
+      this.#begin({ method: "forge_find_pr", params: { repo, branch } });
+      const entry = this.#openFor(repo, branch, base);
       return entry ? this.#returned("forge_find_pr", entry, signal) : null;
     },
-    read: async (url, signal) => {
+    read: async ({ repo, url }, signal) => {
       this.#begin({ method: "forge_read_pr", params: { url } });
-      return this.#returned("forge_read_pr", this.#known(url), signal);
+      const entry = this.#known(url);
+      if (entry.repo !== repo) throw new Error("the pull request is not in the job repository");
+      return this.#returned("forge_read_pr", entry, signal);
     },
     update: async (params, signal) => {
       this.#begin({ method: "forge_update_pr", params });

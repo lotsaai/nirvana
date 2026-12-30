@@ -174,8 +174,8 @@ export class HeldLease {
   }
 
   /** Sends a report until it is answered, over as many connections as that takes. Rejects with LeaseLost. */
-  report<M extends ReportMethod>(method: M, params: Params<M>): Promise<Result<M>> {
-    return this.#connection.report(this, method, params);
+  report<M extends ReportMethod>(method: M, params: Params<M>, ready?: Promise<void>): Promise<Result<M>> {
+    return this.#connection.report(this, method, params, ready);
   }
 
   /** Watches its end no longer. */
@@ -305,8 +305,9 @@ export class Connection {
     if (lost.aborted) throw new LeaseLost();
   }
 
-  async report<M extends ReportMethod>(lease: HeldLease, method: M, params: Params<M>): Promise<Result<M>> {
-    const delivery = this.#deliver(lease, method, params);
+  async report<M extends ReportMethod>(lease: HeldLease, method: M, params: Params<M>, ready?: Promise<void>): Promise<Result<M>> {
+    // Register a recovered finish before claims can overtake it, without delaying lease renewals.
+    const delivery = ready ? ready.then(() => this.#deliver(lease, method, params)) : this.#deliver(lease, method, params);
     this.#reports.add(delivery);
     try {
       return await delivery;

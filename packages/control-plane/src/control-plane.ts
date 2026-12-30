@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { isOversized, oversizedReply, RefusalError, unauthorizedReply } from "@nirvana/wire";
-import type { WireReply } from "@nirvana/wire";
+import type { SubscriptionId, WireReply, WorkerId } from "@nirvana/wire";
 import type { CheckpointAccess } from "./features/checkpoints";
 import { createConnections, type StagedChange, type WorkerPeer } from "./features/connections";
 import type { LeaseSettings } from "./features/leases";
@@ -24,8 +24,15 @@ export interface ControlEffects {
   readonly log: Log;
 }
 
+/** Identity carried by an authenticated open socket. No bearer token is retained. */
+export interface WorkerAttachment {
+  readonly worker: WorkerId;
+  readonly subscription: SubscriptionId | null;
+}
+
 /** One socket of a worker, whose token was accepted. */
 export interface WorkerSession {
+  readonly attachment: WorkerAttachment;
   /** The answer to a request, or null when the socket was superseded. Rejects when there is no answer that may be sent. */
   receive(request: string): Promise<string | null>;
   disconnect(): void;
@@ -36,6 +43,8 @@ export interface ControlPlane {
   admin(token: string, request: string): Promise<WireReply>;
   /** Null when no worker has the token. */
   connect(token: string, peer: WorkerPeer): Promise<WorkerSession | null>;
+  /** Restore an already authenticated socket without repeating worker_subscribe. */
+  restore(attachment: WorkerAttachment, peer: WorkerPeer): WorkerSession;
 }
 
 const sha256 = (text: string): Buffer => createHash("sha256").update(text).digest();
@@ -85,24 +94,32 @@ export function createControlPlane({ adminToken, leases }: ControlSettings, effe
   const workerRpc = createWorkerRpc(decide, onFailure, (execution) => checkpoints.exists(execution));
   const isAdmin = (token: string): boolean => timingSafeEqual(sha256(token), adminHash);
 
+  function restore({ worker, subscription }: WorkerAttachment, peer: WorkerPeer): WorkerSession {
+    const connection = { worker, peer };
+    if (subscription !== null) connections.register(connection, subscription).commit();
+    return {
+      get attachment() {
+        return { worker, subscription: connections.subscriptionOf(connection) };
+      },
+      async receive(request) {
+        if (connections.isSuperseded(connection)) return null;
+        const { text } = isOversized(request) ? oversizedReply(request) : await workerRpc.receive(request, connection);
+        return connections.isSuperseded(connection) ? null : text;
+      },
+      disconnect: () => connections.disconnect(connection),
+    };
+  }
+
   return {
     isAdmin,
+    restore,
     async admin(token, request) {
       if (!isAdmin(token)) return unauthorizedReply();
       return isOversized(request) ? oversizedReply(request) : adminRpc.receive(request, null);
     },
     async connect(token, peer) {
       const worker = await state.transaction((records) => findWorkerByToken(records, token));
-      if (worker === null) return null;
-      const connection = { worker, peer };
-      return {
-        async receive(request) {
-          if (connections.isSuperseded(connection)) return null;
-          const { text } = isOversized(request) ? oversizedReply(request) : await workerRpc.receive(request, connection);
-          return connections.isSuperseded(connection) ? null : text;
-        },
-        disconnect: () => connections.disconnect(connection),
-      };
+      return worker === null ? null : restore({ worker, subscription: null }, peer);
     },
   };
 }

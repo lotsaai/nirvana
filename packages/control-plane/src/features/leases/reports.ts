@@ -1,4 +1,4 @@
-import { checkResultValid, RefusalError, refuse } from "@nirvana/wire";
+import { checkResultValid, pullRequestIdentity, RefusalError, refuse } from "@nirvana/wire";
 import type {
   EmptyObject,
   EndedResultInput,
@@ -131,9 +131,11 @@ function settlePublished(
   started: Started,
 ): Settlement {
   const { summary, usage, commit = null } = input;
-  if (input.pr && job.target_pr && input.pr !== job.target_pr) throw refuse(-32602, "the PR is not the target PR of the job");
+  if (input.pr && job.target_pr && pullRequestIdentity(input.pr) !== pullRequestIdentity(job.target_pr)) {
+    throw refuse(-32602, "the PR is not the target PR of the job");
+  }
   if (input.pr && jobOnPr(records, input.pr, job.id)) throw refuse(-32602, "another job works on the PR");
-  const pr = input.pr ?? job.target_pr;
+  const pr = job.target_pr ?? input.pr ?? null;
   const { agent, agentSessionId, workspace } = started;
   const envelope = { agent, job: job.id, summary, usage, agent_session_id: agentSessionId, ...(pr && { pr }) };
   const settled = { branch: commit && workspace.branch, commit, pr };

@@ -504,6 +504,88 @@ test("a restarted worker resumes the publishing agent, and not the job agent", a
   expect(worker.machine.publishingRunsOf(id).map(({ session: resumed }) => resumed)).toEqual([undefined, "p"]);
 });
 
+test("a failed workspace removal retries cleanup without discarding or repeating the saved result", async () => {
+  const { startWorker, create, settled, forge, expectGone } = await startWorld();
+  const worker = await startWorker();
+  worker.machine.failNext("environment.destroy", { error: new Error("workspace busy") });
+  const { last, executions } = await settled(await create());
+  expect(executions).toHaveLength(1);
+  expect(last.result?.reason).toBe("completed");
+  const saved = worker.machine.events.findLast((event) => event.kind === "saved");
+  if (saved?.kind !== "saved" || !saved.record.settlement) throw new Error("no saved settlement");
+  expect(only(worker.network.callsOf("job_finished")).params).toEqual(saved.record.settlement);
+  expect(worker.machine.countOf("environment.destroy")).toBe(2);
+  expect(worker.machine.jobRunsOf(last.id)).toHaveLength(1);
+  expect(forge.calls.map(({ method }) => method)).toEqual(["forge_create_pr"]);
+  await expectGone(last.id);
+});
+
+test("a failed cleanup on restart does not block renewals or another execution's finish", async () => {
+  const { startWorker, create, until, time, settled, expectGone } = await startWorld();
+  const first = await create();
+  const second = await create();
+  const worker = await startWorker({
+    retryDelayMs: 1500,
+    faults: ({ machine }) => {
+      machine.failNext("environment.destroy", { until: gate().promise });
+      machine.failNext("environment.destroy", { until: gate().promise });
+    },
+  });
+  await until("both saved reports", () => (worker.machine.countOf("environment.destroy") === 2 ? true : null));
+  worker.daemon.kill();
+  worker.machine.failNext("environment.destroy", { error: new Error("workspace busy") });
+  await worker.daemon.restart();
+  await time.advance(1000);
+  const renewals = worker.network.callsOf("lease_renew").filter((call) => call.connection === 2);
+  expect(renewals[0]?.params.lease_ids).toHaveLength(2);
+  const finished = only(worker.network.callsOf("job_finished")).params;
+  const pending = only(renewals[0]?.params.lease_ids.filter((id) => id !== finished.lease_id) ?? []);
+  expect(renewals[1]?.params.lease_ids).toEqual([pending]);
+  expect(methodsOf(worker, 2)).not.toContain("lease_acquire");
+  const a = await settled(first);
+  const b = await settled(second);
+  expect([a.last.result?.reason, b.last.result?.reason]).toEqual(["completed", "completed"]);
+  expect(worker.network.callsOf("job_finished").map(({ params }) => params.lease_id)).toEqual([finished.lease_id, pending]);
+  await expectGone(a.last.id, b.last.id);
+});
+
+test("shutdown interrupts cleanup backoff and leaves the report for the next daemon", async () => {
+  const { startWorker, create, settled, until, expectGone } = await startWorld();
+  const worker = await startWorker({ retryDelayMs: 1000 });
+  worker.machine.failNext("environment.destroy", { error: new Error("workspace busy") });
+  const job = await create();
+  await until("cleanup failure", () => (worker.machine.countOf("environment.destroy") ? true : null));
+  await worker.daemon.stop();
+  expect(worker.network.callsOf("job_finished")).toEqual([]);
+  expect(worker.machine.countOf("journal.remove")).toBe(0);
+  await worker.daemon.restart();
+  const { last, executions } = await settled(job);
+  expect(executions).toHaveLength(1);
+  expect(last.result?.reason).toBe("completed");
+  expect(worker.machine.jobRunsOf(last.id)).toHaveLength(1);
+  expect(methodsOf(worker, 2).slice(0, 3)).toEqual(["worker_subscribe", "lease_renew", "job_finished"]);
+  await expectGone(last.id);
+});
+
+test("a crash at workspace removal replays the saved settlement without repeating publication", async () => {
+  const { forge, startWorker, create, settled, until, expectGone } = await startWorld();
+  const worker = await startWorker();
+  worker.machine.failNext("environment.destroy", { until: gate().promise });
+  const job = await create();
+  await until("workspace removal", () => (worker.machine.countOf("environment.destroy") ? true : null));
+  expect(worker.network.callsOf("job_finished")).toEqual([]);
+  worker.daemon.kill();
+  await worker.daemon.restart();
+  const { last, executions } = await settled(job);
+  expect(executions).toHaveLength(1);
+  expect(last.result?.reason).toBe("completed");
+  expect(worker.machine.jobRunsOf(last.id)).toHaveLength(1);
+  expect(worker.machine.publishingRunsOf(last.id)).toHaveLength(1);
+  expect(forge.calls.map(({ method }) => method)).toEqual(["forge_create_pr"]);
+  expect(worker.network.callsOf("job_finished")).toHaveLength(1);
+  await expectGone(last.id);
+});
+
 // The control plane has accepted the checkpoint before the first restart, and not the result before the second.
 const interruptions = [
   ["job_publishing", { kind: "lose_response" }],

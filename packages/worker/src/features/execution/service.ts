@@ -37,7 +37,7 @@ export async function checkpointOf({ effects, record }: Execution, end: Finished
 export async function storeTranscript(execution: Execution): Promise<void> {
   const { effects, record } = execution;
   const { workspace, job, grant } = record;
-  if (!workspace) return;
+  if (!workspace || !job.isStarted) return;
   try {
     const transcript = await effects.environment.transcript(grant.execution_id, job.sessionId);
     if (transcript.length === 0) return;

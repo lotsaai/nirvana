@@ -24,7 +24,14 @@ export function createConnections(time: Time): Connections {
     if (next) registrations.set(worker, next);
     else registrations.delete(worker);
     return {
-      commit: () => isSucceeded && previous.peer.close(4001, "superseded"),
+      commit() {
+        if (!isSucceeded) return;
+        try {
+          previous.peer.close(4001, "superseded");
+        } catch {
+          // The previous socket may already be gone. Its replacement has committed.
+        }
+      },
       undo() {
         if (isSucceeded) superseded.delete(previous.peer);
         // Someone else has registered since.
@@ -56,7 +63,12 @@ export function createConnections(time: Time): Connections {
       time.after(0, () => {
         for (const [id, registration] of recipients) {
           const { peer, subscription } = registration;
-          if (registrations.get(id) === registration) peer.send(notificationText({ subscription, result: { type } }));
+          if (registrations.get(id) !== registration) continue;
+          try {
+            peer.send(notificationText({ subscription, result: { type } }));
+          } catch {
+            // One broken socket must not suppress notifications to the others.
+          }
         }
       });
     },

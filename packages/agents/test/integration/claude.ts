@@ -1,4 +1,4 @@
-import { createAgent, type Transcript } from "../../src/index.ts";
+import { createAgent, type JsonValue, type Transcript } from "../../src/index.ts";
 import { model, openRouterKey, sessions, type Factory } from "./adapter.ts";
 
 export const name = "claude";
@@ -7,6 +7,20 @@ export const questionTool = "AskUserQuestion";
 export const progress = "tool_running";
 export const freeText = false;
 export const { storage, readTranscript, sessionWrittenAt, isSessionStored, replyDeliveries } = sessions(name);
+
+export function isModelNotice(line: string): boolean {
+  const prefix = "[claude-code:unrecognized_model] ";
+  if (!line.startsWith(prefix)) return false;
+  const notice: JsonValue = JSON.parse(line.slice(prefix.length));
+  return (
+    typeof notice === "object" &&
+    notice !== null &&
+    !Array.isArray(notice) &&
+    notice.model === model &&
+    typeof notice.query_source === "string" &&
+    notice.query_source.length > 0
+  );
+}
 
 export async function credentials(_root: string, endpoint?: string) {
   return {
@@ -17,10 +31,9 @@ export async function credentials(_root: string, endpoint?: string) {
   };
 }
 
-const create: Factory = ({ role, env }) =>
+const create: Factory = ({ role, env, workspace }) =>
   createAgent(name, {
-    model,
-    publishing: role === "publishing",
+    ...(role === "publishing" ? { publishing: true, workExecution: workspace.executionId } : { model }),
     env: {
       ...env,
       ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL ?? "",

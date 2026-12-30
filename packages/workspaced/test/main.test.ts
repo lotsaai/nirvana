@@ -1,16 +1,32 @@
 import { expect, test, onTestFinished } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { address, serve } from "../../runtime/test/control.ts";
 
 const workspaced = [process.execPath, join(import.meta.dir, "../src/main.ts")];
 const workerEnv = {
-  PATH: process.env.PATH,
   NIRVANA_TAGS: JSON.stringify({ agents: ["pi"], os: "linux", arch: "x64", type: "host" }),
-  NIRVANA_WORKSPACE_DRIVER: "worktree",
   NIRVANA_FORGE_RPC_URL: "http://127.0.0.1:1",
 };
+const unavailableJj = [
+  ["missing", null, false],
+  ["too old", "0.45.0", false],
+] as const;
+const fallbackCases = [...unavailableJj, ["incompatible with the mirror", "0.48.0", true]] as const;
+
+async function toolsPath(version: string | null): Promise<string> {
+  const bin = await mkdtemp(join(tmpdir(), "workspaced-tools-"));
+  onTestFinished(() => rm(bin, { recursive: true, force: true }));
+  for (const tool of ["git", "ps", process.platform === "darwin" ? "python3" : "pidwait"]) {
+    const path = Bun.which(tool);
+    if (!path) throw new Error(`${tool} is required`);
+    await symlink(path, join(bin, tool));
+  }
+  if (version)
+    await writeFile(join(bin, "jj"), `#!/bin/sh\n[ "$1" = --version ] || exit 1\nprintf 'jj %s\\n' '${version}'\n`, { mode: 0o755 });
+  return bin;
+}
 
 test.each([
   ["missing token", {}, "NIRVANA_WORKER_TOKEN is not set"],
@@ -26,15 +42,86 @@ test.each([
   expect(await new Response(child.stderr).text()).toContain(reason);
 });
 
-test("workspaced authenticates but strips the token before starting the agent, and stops it on SIGTERM", async () => {
+test("workspaced refuses an unsupported native harness before connecting", async () => {
+  const contacted = Promise.withResolvers<string>();
+  const server = Bun.serve({
+    ...address,
+    fetch() {
+      contacted.resolve("connected");
+      return new Response(null, { status: 401 });
+    },
+  });
+  onTestFinished(() => server.stop(true));
+  const child = Bun.spawn(workspaced, {
+    env: {
+      ...workerEnv,
+      NIRVANA_DATA_DIR: import.meta.dir,
+      NIRVANA_WORKER_TOKEN: "test-worker-token",
+      NIRVANA_CONTROL_URL: server.url.origin,
+      NIRVANA_TAGS: JSON.stringify({ agents: ["pi", "custom"], os: "linux", arch: "x64", type: "host" }),
+    },
+    stderr: "pipe",
+  });
+  onTestFinished(async () => {
+    if (child.exitCode === null) child.kill();
+    await child.exited;
+  });
+  expect(await Promise.race([child.exited, contacted.promise])).toBe(1);
+  expect(await new Response(child.stderr).text()).toContain("unsupported native agent: custom");
+});
+
+test.each(unavailableJj)("workspaced refuses an explicit jj driver when jj is %s", async (_, version) => {
+  const dir = await mkdtemp(join(tmpdir(), "workspaced-"));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const contacted = Promise.withResolvers<string>();
+  const server = Bun.serve({
+    ...address,
+    fetch() {
+      contacted.resolve("connected");
+      return new Response(null, { status: 401 });
+    },
+  });
+  onTestFinished(() => server.stop(true));
+  const token = "test-worker-token";
+  const child = Bun.spawn(workspaced, {
+    env: {
+      ...workerEnv,
+      PATH: await toolsPath(version),
+      NIRVANA_DATA_DIR: dir,
+      NIRVANA_WORKER_TOKEN: token,
+      NIRVANA_CONTROL_URL: server.url.origin,
+      NIRVANA_WORKSPACE_DRIVER: "jj",
+    },
+    stderr: "pipe",
+  });
+  onTestFinished(async () => {
+    if (child.exitCode === null) child.kill();
+    await child.exited;
+  });
+  expect(await Promise.race([child.exited, contacted.promise])).toBe(1);
+  const error = await new Response(child.stderr).text();
+  expect(error).toContain(`jj driver requested but unavailable: jj ${version ?? "missing"} found`);
+  expect(error).not.toContain(token);
+});
+
+test.each(fallbackCases)("workspaced falls back when jj is %s, strips the token, and stops on SIGTERM", async (_, version, reftable) => {
   const { control, controlUrl } = serve();
   const dir = await mkdtemp(join(tmpdir(), "workspaced-"));
   onTestFinished(() => rm(dir, { recursive: true, force: true }));
   const repo = "https://forge.test/repo.git";
   const origin = join(dir, "origin");
   const config = join(dir, "gitconfig");
-  await Bun.write(config, `[user]\nname=Test\nemail=test@example.test\n[url "${origin}"]\ninsteadOf=${repo}\n`);
-  const env = { ...workerEnv, HOME: dir, GIT_CONFIG_GLOBAL: config, GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_NOSYSTEM: "1" };
+  const init = reftable ? "[init]\n\tdefaultRefFormat=reftable\n" : "";
+  await Bun.write(config, `${init}[user]\nname=Test\nemail=test@example.test\n[url "${origin}"]\ninsteadOf=${repo}\n`);
+  const env = {
+    ...workerEnv,
+    NIRVANA_TAGS: JSON.stringify({ agents: ["pi", "custom"], os: "linux", arch: "x64", type: "host" }),
+    PATH: await toolsPath(version),
+    HOME: dir,
+    GIT_CONFIG_GLOBAL: config,
+    GIT_ALLOW_PROTOCOL: "file",
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
   for (const args of [
     ["init", "--initial-branch=main", origin],
     ["-C", origin, "commit", "--allow-empty", "-m", "base"],

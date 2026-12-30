@@ -1,9 +1,12 @@
+import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { identifyLeader, LAUNCH_OPTIONS, launch, type ProcessIdentity, release, stopIdentified, stopMarked } from "@nirvana/juggler";
-import { executionId } from "@nirvana/wire";
+import { nativeFiles, SDK_ENV } from "@nirvana/agents/native";
+import { identifyLeader, LAUNCH_OPTIONS, launch, release, stopIdentified, stopMarked } from "@nirvana/juggler";
+import { drizzle } from "drizzle-orm/bun-sqlite";
+import { compile, parseAs, refTo } from "@nirvana/wire";
 import type { ExecutionId, RepositoryUrl, WorkspaceMeta } from "@nirvana/wire";
 import {
   ABORT_LINE,
@@ -16,8 +19,11 @@ import {
   type RunRef,
   snapshotRef,
 } from "@nirvana/worker";
-import { executionFolder, fileContent, replaceFile } from "./lib/files.ts";
+import { defaultDriver, jjUnsupportedReason, probeTools, safeEnv, type ToolVersions } from "@nirvana/workspace";
+import { executionFolder, fileContent, removeTree, replaceFile } from "./lib/files.ts";
 import { changedFiles, type Mirror, mirrorPath, NEVER } from "./lib/git.ts";
+import { forgetProcess, localRunRef, type LocalRunRef, recordedProcess, rememberProcess } from "./processes.ts";
+import { nativeSession, stagedFiles } from "./sdk-sessions.ts";
 import {
   bundleBranch,
   compareWithBase,
@@ -29,11 +35,13 @@ import {
 } from "./workspace.ts";
 
 const ABORT_GRACE_MS = 2000;
+const SDK_CHILD = join(import.meta.dir, "sdk-child.ts");
 
 export interface LocalSettings {
   readonly dataDir: string;
-  readonly driver: WorkspaceMeta["driver"];
-  readonly agentBin: string;
+  readonly driver?: WorkspaceMeta["driver"] | "auto";
+  readonly tools?: ToolVersions;
+  readonly agentBin?: string;
 }
 
 /** What is known of a workspace after a restart. */
@@ -42,15 +50,16 @@ interface Place {
   readonly workspace: WorkspaceMeta;
 }
 
+const placeRule = compile<Place>({
+  type: "object",
+  additionalProperties: false,
+  required: ["repo", "workspace"],
+  properties: { repo: refTo("NonEmptyString"), workspace: refTo("WorkspaceMeta") },
+});
+
 interface Run {
   readonly request: JobRun | PublishingRun;
   child: Bun.Subprocess<"pipe", "pipe", "inherit"> | null;
-}
-
-/** A name says whose run it is, so that it can be stopped by nothing but that. */
-function partsOf(ref: RunRef): { readonly execution: ExecutionId; readonly role: string; readonly id: string } {
-  const [execution = "", role = "", id = ""] = ref.split("/");
-  return { execution: executionId(execution), role, id };
 }
 
 async function send({ child }: Run, line: string): Promise<void> {
@@ -64,18 +73,28 @@ async function send({ child }: Run, line: string): Promise<void> {
 }
 
 /** Runs agents as processes of this machine, in workspaces on its disk. */
-export function localEnvironment({ dataDir, driver, agentBin }: LocalSettings): ExecutionEnvironment {
+export function localEnvironment(client: Database, { dataDir, driver = "auto", tools, agentBin }: LocalSettings): ExecutionEnvironment {
   // On Linux, every child of this process would then be killed with it, the guard of an agent too (packages/juggler).
   if (process.env.BUN_FEATURE_FLAG_NO_ORPHANS) throw new Error("agents cannot run with BUN_FEATURE_FLAG_NO_ORPHANS or bun --no-orphans");
+  const db = drizzle(client);
   const runs = new Map<RunRef, Run>();
   const inFolder = (execution: ExecutionId, ...names: readonly string[]) => join(executionFolder(dataDir, execution), ...names);
   const sessionsOf = (execution: ExecutionId, role: string) => inFolder(execution, "sessions", role);
-  const identityFile = (ref: RunRef) => inFolder(partsOf(ref).execution, "runs", `${partsOf(ref).id}.json`);
   const mirrorOf = (execution: ExecutionId, repo: RepositoryUrl): Mirror => ({ dataDir, repo, execution, signal: NEVER });
+  let versions = tools === undefined ? undefined : Promise.resolve(tools);
+  const installedTools = () => (versions ??= probeTools());
 
   function findPlace(execution: ExecutionId): Place | null {
     const file = inFolder(execution, "workspace.json");
-    return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null;
+    if (!existsSync(file)) return null;
+    const place = parseAs("workspace record", placeRule, readFileSync(file, "utf8"));
+    if (
+      place.workspace.path !== inFolder(execution, "workspace") ||
+      place.workspace.repoPath !== mirrorPath(mirrorOf(execution, place.repo))
+    ) {
+      throw new Error("workspace record does not belong to this execution and repository");
+    }
+    return place;
   }
   function placeOf(execution: ExecutionId): { readonly mirror: Mirror; readonly workspace: WorkspaceMeta } {
     const place = findPlace(execution);
@@ -86,18 +105,40 @@ export function localEnvironment({ dataDir, driver, agentBin }: LocalSettings): 
   async function destroy(execution: ExecutionId): Promise<void> {
     const place = findPlace(execution);
     if (place) await destroyWorkspace(mirrorOf(execution, place.repo), place.workspace);
-    for (const name of ["sessions", "runs", "work.bundle", "workspace.json"])
-      rmSync(inFolder(execution, name), { recursive: true, force: true });
+    for (const name of ["sessions", "runs", "work.bundle", "workspace.json"]) removeTree(inFolder(execution, name));
   }
 
   /** Starts the process, which is on record before anything of it runs. */
-  function start(ref: RunRef, run: Run): ReadableStream<Uint8Array> {
-    const { execution, role } = partsOf(ref);
-    const { path } = placeOf(execution).workspace;
+  function start(parts: LocalRunRef, run: Run): ReadableStream<Uint8Array> {
+    const { execution, role } = parts;
+    const { workspace } = placeOf(execution);
+    const { path } = workspace;
     const sessionDir = sessionsOf(execution, role);
+    const input = openingLines(run.request, path, sessionDir).join("");
     mkdirSync(sessionDir, { recursive: true });
-    const env = { ...process.env, NIRVANA_EXECUTION_ID: execution };
-    const launched = launch({ command: [agentBin], cwd: path, path: process.env.PATH });
+    const marker = { NIRVANA_EXECUTION_ID: execution };
+    const env = agentBin === undefined ? safeEnv(marker) : { ...process.env, ...marker };
+    if (agentBin === undefined) {
+      const { agent } = run.request;
+      if (agent !== "claude" && agent !== "pi") throw new Error(`unrecognized harness: ${agent}`);
+      for (const name of SDK_ENV[agent]) {
+        const value = process.env[name];
+        if (value !== undefined) env[name] = value;
+      }
+    }
+    const command =
+      agentBin === undefined
+        ? [
+            process.execPath,
+            "--no-env-file",
+            "--no-install",
+            SDK_CHILD,
+            JSON.stringify(workspace),
+            run.request.steer === undefined ? "run" : "steer",
+          ]
+        : [agentBin];
+    // Start Bun outside the workspace so a repository's bunfig cannot preload code into the SDK child.
+    const launched = launch({ command, cwd: agentBin === undefined ? import.meta.dir : path, path: env.PATH });
     const child = Bun.spawn(launched, { ...LAUNCH_OPTIONS, env, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
     run.child = child;
     const identity = identifyLeader(child.pid);
@@ -106,13 +147,16 @@ export function localEnvironment({ dataDir, driver, agentBin }: LocalSettings): 
       child.kill();
       throw new Error("the process of the agent has ended before it could be recorded");
     }
-    replaceFile(identityFile(ref), JSON.stringify(identity));
+    try {
+      rememberProcess(db, parts, identity);
+    } catch (error) {
+      // The guard has not been released, so it has not started the harness.
+      child.kill();
+      throw error;
+    }
     release(child);
-    const lines = openingLines(run.request, path, sessionDir);
     // Nothing waits for this: an agent that lives and does not read blocks it, until it is found to hang and is stopped.
-    void (async () => {
-      for (const line of lines) await send(run, line);
-    })();
+    void send(run, input);
     return child.stdout;
   }
 
@@ -121,7 +165,13 @@ export function localEnvironment({ dataDir, driver, agentBin }: LocalSettings): 
       await destroy(execution);
       const mirror = mirrorOf(execution, repo);
       const path = inFolder(execution, "workspace");
-      const workspace: WorkspaceMeta = { driver, path, branch, repoPath: mirrorPath(mirror), baseSha: base, baseRef };
+      const repoPath = mirrorPath(mirror);
+      const chosen = driver === "worktree" ? driver : await defaultDriver(repoPath, installedTools);
+      if (driver === "jj" && chosen !== "jj") {
+        const reason = jjUnsupportedReason(await installedTools()) ?? "jj requires a bare SHA-1 mirror with file-based refs";
+        throw new Error(`jj driver requested but unavailable: ${reason}`);
+      }
+      const workspace: WorkspaceMeta = { driver: chosen, path, branch, repoPath, baseSha: base, baseRef };
       // First, so that what there is of it can be removed.
       const place: Place = { repo, workspace };
       replaceFile(inFolder(execution, "workspace.json"), JSON.stringify(place));
@@ -139,25 +189,31 @@ export function localEnvironment({ dataDir, driver, agentBin }: LocalSettings): 
     },
 
     async reserve(request) {
-      if (!Bun.which(agentBin)) throw new Error(`the agent cannot be started: ${agentBin} is not a program`);
+      if (agentBin !== undefined && !Bun.which(agentBin)) throw new Error(`the agent cannot be started: ${agentBin} is not a program`);
       const ref = runRef(`${request.execution}/${request.role}/${randomUUID()}`);
       runs.set(ref, { request, child: null });
       return ref;
     },
     async *begin(ref) {
+      const parts = localRunRef(ref);
       const run = runs.get(ref);
       if (!run || run.child) throw new Error("the run is not reserved");
-      yield* readAgentEvents(start(ref, run));
+      yield* readAgentEvents(start(parts, run));
     },
     async lastWrite(ref) {
-      const { execution, role } = partsOf(ref);
-      let last = 0;
-      for await (const path of new Bun.Glob("**/*").scan({ cwd: sessionsOf(execution, role), dot: true, absolute: true })) {
-        last = Math.max(last, statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0);
+      const { execution, role } = localRunRef(ref);
+      const staged = sessionsOf(execution, role);
+      const native = agentBin === undefined ? nativeSession(staged) : null;
+      const directory = native?.directory ?? staged;
+      const paths = native ? nativeFiles(native) : agentBin === undefined ? [] : stagedFiles(staged);
+      let last = agentBin === undefined ? (statSync(`${staged}.output`, { throwIfNoEntry: false })?.mtimeMs ?? 0) : 0;
+      for await (const path of paths) {
+        last = Math.max(last, statSync(join(directory, path), { throwIfNoEntry: false })?.mtimeMs ?? 0);
       }
       return last;
     },
     async abort(ref) {
+      localRunRef(ref);
       const run = runs.get(ref);
       if (!run?.child) return;
       void send(run, ABORT_LINE);
@@ -170,17 +226,17 @@ export function localEnvironment({ dataDir, driver, agentBin }: LocalSettings): 
       }
     },
     async stop(ref) {
+      const parts = localRunRef(ref);
       const child = runs.get(ref)?.child;
-      const file = identityFile(ref);
       if (child) {
-        child.kill();
+        child.kill("SIGTERM");
         await child.exited;
-      } else if (existsSync(file)) {
-        const identity: ProcessIdentity | null = JSON.parse(readFileSync(file, "utf8"));
+      } else {
+        const identity = recordedProcess(db, dataDir, parts);
         if (identity) await stopIdentified(identity);
       }
-      await stopMarked("NIRVANA_EXECUTION_ID", partsOf(ref).execution);
-      rmSync(file, { force: true });
+      await stopMarked("NIRVANA_EXECUTION_ID", parts.execution);
+      forgetProcess(db, dataDir, parts);
       runs.delete(ref);
     },
 
@@ -211,12 +267,15 @@ export function localEnvironment({ dataDir, driver, agentBin }: LocalSettings): 
       await resetWorkspace(mirror, workspace, commit, null);
     },
 
-    // The folder of the job agent holds the one session that it has.
     async transcript(execution) {
-      const folder = sessionsOf(execution, "job");
-      if (!existsSync(folder)) return [];
-      const paths = await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: folder, dot: true }));
-      return paths.map((path) => ({ path: path.replaceAll("\\", "/"), content: fileContent(join(folder, path)) }));
+      const staged = sessionsOf(execution, "job");
+      if (agentBin !== undefined) {
+        const paths = await Array.fromAsync(stagedFiles(staged));
+        return paths.map((path) => ({ path: path.replaceAll("\\", "/"), content: fileContent(join(staged, path)) }));
+      }
+      const native = nativeSession(staged);
+      const paths = native ? await Array.fromAsync(nativeFiles(native)) : [];
+      return native ? paths.map((path) => ({ path: path.replaceAll("\\", "/"), content: fileContent(join(native.directory, path)) })) : [];
     },
     async exportWork(execution, base, head) {
       const { mirror, workspace } = placeOf(execution);

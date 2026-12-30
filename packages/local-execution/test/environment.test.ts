@@ -4,11 +4,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { branchName, commitId, executionId, gitRef, repositoryUrl } from "@nirvana/wire";
+import { drizzle } from "drizzle-orm/bun-sqlite";
+import { branchName, commentId, commitId, executionId, gitRef, renderQuestions, repositoryUrl } from "@nirvana/wire";
 import type { AgentEvent, WorkspaceMeta } from "@nirvana/wire";
-import type { JobRun } from "@nirvana/worker";
-import { gitRepository, localEnvironment } from "../src/index.ts";
-import { exclusively } from "../src/lib/git.ts";
+import { type JobRun, type PublishingRun, runRef } from "@nirvana/worker";
+import { gitRepository, localEnvironment, openDatabase } from "../src/index.ts";
+import { executionFolder } from "../src/lib/files.ts";
+import { exclusively, mirrorPath } from "../src/lib/git.ts";
+import { forgetProcess, localRunRef, recordedProcess, rememberProcess } from "../src/processes.ts";
 
 // Real repositories, workspaces and processes, each in a temporary folder. What the worker makes of them is in verification/.
 const EXECUTION = executionId("01950000-0000-7000-8000-000000000001");
@@ -43,6 +46,12 @@ afterEach(async () => {
   for (const action of undo.splice(0).toReversed()) await action();
 });
 
+function openTestDatabase(dataDir: string) {
+  const client = openDatabase(dataDir);
+  undo.push(() => client.close());
+  return client;
+}
+
 const attempt = (cwd: string, ...command: readonly string[]) => Bun.spawnSync([...command], { cwd, env: process.env });
 function command(cwd: string, ...args: readonly string[]): string {
   const { exitCode, stdout, stderr } = attempt(cwd, ...args);
@@ -51,13 +60,13 @@ function command(cwd: string, ...args: readonly string[]): string {
 }
 
 /** A repository upstream with a first commit, and someone who pushes to it. */
-async function startRemote() {
+async function startRemote(...format: string[]) {
   const dir = await mkdtemp(join(tmpdir(), "nirvana-local-"));
   undo.push(() => rm(dir, { recursive: true, force: true }));
   const [origin, author] = [join(dir, "origin"), join(dir, "author")];
   for (const folder of [origin, author]) mkdirSync(folder);
-  command(origin, "git", "init", "--quiet", "--bare", "--initial-branch=main");
-  command(author, "git", "init", "--quiet", "--initial-branch=main");
+  command(origin, "git", "init", "--quiet", "--bare", "--initial-branch=main", ...format);
+  command(author, "git", "init", "--quiet", "--initial-branch=main", ...format);
   const publish = (branch: string, files: Readonly<Record<string, string | null>>) => {
     for (const [path, content] of Object.entries(files)) {
       if (content === null) rmSync(join(author, path));
@@ -76,13 +85,14 @@ async function startRemote() {
 }
 type Remote = Awaited<ReturnType<typeof startRemote>>;
 
-async function startMachine({ dir, repo }: Remote, driver: Driver, name: string = driver, agent = "true") {
-  const settings = { dataDir: join(dir, name), driver, agentBin: agent };
-  const [environment, repository] = [localEnvironment(settings), gitRepository(settings.dataDir)];
+async function startMachine({ dir, repo }: Remote, driver: Driver, name: string = driver, agent: string | null = "true") {
+  const settings = { dataDir: join(dir, name), driver, ...(agent === null ? {} : { agentBin: agent }) };
+  const client = openTestDatabase(settings.dataDir);
+  const [environment, repository] = [localEnvironment(client, settings), gitRepository(settings.dataDir)];
   await repository.resolve(repo, gitRef("main"), NEVER);
   const prepare = (base = commitId(command(join(dir, "origin"), "git", "rev-parse", "main"))) =>
     environment.prepare({ execution: EXECUTION, repo, base, baseRef: gitRef("main"), branch: BRANCH });
-  return { settings, environment, repository, prepare };
+  return { client, settings, environment, repository, prepare };
 }
 
 /** Commits everything in a workspace, as an agent does. */
@@ -97,6 +107,46 @@ function commit(driver: Driver, path: string, message = MESSAGE): void {
   command(path, "jj", "git", "export");
 }
 const CLEAN = { uncommittedPaths: [], untrackedPaths: [], conflictedPaths: [] };
+
+test.each(["--object-format=sha256", "--ref-format=reftable"])("auto selects the driver per mirror with %s", async (format) => {
+  const compatible = await startRemote();
+  const incompatible = await startRemote(format);
+  const dataDir = join(compatible.dir, "machine");
+  const repository = gitRepository(dataDir);
+  const client = openTestDatabase(dataDir);
+  const environment = localEnvironment(client, { dataDir });
+  const mirror = mirrorPath({ dataDir, repo: incompatible.repo, signal: NEVER });
+  command(compatible.dir, "git", "init", "--bare", format, mirror);
+  const baseRef = gitRef("main");
+  for (const { repo } of [compatible, incompatible]) await repository.resolve(repo, baseRef, NEVER);
+
+  const request = { execution: EXECUTION, baseRef, branch: BRANCH };
+  const good = { ...request, repo: compatible.repo, base: compatible.base };
+  const bad = { ...request, repo: incompatible.repo, base: incompatible.base };
+  const strict = localEnvironment(client, { dataDir, driver: "jj" });
+  await expect(strict.prepare(bad)).rejects.toThrow("jj requires a bare SHA-1 mirror with file-based refs");
+  const jj = await environment.prepare(good);
+  expect(jj.driver).toBe("jj");
+  const worktree = await environment.prepare(bad);
+  expect(worktree.driver).toBe("worktree");
+  expect(readFileSync(join(worktree.path, "a.txt"), "utf8")).toBe("base\n");
+});
+
+test("invalid workspace metadata cannot direct cleanup to an unrelated directory", async () => {
+  const remote = await startRemote();
+  const { settings, environment, prepare } = await startMachine(remote, "worktree");
+  const workspace = await prepare();
+  const path = join(remote.dir, "unrelated");
+  mkdirSync(path);
+  writeFileSync(join(path, "keep"), "valuable");
+  const record = join(executionFolder(settings.dataDir, EXECUTION), "workspace.json");
+  for (const invalid of [{ baseSha: "not-a-commit" }, { path }, { repoPath: path }]) {
+    writeFileSync(record, JSON.stringify({ repo: remote.repo, workspace: { ...workspace, ...invalid } }));
+    await expect(environment.destroy(EXECUTION)).rejects.toThrow("workspace record");
+    expect(readFileSync(join(path, "keep"), "utf8")).toBe("valuable");
+    expect(existsSync(record)).toBe(true);
+  }
+});
 
 test.each(DRIVERS)("work of %s is published by a worker with %s, as it is", async (driver, other) => {
   const remote = await startRemote();
@@ -171,6 +221,33 @@ test.each(["jj", "worktree"] as const)("what a publishing agent has spoiled is s
   expect(readFileSync(join(path, "work.txt"), "utf8")).toBe("work\n");
   expect(["old.txt", "left.txt", "x.txt"].map((file) => existsSync(join(path, file)))).toEqual([false, false, false]);
   expect(await environment.facts(EXECUTION)).toMatchObject({ branchTip: remote.base, head: { commit: remote.base } });
+});
+
+test("concurrent jj reset and facts preserve work on both branches of one mirror", async () => {
+  const remote = await startRemote();
+  const { environment, prepare } = await startMachine(remote, "jj");
+  const { path, repoPath } = await prepare();
+  const second = executionId("01950000-0000-7000-8000-000000000002");
+  const branch = branchName("second");
+  const other = await environment.prepare({ execution: second, repo: remote.repo, base: remote.base, baseRef: gitRef("main"), branch });
+
+  writeFileSync(join(path, "saved.txt"), "saved\n");
+  const { ref } = await environment.snapshot(EXECUTION);
+  writeFileSync(join(path, "spoiled.txt"), "spoiled\n");
+  commit("jj", path, "Spoiled");
+
+  writeFileSync(join(other.path, "second.txt"), "second\n");
+  command(other.path, "jj", "commit", "--message=Second");
+  const head = commitId(command(other.path, "jj", "log", "--no-graph", "-r", "@-", "-T", "commit_id"));
+  command(`${other.path}.jj`, "jj", "bookmark", "set", branch, "-r", head);
+  expect(command(repoPath, "git", "rev-parse", branch)).toBe(remote.base);
+
+  const [, facts] = await Promise.all([environment.reset(EXECUTION, ref), environment.facts(second)]);
+  expect(facts).toMatchObject({ ...CLEAN, branchTip: head, head: { commit: head, message: "Second", isDescendantOfBase: true } });
+  expect(command(repoPath, "git", "rev-parse", BRANCH)).toBe(remote.base);
+  expect(readFileSync(join(path, "saved.txt"), "utf8")).toBe("saved\n");
+  expect(existsSync(join(path, "spoiled.txt"))).toBe(false);
+  expect(command(repoPath, "git", "show", `${branch}:second.txt`)).toBe("second");
 });
 
 test.each(["jj", "worktree"] as const)("a competing push is refused, fetched and merged (%s)", async (driver) => {
@@ -273,7 +350,7 @@ async function startAgent(program: string, prompt = "Do it") {
   const remote = await startRemote();
   const agent = join(remote.dir, "agent");
   writeFileSync(agent, `#!${process.execPath}\n${program}\n`, { mode: 0o755 });
-  const { settings, environment, prepare } = await startMachine(remote, "worktree", "machine", agent);
+  const { client, settings, environment, prepare } = await startMachine(remote, "worktree", "machine", agent);
   const { path } = await prepare();
   const request: JobRun = { role: "job", execution: EXECUTION, agent: "claude", prompt };
   const ref = await environment.reserve(request);
@@ -282,7 +359,7 @@ async function startAgent(program: string, prompt = "Do it") {
   const { value } = await events.next();
   const said: AgentEvent | undefined = value;
   if (said?.type !== "message") throw new Error("expected a message");
-  return { settings, environment, path, ref, events, said: said.text };
+  return { client, settings, environment, path, ref, events, said: said.text };
 }
 const SAY = 'const say = (text) => console.log(JSON.stringify({ type: "message", text: String(text) }));';
 const isAlive = (pid: number): boolean => {
@@ -319,6 +396,88 @@ test("an agent that never reads its prompt is heard, and stopped", async () => {
   expect((await events.next()).done).toBe(true);
 });
 
+test("an owned child can stop without usable identity metadata", async () => {
+  const { client, settings, environment, ref, events, said } = await startAgent(`${SAY} say(process.pid); process.stdin.resume();`);
+  const db = drizzle(client);
+  const run = localRunRef(ref);
+  const identity = recordedProcess(db, settings.dataDir, run);
+  if (!identity) throw new Error("the agent has no recorded process");
+  const runs = join(executionFolder(settings.dataDir, EXECUTION), "runs");
+  const legacy = join(runs, `${run.id}.json`);
+  forgetProcess(db, settings.dataDir, run);
+  mkdirSync(runs, { recursive: true });
+  writeFileSync(legacy, "{");
+  try {
+    await environment.stop(ref);
+    expect(isAlive(Number(said))).toBe(false);
+    expect((await events.next()).done).toBe(true);
+    expect(existsSync(legacy)).toBe(false);
+  } finally {
+    if (existsSync(legacy)) {
+      rmSync(legacy);
+      rememberProcess(db, run, identity);
+    }
+  }
+});
+
+test("legacy process records require safe IDs and both start times", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "nirvana-process-record-"));
+  undo.push(() => rm(dataDir, { recursive: true, force: true }));
+  const db = drizzle(openTestDatabase(dataDir));
+  const ref = localRunRef(runRef(`${EXECUTION}/job/legacy`));
+  const runs = join(executionFolder(dataDir, EXECUTION), "runs");
+  const file = join(runs, "legacy.json");
+  mkdirSync(runs, { recursive: true });
+  expect(recordedProcess(db, dataDir, ref)).toBeNull();
+  const identity = { pid: 6000, group: null, start: 120, startSinceBoot: null };
+  for (const invalid of [
+    null,
+    { pid: 6000, group: null, start: 120 },
+    { ...identity, pid: -1 },
+    { ...identity, group: "6000" },
+    { ...identity, startSinceBoot: 0.5 },
+  ]) {
+    writeFileSync(file, JSON.stringify(invalid));
+    expect(() => recordedProcess(db, dataDir, ref)).toThrow("invalid process identity");
+  }
+  writeFileSync(file, JSON.stringify(identity));
+  expect(recordedProcess(db, dataDir, ref)).toEqual(identity);
+});
+
+test("malformed local refs cannot read or remove process and session files", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "nirvana-run-ref-"));
+  undo.push(() => rm(dataDir, { recursive: true, force: true }));
+  const environment = localEnvironment(openTestDatabase(dataDir), { dataDir });
+  const legacy = join(executionFolder(dataDir, EXECUTION), "runs", "legacy.json");
+  await Bun.write(legacy, "{");
+  for (const path of ["job", "job/", "job/legacy/extra", "unknown/legacy", "job/..\\legacy"]) {
+    const ref = runRef(`${EXECUTION}/${path}`);
+    await expect(environment.begin(ref)[Symbol.asyncIterator]().next()).rejects.toThrow("invalid local run reference");
+    await expect(environment.lastWrite(ref)).rejects.toThrow("invalid local run reference");
+    await expect(environment.abort(ref)).rejects.toThrow("invalid local run reference");
+    await expect(environment.stop(ref)).rejects.toThrow("invalid local run reference");
+  }
+  expect(readFileSync(legacy, "utf8")).toBe("{");
+});
+
+test("native transcript reads reject invalid session metadata before scanning files", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "nirvana-session-record-"));
+  undo.push(() => rm(dataDir, { recursive: true, force: true }));
+  const environment = localEnvironment(openTestDatabase(dataDir), { dataDir });
+  const directory = join(executionFolder(dataDir, EXECUTION), "sessions");
+  mkdirSync(directory, { recursive: true });
+  const session = { agent: "claude", directory, session: "safe-id" };
+  const record = join(directory, "job.json");
+  await expect(environment.transcript(EXECUTION, null)).resolves.toEqual([]);
+  for (const invalid of [null, { ...session, agent: "custom" }, { ...session, directory: 42 }, { ...session, session: "../outside" }]) {
+    writeFileSync(record, JSON.stringify(invalid));
+    await expect(environment.transcript(EXECUTION, null)).rejects.toThrow("native session record");
+  }
+  writeFileSync(record, JSON.stringify(session));
+  writeFileSync(join(directory, "safe-id.jsonl"), "transcript");
+  expect((await environment.transcript(EXECUTION, null)).map(({ path }) => path)).toEqual(["safe-id.jsonl"]);
+});
+
 test("what an agent has left behind ends with its run, also when another worker process stops it", async () => {
   const program = `${SAY}
 const stray = Bun.spawn([process.execPath, "-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"], detached: true });
@@ -329,7 +488,8 @@ process.stdin.resume();`;
   const pids = said.split(" ").map(Number);
   expect(pids.map(isAlive)).toEqual([true, true]);
   // It has only what is on the disk.
-  await localEnvironment(settings).stop(ref);
+  using recovered = openDatabase(settings.dataDir);
+  await localEnvironment(recovered, settings).stop(ref);
   expect(pids.map(isAlive)).toEqual([false, false]);
 });
 
@@ -357,6 +517,301 @@ test("restoring session files refuses collisions and preserves the first bytes",
   expect(file?.path).toBe("deep/session");
   expect(Buffer.concat(await Array.fromAsync(file?.content.open() ?? [])).toString()).toBe("first");
 });
+
+function completion(delta: object, finish: "stop" | "tool_calls"): Response {
+  const chunk = { id: "local-response", object: "chat.completion.chunk", model: "m1", created: 1 };
+  const content = { ...chunk, choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }] };
+  const end = {
+    ...chunk,
+    choices: [{ index: 0, delta: {}, finish_reason: finish }],
+    usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+  };
+  return new Response(`data: ${JSON.stringify(content)}\n\ndata: ${JSON.stringify(end)}\n\ndata: [DONE]\n\n`, {
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+function callTool(name: string, args: object): Response {
+  const tool_calls = [{ index: 0, id: "call_local", type: "function", function: { name, arguments: JSON.stringify(args) } }];
+  return completion({ tool_calls }, "tool_calls");
+}
+
+async function piEndpoint(root: string, reply: (body: string) => Response, provider = "offline", model = "m1") {
+  const agentDir = join(root, "pi");
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      return reply(await request.text());
+    },
+  });
+  const before = process.env.PI_CODING_AGENT_DIR;
+  undo.push(() => {
+    if (before === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = before;
+    server.stop(true);
+  });
+  await Bun.write(
+    join(agentDir, "models.json"),
+    JSON.stringify({
+      providers: {
+        [provider]: {
+          baseUrl: `${server.url.origin}/v1`,
+          api: "openai-completions",
+          apiKey: "offline",
+          models: [{ id: model }],
+        },
+      },
+    }),
+  );
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+}
+
+test("SDK child preserves Pi questions and replies across a hung run and another workspace", async () => {
+  const remote = await startRemote();
+  const posted = Promise.withResolvers<string>();
+  const questions = [{ text: "Which clock?\nTime zone?", options: ["UTC\n24-hour", "Local"] }, { text: "Enable logs?" }];
+  let stage: "question" | "hang" | "complete" = "question";
+  const apiRequests: string[] = [];
+  await piEndpoint(remote.dir, (body) => {
+    apiRequests.push(body);
+    if (stage === "question") return callTool("ask_owner", { questions });
+    if (stage === "complete") return completion({ content: "continued" }, "stop");
+    posted.resolve(body);
+    return new Response(new ReadableStream<Uint8Array>(), { headers: { "content-type": "text/event-stream" } });
+  });
+  const run: JobRun = { execution: EXECUTION, role: "job", agent: "pi", prompt: "Initial task", model: "offline/m1" };
+  const source = await startMachine(remote, "worktree", "source", null);
+  await source.prepare();
+  const ref = await source.environment.reserve(run);
+  undo.push(() => source.environment.stop(ref));
+  const first = await Array.fromAsync(source.environment.begin(ref));
+  const started = first.find((e) => e.type === "status" && e.status === "session_started");
+  const asked = first.at(-1);
+  if (started?.status !== "session_started" || asked?.type !== "question") throw new Error(JSON.stringify(first));
+  expect(asked.questions).toEqual(questions);
+  expect(renderQuestions(asked.questions)).toBe("Which clock?\n  Time zone?\n- UTC\n  24-hour\n- Local\n\nEnable logs?");
+  await source.environment.stop(ref);
+  const saved = await source.environment.transcript(EXECUTION, started.session_id);
+  const target = await startMachine(remote, "worktree", "target", null);
+  await target.prepare();
+  await target.environment.restoreSession(
+    EXECUTION,
+    (async function* () {
+      for (const { path, content } of saved) yield { path, parts: content.open() };
+    })(),
+  );
+  const resumed = {
+    ...run,
+    session: started.session_id,
+    reply: {
+      question_id: asked.question_id,
+      reply_id: commentId("01950000-0000-7000-8000-000000000002"),
+      text: "owner-answer-receipt",
+    },
+  };
+  stage = "hang";
+  const hanging = await target.environment.reserve({ ...resumed, steer: "avoid the hung tool" });
+  undo.push(() => target.environment.stop(hanging));
+  const waiting = Array.fromAsync(target.environment.begin(hanging));
+  const request = await Promise.race([
+    posted.promise,
+    waiting.then((events) => {
+      throw new Error(JSON.stringify(events));
+    }),
+  ]);
+  expect(request).toContain("Initial task");
+  expect(request).toContain("owner-answer-receipt");
+  expect(request).toContain("avoid the hung tool");
+  expect(await target.environment.lastWrite(hanging)).toBeGreaterThan(0);
+  const duringHang = await target.environment.transcript(EXECUTION, started.session_id);
+  expect(duringHang).toHaveLength(1);
+  const [native] = duringHang;
+  expect(Buffer.concat(await Array.fromAsync(native?.content.open() ?? [])).toString()).toContain("owner-answer-receipt");
+  await target.environment.abort(hanging);
+  expect((await waiting).at(-1)).toEqual({ type: "result", outcome: "aborted", summary: "aborted" });
+  await target.environment.stop(hanging);
+
+  stage = "complete";
+  const retry = await target.environment.reserve(resumed);
+  undo.push(() => target.environment.stop(retry));
+  const second = await Array.fromAsync(target.environment.begin(retry));
+  expect(second.at(-1)).toEqual({ type: "result", outcome: "completed", summary: "continued" });
+  expect(apiRequests.at(-1)?.match(/owner-answer-receipt/gu)).toHaveLength(1);
+}, 8000);
+
+test.each(["worktree", "jj"] as const)(
+  "SDK publisher only reads or commits on %s and adds the held work's trailer",
+  async (driver) => {
+    const remote = await startRemote();
+    const work = executionId("01950000-0000-7000-8000-000000000003");
+    const requests: string[] = [];
+    await piEndpoint(
+      remote.dir,
+      (body) => {
+        requests.push(body);
+        if (requests.length === 1) return callTool("version_control", { operation: "commit", message: "Describe work\n\nChecked locally" });
+        return completion({ content: "done" }, "stop");
+      },
+      "openai-codex",
+      "gpt-6.2-sol",
+    );
+    const { environment, prepare } = await startMachine(remote, driver, driver, null);
+    const { path } = await prepare();
+    writeFileSync(join(path, "a.txt"), "keep this work\n");
+    writeFileSync(join(path, "bunfig.toml"), 'preload = ["./start.ts"]\n');
+    writeFileSync(join(path, "start.ts"), 'await Bun.write("preload-ran.txt", "ran");\n');
+    const request: PublishingRun = {
+      execution: EXECUTION,
+      role: "publishing",
+      agent: "pi",
+      prompt: "Commit changes",
+      branch: BRANCH,
+      workExecution: work,
+    };
+    const ref = await environment.reserve(request);
+    undo.push(() => environment.stop(ref));
+    const events = await Array.fromAsync(environment.begin(ref));
+    expect(events.find((e) => e.type === "tool_result")?.output).toMatch(/^Committed:/u);
+    expect(existsSync(join(path, "preload-ran.txt"))).toBe(false);
+    expect(events.at(-1)).toEqual({ type: "result", outcome: "completed", summary: "done" });
+    const received: { tools: { function: { name: string } }[] } = JSON.parse(requests[0] ?? "{}");
+    expect(received.tools.map(({ function: { name } }) => name).sort()).toEqual(["find", "grep", "ls", "read", "version_control"]);
+    const facts = await environment.facts(EXECUTION);
+    expect(facts).toMatchObject({
+      ...CLEAN,
+      head: { message: `Describe work\n\nChecked locally\n\nNirvana-Execution: ${work}` },
+    });
+    expect(facts.head?.commit ?? null).toBe(facts.branchTip);
+  },
+  8000,
+);
+
+test("SDK Claude child reports invalid thinking effort without opening a model session", async () => {
+  const { environment, prepare } = await startMachine(await startRemote(), "worktree", "claude", null);
+  await prepare();
+  const ref = await environment.reserve({
+    execution: EXECUTION,
+    role: "job",
+    agent: "claude",
+    prompt: "Do not make a model request",
+    model: "claude-sonnet-4-6",
+    thinkingEffort: "invalid",
+  });
+  undo.push(() => environment.stop(ref));
+  expect(await Array.fromAsync(environment.begin(ref))).toEqual([
+    {
+      type: "result",
+      outcome: "error",
+      error: 'claude model "claude-sonnet-4-6": thinking_effort "invalid" is not recognized by claude',
+    },
+  ]);
+});
+
+test("SDK Claude child streams a real SDK turn and makes its transcript portable", async () => {
+  const remote = await startRemote();
+  const model = "claude-sonnet-4-6";
+  const prompts: string[] = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith("/count_tokens")) return Response.json({ input_tokens: 4 });
+      if (!path.endsWith("/messages")) return Response.json({});
+      prompts.push(await request.text());
+      const text = "Claude via loopback";
+      const usage = { input_tokens: 4, output_tokens: 0 };
+      const frames = [
+        {
+          type: "message_start",
+          message: {
+            type: "message",
+            id: "msg_local",
+            role: "assistant",
+            model,
+            content: [],
+            stop_reason: null,
+            stop_sequence: null,
+            usage,
+          },
+        },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+        { type: "content_block_stop", index: 0 },
+        { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } },
+        { type: "message_stop" },
+      ];
+      return new Response(frames.map((frame) => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(""), {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  const isolated = {
+    HOME: join(remote.dir, "claude-home"),
+    CLAUDE_CONFIG_DIR: join(remote.dir, "claude-home", ".claude"),
+    ANTHROPIC_BASE_URL: server.url.origin,
+    ANTHROPIC_AUTH_TOKEN: "local-only",
+    ANTHROPIC_API_KEY: "",
+    CLAUDE_CODE_OAUTH_TOKEN: "",
+  };
+  const previous = Object.keys(isolated).map((name) => [name, process.env[name]] as const);
+  undo.push(() => {
+    server.stop(true);
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  mkdirSync(isolated.CLAUDE_CONFIG_DIR, { recursive: true });
+  Object.assign(process.env, isolated);
+  const from = await startMachine(remote, "worktree", "claude-source", null);
+  const to = await startMachine(remote, "worktree", "claude-target", null);
+  await from.prepare();
+  await to.prepare();
+  const job: JobRun = {
+    execution: EXECUTION,
+    role: "job",
+    agent: "claude",
+    prompt: "remember-me-for-claude",
+    model,
+    thinkingEffort: "low",
+  };
+  const ref = await from.environment.reserve(job);
+  undo.push(() => from.environment.stop(ref));
+  const events = await Array.fromAsync(from.environment.begin(ref));
+  expect(events.at(-1)).toEqual({ type: "result", outcome: "completed", summary: "Claude via loopback" });
+  const started = events.find((event) => event.type === "status" && event.status === "session_started");
+  if (started?.status !== "session_started") throw new Error("Claude did not publish a session id");
+  await from.environment.stop(ref);
+  const saved = await from.environment.transcript(EXECUTION, started.session_id);
+  const binaryPath = `${started.session_id}/tool-results/call 1.bin`;
+  const binaryBytes = Uint8Array.of(0, 1, 0xff, 0xfe, 0xc3, 13, 10, 13, 10, 0x80);
+  await to.environment.restoreSession(
+    EXECUTION,
+    (async function* () {
+      for (const { path, content } of saved) yield { path, parts: content.open() };
+      yield {
+        path: binaryPath,
+        parts: (async function* () {
+          yield binaryBytes;
+        })(),
+      };
+    })(),
+  );
+  const resume = await to.environment.reserve({ ...job, session: started.session_id, steer: "resume-claude-from-checkpoint" });
+  undo.push(() => to.environment.stop(resume));
+  const resumed = await Array.fromAsync(to.environment.begin(resume));
+  expect(resumed.at(-1)).toEqual({ type: "result", outcome: "completed", summary: "Claude via loopback" });
+  const carried = prompts.find((body) => body.includes("resume-claude-from-checkpoint"));
+  expect(carried).toContain("remember-me-for-claude");
+  expect(carried).toContain("Claude via loopback");
+  const continued = await to.environment.transcript(EXECUTION, started.session_id);
+  const preserved = continued.find((entry) => entry.path === binaryPath);
+  expect(preserved).toBeDefined();
+  const actualBytes = preserved ? Buffer.concat(await Array.fromAsync(preserved.content.open())) : Buffer.alloc(0);
+  expect(actualBytes.toString("hex")).toBe(Buffer.from(binaryBytes).toString("hex"));
+}, 8000);
 
 test("abort lets a cooperating agent finish before stop", async () => {
   const { environment, ref, events, said } = await startAgent(

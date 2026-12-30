@@ -233,7 +233,7 @@ export interface ExecutionRecord {
   /** The control plane has answered job_started. */
   isReported: boolean;
   unanswered: PendingReport | null;
-  /** The last report. Nothing is left to do but to send it. */
+  /** The final report, saved before workspace cleanup and sent after it. */
   settlement: JobFinishedParams | null;
 }
 

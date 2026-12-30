@@ -13,11 +13,12 @@ import {
   type SDKResultMessage,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { safeEnv, type Workspace } from "@nirvana/workspace";
+import type { Workspace } from "@nirvana/workspace";
+import { claudeEnvironment } from "./native.ts";
 import { Queue } from "./queue.ts";
-import { restoreTranscript } from "./transcript.ts";
-import type { AgentAdapter, AgentEvent, AgentSessionId, JsonValue, QuestionId, Transcript, Usage } from "./types.ts";
-import { agentSessionId, callId, questionId } from "./validators.ts";
+import { nativeFiles, restoreTranscript } from "./transcript.ts";
+import type { AgentAdapter, AgentEvent, AgentOptions, AgentSessionId, JsonValue, QuestionId, Transcript, Usage } from "./types.ts";
+import { agentSessionId, callId, questionId, sdkToolInput } from "./validators.ts";
 import { createVersionControlTool, JOB_RULES, VERSION_CONTROL } from "./version-control.ts";
 
 // Drives Claude Code through `query()` of the Claude Agent SDK, one call per run, in streaming input mode so that
@@ -28,6 +29,54 @@ const QUESTION_TOOL = "AskUserQuestion";
 /** Claude Code's own tools that only read files. */
 const READ_ONLY_TOOLS = ["Read", "Grep", "Glob"];
 const CLAUDE_EFFORTS: readonly NonNullable<Options["effort"]>[] = ["low", "medium", "high", "xhigh", "max"];
+const CONTEXT_TAG = /\[[12]m\]$/iu;
+
+const contextTag = (model: string): string | null => CONTEXT_TAG.exec(model.trim())?.[0].toLowerCase() ?? null;
+const stripContextTag = (model: string): string => model.trim().replace(CONTEXT_TAG, "");
+
+function matchesExplicitBase(baseRequested: string, baseReported: string): boolean {
+  return (
+    baseReported === baseRequested ||
+    (baseRequested.startsWith("claude-") &&
+      baseReported.startsWith(baseRequested) &&
+      /^[-@]\d{8}$/u.test(baseReported.slice(baseRequested.length)))
+  );
+}
+
+function matchesClaudeFamily(family: "sonnet" | "opus" | "haiku" | "fable", reported: string, override: string | undefined): boolean {
+  const baseReported = stripContextTag(reported).toLowerCase();
+  if (override && override.trim().length > 0) {
+    return matchesExplicitBase(stripContextTag(override).toLowerCase(), baseReported);
+  }
+  return (
+    /^claude-(?:\d+(?:-\d+)?-[a-z]+|[a-z]+-\d+(?:-\d+)?)(?:-(?:fast|latest))?(?:[-@]\d{8})?$/u.test(baseReported) &&
+    baseReported.includes(family)
+  );
+}
+
+function matchesRequestedModel(requested: string, reported: string, source: "init" | "assistant", env: Record<string, string>): boolean {
+  if (reported === requested) return true;
+  const requestedTag = contextTag(requested);
+  const reportedTag = contextTag(reported);
+  if (requestedTag !== null) {
+    if (source === "init" ? reportedTag !== requestedTag : reportedTag !== null && reportedTag !== requestedTag) return false;
+  }
+  const baseRequested = stripContextTag(requested).toLowerCase();
+  const baseReported = stripContextTag(reported).toLowerCase();
+  if (baseRequested === "default" || baseRequested === "best") return baseReported.length > 0;
+  if (baseRequested === "sonnet") return matchesClaudeFamily("sonnet", reported, env.ANTHROPIC_DEFAULT_SONNET_MODEL);
+  if (baseRequested === "opus") return matchesClaudeFamily("opus", reported, env.ANTHROPIC_DEFAULT_OPUS_MODEL);
+  if (baseRequested === "haiku") return matchesClaudeFamily("haiku", reported, env.ANTHROPIC_DEFAULT_HAIKU_MODEL);
+  if (baseRequested === "fable") return matchesClaudeFamily("fable", reported, env.ANTHROPIC_DEFAULT_FABLE_MODEL);
+  if (baseRequested === "opusplan") {
+    return (
+      matchesClaudeFamily("opus", reported, env.ANTHROPIC_DEFAULT_OPUS_MODEL) ||
+      matchesClaudeFamily("sonnet", reported, env.ANTHROPIC_DEFAULT_SONNET_MODEL)
+    );
+  }
+  if (requestedTag === null && reportedTag !== null) return false;
+  return matchesExplicitBase(baseRequested, baseReported);
+}
 
 function claudeEffort(value: string): NonNullable<Options["effort"]> {
   const match = CLAUDE_EFFORTS.find((e) => e === value);
@@ -37,21 +86,11 @@ function claudeEffort(value: string): NonNullable<Options["effort"]> {
 const CONTINUE =
   "Your previous run was interrupted. Check the current state of the workspace, then continue the task from where you left off.";
 
-export type ClaudeAdapterOptions = {
-  /** Default: the default of Claude Code. */
-  model?: string;
-  /** Default: the default of Claude Code. */
-  thinkingEffort?: string;
-  /** Appended to the preset system prompt. */
-  appendSystemPrompt?: string;
-  /** Environment of the agent and its tool commands, besides the allowlisted variables of this process. */
-  env?: Record<string, string>;
+type ClaudeAdapterOptions = AgentOptions & {
   /** Default `CLAUDE_CODE_OAUTH_TOKEN` of this process. Without a token the machine's login is used. */
-  oauthToken?: string;
-  /** Only Claude Code's read-only tools and version control. */
-  publishing?: boolean;
+  readonly oauthToken?: string;
   /** For tests: replaces the SDK's `query`. */
-  queryFn?: (args: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => AsyncIterable<SDKMessage>;
+  readonly queryFn?: (args: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => AsyncIterable<SDKMessage>;
 };
 
 /** The longest directory name for which Claude Code uses the path alone. */
@@ -72,16 +111,18 @@ function sessionsDir(env: Record<string, string>, cwd: string): string {
   return join(config, "projects", `${name.slice(0, MAX_NAME)}-${Math.abs(hash).toString(36)}`);
 }
 
+export const claudeSessionDirectory = (ws: Workspace, env: Record<string, string> = {}): string =>
+  sessionsDir(claudeEnvironment(env), ws.path);
+
 /** The session file and those of its subagents, by their paths in `dir`. None when the session has no file. */
 export async function claudeSessionFiles(
   sessionId: AgentSessionId,
   ws: Workspace,
   env: Record<string, string> = {},
 ): Promise<{ dir: string; names: string[] }> {
-  const dir = sessionsDir(safeEnv(env), ws.path);
-  const main = `${sessionId}.jsonl`;
-  if (!(await Bun.file(join(dir, main)).exists())) return { dir, names: [] };
-  return { dir, names: [main, ...(await Array.fromAsync(new Bun.Glob(`${sessionId}/**/*`).scan({ cwd: dir })))] };
+  const dir = claudeSessionDirectory(ws, env);
+  const names = await Array.fromAsync(nativeFiles({ agent: "claude", directory: dir, session: sessionId }));
+  return { dir, names };
 }
 
 /** The session file and those of its subagents, or null when the session has no file. */
@@ -92,7 +133,7 @@ export async function readClaudeTranscript(
 ): Promise<Transcript | null> {
   const { dir, names } = await claudeSessionFiles(sessionId, ws, env);
   const transcript: Transcript = {};
-  for (const name of names) transcript[name] = await Bun.file(join(dir, name)).text();
+  for (const name of names) transcript[name.replaceAll("\\", "/")] = await Bun.file(join(dir, name)).text();
   return names.length > 0 ? transcript : null;
 }
 
@@ -153,29 +194,33 @@ function jsonField(v: JsonValue | undefined, key: string): JsonValue | undefined
   return v !== null && typeof v === "object" && !Array.isArray(v) ? v[key] : undefined;
 }
 
-function jsonObject(v: JsonValue | undefined): { [k: string]: JsonValue } {
-  return v !== null && typeof v === "object" && !Array.isArray(v) ? v : {};
-}
-
 const listOf = (v: JsonValue | undefined): JsonValue[] => (Array.isArray(v) ? v : []);
 
 /** The options of a question, each with what it means. */
-const optionsOf = (question: JsonValue | undefined): string[] =>
-  listOf(jsonField(question, "options")).map((o) => {
-    const description = jsonField(o, "description");
-    return `${String(jsonField(o, "label") ?? o)}${description ? `: ${String(description)}` : ""}`;
+function optionsOf(question: JsonValue): string[] {
+  const options = jsonField(question, "options");
+  if (options === undefined) return [];
+  if (!Array.isArray(options)) throw new Error("Claude question options must be a list");
+  return options.map((option) => {
+    const label = jsonField(option, "label");
+    const description = jsonField(option, "description");
+    if (typeof label !== "string" || !label.trim()) throw new Error("Claude question option label must be a non-empty string");
+    if (description !== undefined && typeof description !== "string")
+      throw new Error("Claude question option description must be a string");
+    return description ? `${label}: ${description}` : label;
   });
+}
 
 /** One request can hold several questions. They keep their order, and each its options. */
-function questionFromToolUse(id: QuestionId, input: JsonValue): { questionId: QuestionId; text: string; options?: string[] } {
-  const questions = listOf(jsonField(input, "questions")).map((q) => ({
-    text: String(jsonField(q, "question") ?? ""),
-    options: optionsOf(q),
-  }));
-  const [only, ...others] = questions;
-  if (!only) return { questionId: id, text: JSON.stringify(input) };
-  if (others.length === 0) return { questionId: id, text: only.text, ...(only.options.length > 0 ? { options: only.options } : {}) };
-  return { questionId: id, text: questions.map((q) => [q.text, ...q.options.map((o) => `- ${o}`)].join("\n")).join("\n\n") };
+function questionFromToolUse(id: QuestionId, input: JsonValue): Extract<AgentEvent, { type: "question" }> {
+  const questions = listOf(jsonField(input, "questions")).map((q) => {
+    const text = jsonField(q, "question");
+    if (typeof text !== "string" || !text.trim()) throw new Error("Claude asked an empty question");
+    const options = optionsOf(q);
+    return { text, ...(options.length > 0 ? { options } : {}) };
+  });
+  if (!questions.length) throw new Error("Claude deferred without a question");
+  return { type: "question", questionId: id, questions };
 }
 
 /** The answer of a tool, or its error as a failed call. */
@@ -188,11 +233,11 @@ const toolAnswer = (answer: Promise<string>) =>
 /** The restrictions of the publishing agent. Nothing is inherited from the MCP configuration of the user or the project. */
 function publishingOptions(
   ws: Workspace,
-  env: Record<string, string> | undefined,
+  { env, workExecution }: Extract<ClaudeAdapterOptions, { publishing: true }>,
 ): Pick<Options, "tools" | "allowedTools" | "mcpServers" | "strictMcpConfig" | "settingSources"> {
   // Gateway credentials belong to Claude Code, not Git, jj or their hooks.
-  const { ANTHROPIC_AUTH_TOKEN: _token, ...toolEnv } = env ?? {};
-  const call = createVersionControlTool(ws, toolEnv);
+  const { ANTHROPIC_AUTH_TOKEN: _token, ANTHROPIC_API_KEY: _key, ...toolEnv } = env ?? {};
+  const call = createVersionControlTool(ws, toolEnv, workExecution);
   const versionControl = tool(VERSION_CONTROL.name, VERSION_CONTROL.description, VERSION_CONTROL.input, (params) =>
     toolAnswer(call(params)),
   );
@@ -224,6 +269,16 @@ function mapMessage(msg: SDKMessage, state: MapperState): AgentEvent[] {
     });
     return out;
   }
+  if (msg.type === "stream_event") {
+    if (msg.event.type === "content_block_delta") {
+      out.push(
+        msg.parent_tool_use_id
+          ? { type: "status", status: "tool_output", callId: callId(msg.parent_tool_use_id) }
+          : { type: "status", status: "output" },
+      );
+    }
+    return out;
+  }
   // What a subagent does is output of the tool call that runs it.
   if ("parent_tool_use_id" in msg && msg.parent_tool_use_id) {
     out.push({ type: "status", status: "tool_output", callId: callId(msg.parent_tool_use_id) });
@@ -241,8 +296,7 @@ function mapMessage(msg: SDKMessage, state: MapperState): AgentEvent[] {
     const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join("");
     if (text.trim()) out.push({ type: "message", text });
     for (const b of blocks) {
-      // A tool input is JSON the model produced; the SDK types it as unknown.
-      if (b.type === "tool_use") out.push({ type: "tool_call", callId: callId(b.id), name: b.name, input: b.input as JsonValue });
+      if (b.type === "tool_use") out.push({ type: "tool_call", callId: callId(b.id), name: b.name, input: sdkToolInput.parse(b.input) });
     }
   } else if (msg.type === "user" && !("isReplay" in msg && msg.isReplay)) {
     const content = msg.message?.content;
@@ -275,7 +329,7 @@ function lastEvent(r: SDKResultMessage | undefined): AgentEvent {
   if (r.stop_reason === "tool_deferred" && r.deferred_tool_use) {
     const { id, name, input } = r.deferred_tool_use;
     if (name !== QUESTION_TOOL) return failed(`tool call deferred unexpectedly: ${name}`);
-    return { type: "question", ...questionFromToolUse(questionId(id), input as JsonValue) };
+    return questionFromToolUse(questionId(id), sdkToolInput.parse(input));
   }
   return { type: "result", outcome: "completed", summary: r.result };
 }
@@ -299,7 +353,7 @@ function hasToolResult(session: string, toolUseId: string): boolean {
 
 export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapter {
   const queryFn = opts.queryFn ?? sdkQuery;
-  const env = safeEnv(opts.env ?? {});
+  const env = claudeEnvironment(opts.env);
   const input = new Queue<SDKUserMessage>();
   const steers: string[] = [];
   const abortController = new AbortController();
@@ -308,8 +362,8 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
   let phase: "new" | "running" | "ended" = "new";
 
   const questionHook: HookCallback = async (hookInput, toolUseId) => {
-    const toolInput = jsonObject("tool_input" in hookInput ? (hookInput.tool_input as JsonValue) : undefined);
-    const questions = listOf(toolInput.questions);
+    const toolInput = "tool_input" in hookInput ? sdkToolInput.parse(hookInput.tool_input) : undefined;
+    const questions = listOf(toolInput?.questions);
     if (questions.length === 0) {
       return {
         hookSpecificOutput: {
@@ -354,10 +408,12 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
         // The token is for Claude Code only, which does not pass it on to its tool commands.
         env: { ...env, ...(token ? { CLAUDE_CODE_OAUTH_TOKEN: token } : {}), ...(opts.publishing ? { ENABLE_TOOL_SEARCH: "false" } : {}) },
         abortController,
+        includePartialMessages: true,
+        stderr: (text) => process.stderr.write(text),
         settingSources: ["user", "project"],
         systemPrompt: { type: "preset", preset: "claude_code", ...(append ? { append } : {}) },
         ...(opts.publishing
-          ? { permissionMode: "dontAsk", ...publishingOptions(ws, opts.env) }
+          ? { permissionMode: "dontAsk", ...publishingOptions(ws, opts) }
           : { permissionMode: "default", canUseTool, hooks: { PreToolUse: [{ matcher: QUESTION_TOOL, hooks: [questionHook] }] } }),
         ...(opts.model !== undefined ? { model: opts.model } : {}),
         ...(opts.thinkingEffort !== undefined ? { effort: claudeEffort(opts.thinkingEffort) } : {}),
@@ -370,16 +426,30 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
         const n = await Promise.race([aborted, next]);
         if (n === "aborted") return yield ABORTED;
         if (n.done) break;
-        yield* mapMessage(n.value, state);
-        if (n.value.type === "result") {
-          state.lastResult = n.value;
+        const msg = n.value;
+        if (opts.model !== undefined) {
+          const checked =
+            msg.type === "system" && msg.subtype === "init"
+              ? ({ source: "init", model: msg.model } as const)
+              : msg.type === "assistant" && !msg.parent_tool_use_id && !(msg.error && msg.message.model === "<synthetic>")
+                ? ({ source: "assistant", model: msg.message.model } as const)
+                : undefined;
+          if (checked && typeof checked.model === "string" && !matchesRequestedModel(opts.model, checked.model, checked.source, env)) {
+            throw new Error(`SDK reported model "${checked.model}" instead`);
+          }
+        }
+        yield* mapMessage(msg, state);
+        if (msg.type === "result") {
+          state.lastResult = msg;
           input.close(); // Claude Code exits once the turn, and any steer it has queued, is done
         }
       }
       const last = lastEvent(state.lastResult);
       yield last.type === "result" && last.outcome === "failed" ? failure(last.summary) : last;
     } catch (e) {
-      yield abortController.signal.aborted ? ABORTED : failure(e instanceof Error ? e.message || e.name : String(e));
+      const last = abortController.signal.aborted ? ABORTED : failure(e instanceof Error ? e.message || e.name : String(e));
+      abortController.abort();
+      yield last;
     } finally {
       phase = "ended";
       input.close();

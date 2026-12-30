@@ -1,6 +1,6 @@
 import { MAX_REQUEST_BYTES, oversizedReply, unauthorizedReply } from "@nirvana/wire";
 import type { WireReply } from "@nirvana/wire";
-import type { ControlPlane, WorkerSession } from "./control-plane.ts";
+import type { ControlPlane, WorkerAttachment, WorkerSession } from "./control-plane.ts";
 import { CHECKPOINT_PATH, type CheckpointStore } from "./features/checkpoints";
 import type { Log } from "./lib/log.ts";
 
@@ -14,6 +14,7 @@ export interface EndpointSocket {
 
 /** Who is at the other end of a socket, whose token was accepted. */
 export interface EndpointPeer {
+  readonly worker: WorkerAttachment | null;
   opened(socket: EndpointSocket): void;
   /** Null stands for a frame that is not text. */
   received(frame: string | null): Promise<void>;
@@ -21,8 +22,9 @@ export interface EndpointPeer {
 }
 
 export interface Endpoint {
+  restore(worker: WorkerAttachment | null, origin: string, adminToken: string): Promise<EndpointPeer | null>;
   /** `upgrade` makes a socket of the request, or returns false. There is no response when it has. */
-  fetch(request: Request, upgrade: (peer: EndpointPeer) => boolean): Promise<Response | undefined>;
+  fetch(request: Request, upgrade: (peer: EndpointPeer, token: string) => boolean): Promise<Response | undefined>;
 }
 
 const toResponse = ({ text, httpStatus }: WireReply): Response =>
@@ -51,46 +53,50 @@ export function createEndpoint({
   log,
 }: {
   readonly control: ControlPlane;
-  readonly checkpoints: CheckpointStore;
+  readonly checkpoints?: CheckpointStore;
   readonly log: Log;
 }): Endpoint {
   /** Null when the token is not that of the admin or of a worker. */
-  async function admit(token: string, origin: string): Promise<EndpointPeer | null> {
+  async function admit(identity: string | WorkerAttachment, origin: string): Promise<EndpointPeer | null> {
     let socket: EndpointSocket | null = null;
-    let session: Pick<WorkerSession, "receive" | "disconnect"> | null;
-    if (control.isAdmin(token)) {
-      session = { receive: async (request) => (await control.admin(token, request)).text, disconnect: () => {} };
+    let session: WorkerSession | null;
+    if (typeof identity === "string" && control.isAdmin(identity)) {
+      session = null;
     } else {
-      session = await control.connect(token, {
+      const peer = {
         origin,
-        send: (message) => socket?.send(message),
-        close: (code, reason) => socket?.close(code, reason),
-      });
+        send: (message: string) => socket?.send(message),
+        close: (code: number, reason: string) => socket?.close(code, reason),
+      };
+      session = typeof identity === "string" ? await control.connect(identity, peer) : control.restore(identity, peer);
+      if (!session) return null;
     }
-    if (!session) return null;
-    const { receive, disconnect } = session;
     return {
+      get worker() {
+        return session?.attachment ?? null;
+      },
       opened(opened) {
         socket = opened;
       },
       async received(frame) {
         try {
           // What is not text is not JSON either.
-          const text = await receive(frame ?? "");
+          const text = session ? await session.receive(frame ?? "") : (await control.admin(String(identity), frame ?? "")).text;
           if (text !== null) socket?.send(text);
         } catch (error) {
           log("error", "A frame could not be answered:", error instanceof Error ? error : new Error(String(error)));
           socket?.close(1011);
         }
       },
-      closed: disconnect,
+      closed: () => session?.disconnect(),
     };
   }
 
   return {
+    restore: (worker, origin, adminToken) => admit(worker ?? adminToken, origin),
     async fetch(request, upgrade) {
       const { pathname, origin } = new URL(request.url);
-      if (pathname.startsWith(CHECKPOINT_PATH)) return checkpoints.transfer(request);
+      if (checkpoints && pathname.startsWith(CHECKPOINT_PATH)) return checkpoints.transfer(request);
       if (pathname === "/healthz" && request.method === "GET") return Response.json({ status: "ok" });
       if (pathname !== "/rpc") return new Response(null, { status: 404 });
 
@@ -105,7 +111,7 @@ export function createEndpoint({
       const peer = await admit(token, origin);
       if (!peer) return toResponse(unauthorizedReply());
       if (request.method !== "GET") return new Response(null, { status: 405, headers: { Allow: "GET, POST" } });
-      if (upgrade(peer)) return undefined;
+      if (upgrade(peer, token)) return undefined;
       return new Response(null, { status: 426, headers: { Upgrade: "websocket" } });
     },
   };

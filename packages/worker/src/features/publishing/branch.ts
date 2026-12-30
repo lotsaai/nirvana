@@ -145,7 +145,7 @@ async function mergeCompeting(execution: Execution, ours: CommittedWork): Promis
   // A replacement has no workspace until it needs one.
   if (!record.workspace) await prepareWorkspace(execution, { branch, base: ours.commit, baseRef: gitRef(branch) });
   if (!isResumed) await environment.checkout(id, ours.commit);
-  await runPublisher(execution, mergePrompt(branch, workOf(execution), gitRef(`refs/remotes/origin/${branch}`), ours.message));
+  await runPublisher(execution, mergePrompt(branch, workOf(execution), theirs, ours.message));
 
   const head = requireClean(await environment.facts(id), branch);
   for (const side of [ours.commit, theirs]) {
