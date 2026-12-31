@@ -1,3 +1,6 @@
+import { mkdtempDisposableSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type ProcessIdentity as Observed, readProcessIdentity } from "@openclaw/proc-safe/identity";
 
 /** A process id is used again after its process has ended, but not with the same start. */
@@ -30,18 +33,25 @@ export const isRunning = (pid: number): boolean => observe(pid) !== null;
 /** A restarted worker has no child handle. Wait for the OS to report exit, not for a polling interval. */
 export async function waitForExit(pid: number, signal?: AbortSignal): Promise<void> {
   if (!isRunning(pid) || signal?.aborted) return;
-  const command =
-    process.platform === "win32"
-      ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `Wait-Process -Id ${pid}`]
-      : process.platform === "darwin"
-        ? [
-            "python3",
-            "-c",
-            "import select,sys; q=select.kqueue(); q.control([select.kevent(int(sys.argv[1]),filter=select.KQ_FILTER_PROC,flags=select.KQ_EV_ADD,fflags=select.KQ_NOTE_EXIT)],1)",
-            String(pid),
-          ]
-        : ["pidwait", "-F", "-"];
-  const waiter = Bun.spawn(command, { stdin: new Blob([`${pid}\n`]), stdout: "ignore", stderr: "pipe", signal });
+  const platform = process.platform;
+  using pidDirectory =
+    platform === "win32" || platform === "darwin" ? undefined : mkdtempDisposableSync(join(tmpdir(), "nirvana-pidwait-"));
+  let command: string[];
+  if (pidDirectory) {
+    const pidFile = join(pidDirectory.path, "pid");
+    writeFileSync(pidFile, `${pid}\n`);
+    command = ["pidwait", "-F", pidFile];
+  } else if (platform === "win32") {
+    command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `Wait-Process -Id ${pid}`];
+  } else {
+    command = [
+      "python3",
+      "-c",
+      "import select,sys; q=select.kqueue(); q.control([select.kevent(int(sys.argv[1]),filter=select.KQ_FILTER_PROC,flags=select.KQ_EV_ADD,fflags=select.KQ_NOTE_EXIT)],1)",
+      String(pid),
+    ];
+  }
+  const waiter = Bun.spawn(command, { stdout: "ignore", stderr: "pipe", signal });
   const [code, error] = await Promise.all([waiter.exited, new Response(waiter.stderr).text()]);
   if (!signal?.aborted && isRunning(pid)) throw new Error(`waiting for pid ${pid} failed (${code}): ${error.trim()}`);
 }

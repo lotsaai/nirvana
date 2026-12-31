@@ -67,7 +67,9 @@ async function fetchInto(mirror: Mirror, source: string, refspecs: readonly stri
 export async function updateMirror(mirror: Mirror): Promise<void> {
   await exclusively(mirror, async () => {
     mkdirSync(mirrorPath(mirror), { recursive: true });
-    await git({ ...mirror, signal: NEVER }, ["init", "--quiet", "--bare", "."]);
+    const setup = { ...mirror, signal: NEVER };
+    const { code, stdout } = await tryGit(setup, ["--git-dir=.", "rev-parse", "--is-bare-repository"]);
+    if (code !== 0 || stdout.toString().trim() !== "true") await git(setup, ["init", "--quiet", "--bare", "."]);
     const refspecs = ["+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"];
     await git(mirror, ["fetch", "--quiet", "--prune", "--no-write-fetch-head", mirror.repo, ...refspecs]);
   });
