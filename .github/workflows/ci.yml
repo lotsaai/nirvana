@@ -35,3 +35,5 @@ jobs:
 
       - run: bun install --frozen-lockfile
       - run: mise run verify
+        env:
+          NIRVANA_TLC_TIMEOUT_SECONDS: "900"
