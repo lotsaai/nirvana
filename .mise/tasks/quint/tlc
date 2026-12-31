@@ -8,6 +8,7 @@ set -euo pipefail
 
 SPEC_DIR=".quint/specs/nirvana"
 MODELS=(control_plane dispatch connection supervision publication)
+timeout_seconds="${NIRVANA_TLC_TIMEOUT_SECONDS:-120}"
 
 if [[ $# -eq 0 ]]; then
   echo "Usage: mise run quint:tlc <control_plane|dispatch|connection|supervision|publication|all>" >&2
@@ -45,14 +46,18 @@ run_tlc_one() {
   invs=$(invariants_for "$m")
   port=$(port_for "$m")
 
-  echo "==> Exhaustive TLC: $m (cap 120s, log: $log_file)"
+  echo "==> Exhaustive TLC: $m (cap ${timeout_seconds}s, log: $log_file)"
   # shellcheck disable=SC2086
-  timeout --kill-after=5s 120s quint verify "$SPEC_DIR/$m.qnt" \
+  timeout --kill-after=5s -- "${timeout_seconds}s" quint verify "$SPEC_DIR/$m.qnt" \
     --main "$m" \
     --backend tlc \
     --server-endpoint "localhost:${port}" \
     --invariants $invs \
-    >"$log_file" 2>&1
+    >"$log_file" 2>&1 || {
+    local status=$?
+    tail -n 40 "$log_file" >&2
+    return "$status"
+  }
 
   grep -q "Model checking completed. No error has been found." "$log_file" || {
     echo "FAIL: $m did not report clean TLC completion. See $log_file" >&2
