@@ -1,4 +1,4 @@
-// docs/design/v0.md 291–336, 338–429, 494–521, 533–635, 815–828, 1109–1142, 1211–1221, 1375–1409.
+// docs/design/v0.md 291–336, 338–429, 494–521, 533–635, 815–828, 1118–1151, 1223–1233, 1387–1421.
 module control_plane {
   type Worker = A | B
   type JobId = First | Second
@@ -124,7 +124,7 @@ module control_plane {
     ownsPr(other) and not(terminal(other))
   }
 
-  // 1375–1409. The second entry point has an answered question from before
+  // 1387–1421. The second entry point has an answered question from before
   // this two-job window. Its archived checkpoint occupies the first grant.
   def source(id: JobId): Grant =
     if (not(continues(queue.get(id)))) NoneYet
@@ -250,7 +250,7 @@ module control_plane {
     }
   }
 
-  // 494, 1109–1119. A takeover keeps the work and reads only its checkpoint.
+  // 494, 1118–1128. A takeover keeps the work and reads only its checkpoint.
   // A queued job starts over and reads only the execution that asked.
   action acquire(id: JobId, w: Worker): bool = {
     val j = queue.get(id)
@@ -287,7 +287,7 @@ module control_plane {
   // 516–521. Creating a job is one method, whether or not it names a PR.
   pure def method(origin: Origin): Origin = if (origin == TargetPr) NewBranch else origin
 
-  // 516–521, 1375–1382. Keys are canonical while their jobs exist. Fresh
+  // 516–521, 1387–1394. Keys are canonical while their jobs exist. Fresh
   // tests admission independently of the two slots available for creation.
   def admission(origin: Origin, key: Key): Admission = {
     val first = queue.get(First)
@@ -463,7 +463,7 @@ module control_plane {
   pure def noEffect(d: Decision, j: Job, reason: Answer): bool =
     d.answer == reason and not(d.renewed) and d.job == j
 
-  // 1114–1119, 1400–1409. A continuation that begins its own publication
+  // 1123–1128, 1412–1421. A continuation that begins its own publication
   // still has its original claim. Only the replacement gets a recovery grant.
   def claimScope(g: Grant, a: Allocation, j: Job): bool = {
     val recovering = j.work != NoneYet and j.work != g

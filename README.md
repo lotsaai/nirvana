@@ -66,13 +66,18 @@ Two local workers then ask and answer a question through that deployment. Produc
 Activate mise in your shell (`mise activate`) or prefix commands with `mise exec --`, otherwise the installed tools are not on PATH.
 
 ```sh
-mise install              # bun, jj, hk, pkl, betterleaks, pinned in mise.toml and mise.lock
+mise install              # bun, jj, hk, pkl, betterleaks and Quint, pinned in mise.toml and mise.lock
 bun install
 hk install --mise         # git hooks: fix on commit, check on push
 mise run verify           # everything below except test:integration. It takes no filter
 mise run check            # oxfmt, oxlint, bun check, betterleaks, pkl (hk check --all)
 mise run test             # workflows, wire, libraries, real adapters and daemon smoke tests
-bun test verification     # deterministic workflows only
+bun test verification     # deterministic workflows and Quint Connect replays
+bun test verification/tests/quint-  # only the model replays
 mise run quint:tlc all    # the Quint models: typechecks, tests, and every state with TLC
 mise run test:integration # billed: real Claude Code and Pi on OpenRouter (see packages/agents/README.md)
 ```
+
+Quint Connect generates traces with seed `42` and replays them against the control plane and worker libraries.
+Each driver compares the model with observed results after each step. A mismatch reports the trace, step, action,
+and expected and actual values. These schedules sample the implementation. TLC checks the models separately.

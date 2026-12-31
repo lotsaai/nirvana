@@ -1,5 +1,5 @@
 // docs/design/v0.md 492–507, 537–588, 594–624, 641–654, 685–692,
-// 725–741, 797–854, 891–912, 1211–1234, 1343–1352.
+// 725–741, 797–854, 891–912, 1223–1246, 1355–1364.
 module connection {
   type Worker = A | B
   type Job = X | Y
@@ -81,7 +81,7 @@ module connection {
     else if (lease.life == Cancelling) Stop
     else Ok
 
-  // 797–805, 845–854, 1347. Apply the entire answer before admitting work.
+  // 797–805, 845–854, 1359. Apply the entire answer before admitting work.
   pure def applyBatch(l: Local, batch: Set[Job], replies: Job -> Answer): Local = {
     val slots = jobs.mapBy(j =>
       if (not(batch.contains(j))) l.slots.get(j)
@@ -171,7 +171,7 @@ module connection {
     }
   }
 
-  // 685–692, 1211–1218. Cancel carries no lease id. Delivery is best effort.
+  // 685–692, 1223–1230. Cancel carries no lease id. Delivery is best effort.
   action cancel(j: Job, notify: bool): bool = {
     val lease = leases.get(j)
     val w = lease.owner
@@ -249,7 +249,7 @@ module connection {
     change(w, disconnect(clients.get(w), Down)),
   }
 
-  // 893–895, 1347. Startup drains residuals before open; held slots and reports survive.
+  // 893–895, 1359. Startup drains residuals before open; held slots and reports survive.
   action restart(w: Worker): bool = all {
     clients.get(w).mode == Down,
     change(w, { ...clients.get(w), mode: Disconnected, children: Set() }),
@@ -299,7 +299,7 @@ module connection {
     }
   }
 
-  // 1352. Control-plane restart loses connections, never leases or local work.
+  // 1364. Control-plane restart loses connections, never leases or local work.
   action restartControl = all {
     sockets' = workers.mapBy(w => Closed),
     clients' = clients,

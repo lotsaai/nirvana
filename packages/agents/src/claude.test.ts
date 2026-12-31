@@ -129,14 +129,12 @@ test("a run gives the session id, the tool call and its result, the usage and la
   expect(seen.options?.env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: "tok", ...env });
 });
 
-test.each(["init", "assistant"])("Claude refuses an explicit model substitution reported by %s", async (source) => {
+test("Claude refuses an explicit model substitution reported on init", async () => {
   const model = "anthropic/requested";
   const substituted = "claude-haiku-5-5";
-  const messages = (await fixture("tool-completion")).map((m) => {
-    if (m.type === "system" && m.subtype === "init") return { ...m, model: source === "init" ? substituted : model };
-    if (m.type === "assistant") return { ...m, message: { ...m.message, model: source === "assistant" ? substituted : model } };
-    return m;
-  });
+  const messages = (await fixture("tool-completion")).map((m) =>
+    m.type === "system" && m.subtype === "init" ? { ...m, model: substituted } : m,
+  );
   const { queryFn } = recording(messages);
   const events = await collect(createClaudeAdapter({ queryFn, env, model }).start({ prompt: "x" }, ws));
   expect(events.some((event) => event.type === "tool_call")).toBe(false);
@@ -147,11 +145,11 @@ test.each(["init", "assistant"])("Claude refuses an explicit model substitution 
   });
 });
 
-test("Claude accepts a matching OpenRouter model despite the stderr notice", async () => {
+test("Claude accepts an OpenRouter preset resolved by the gateway to a concrete backend model", async () => {
   const model = "~deepseek/deepseek-flash-latest";
   const messages = (await fixture("tool-completion")).map((m) => {
     if (m.type === "system" && m.subtype === "init") return { ...m, model };
-    if (m.type === "assistant") return { ...m, message: { ...m.message, model } };
+    if (m.type === "assistant") return { ...m, message: { ...m.message, model: "deepseek/deepseek-v4.1-flash-1214" } };
     return m;
   });
   const queryFn = async function* (args: QueryArgs) {

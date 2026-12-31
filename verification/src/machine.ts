@@ -105,7 +105,7 @@ export interface MachineOptions {
   readonly messages: Messages;
 }
 
-type Fault = { readonly until?: Promise<null>; readonly error?: Error };
+type Fault = { readonly until?: Promise<null>; readonly error?: Error; readonly loseResponse?: boolean };
 
 /**
  * One machine with everything on it that outlives a worker process: its journal, workspaces, sessions and what it has
@@ -141,6 +141,8 @@ export class Machine {
   /** What the script did not provide for. */
   readonly problems: string[] = [];
   #count = 0;
+  /** Time spent suspended on this machine, while the server clock advanced. */
+  suspendedMs = 0;
 
   constructor(options: MachineOptions) {
     this.#options = options;
@@ -205,6 +207,7 @@ export class Machine {
       signal?.throwIfAborted();
       try {
         const result = await action();
+        if (fault?.loseResponse) throw new Error(`lost response to ${what}`);
         return isDead ? NEVER : result;
       } catch (error) {
         if (isDead) return NEVER;
@@ -213,7 +216,7 @@ export class Machine {
     };
     const effects: WorkerEffects = {
       time: {
-        now: () => time.now(),
+        now: () => (this.suspendedMs ? new Date(time.now().getTime() - this.suspendedMs) : time.now()),
         after: (seconds, action) => {
           if (isDead) return () => {};
           const cancel = time.after(seconds, () => {

@@ -78,6 +78,7 @@ export function acceptAgent(adapter: AcceptanceAdapter) {
       const server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
+        idleTimeout: 60,
         async fetch() {
           if (++arrivals === count) entered.resolve(null);
           await released.promise;
@@ -170,19 +171,22 @@ export function acceptAgent(adapter: AcceptanceAdapter) {
         const right = crypto.randomUUID();
         await Bun.write(join(ws.path, "left.txt"), left);
         await Bun.write(join(ws.path, "right.txt"), right);
-        const reads = barrier(2);
-        void reads.entered.then(reads.release);
+        const reads = barrier();
         const partial = barrier();
         const prompt = `First, issue two separate Bash calls in ONE assistant turn (parallel tool calls in a single response).
 Run exactly '${reads.command} && cat left.txt' and '${reads.command} && cat right.txt'. Do not combine them or wait for the first result.
 Then run the shell command 'echo expected-failure >&2; exit 17'. This failure is intentional; do not retry it.
 Finally run 'echo partial; ${partial.command} && echo finished' in the foreground. Include both file contents in your final answer.`;
+        let readCalls = 0;
         let partialCall: string | undefined;
         const { events } = await runChild(
           sb,
           { ws, prompt },
           {
             onEvent(event) {
+              if (event.type === "tool_call" && JSON.stringify(event.input).includes(reads.command) && ++readCalls === 2) {
+                void reads.entered.then(reads.release);
+              }
               if (event.type === "tool_call" && JSON.stringify(event.input).includes(partial.command)) partialCall = event.callId;
               if (event.type === "status" && event.status === adapter.progress && event.callId === partialCall) partial.release();
             },
@@ -342,6 +346,7 @@ Finally run 'echo partial; ${partial.command} && echo finished' in the foregroun
         expect(existsSync(join(ws.path, "started"))).toBe(true);
         expect(existsSync(done)).toBe(false);
         const sessionId = sessionOf(first.events);
+        command.release();
         const second = await runChild(sb, { ws, resume: { sessionId } });
         expect(completed(second.events)).toBe(sessionId);
         expect(readFileSync(done, "utf8").trim()).toBe("ok");

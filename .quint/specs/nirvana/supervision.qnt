@@ -1,5 +1,5 @@
-// docs/design/v0.md 345–383, 414–424, 591–635, 815–852, 882–1013, 1109–1169,
-// 1204–1236, 1328–1335, 1343–1349. The publication model owns transfer retries and remote effects.
+// docs/design/v0.md 345–383, 414–424, 591–635, 815–852, 882–1014, 1118–1178,
+// 1216–1248, 1340–1347, 1355–1361. The publication model owns transfer retries and remote effects.
 module supervision {
   type Worker = A | B
   type Grant = Free | G1 | G2 | G3
@@ -34,7 +34,7 @@ module supervision {
 
   pure def canResume(count: int, limit: int): bool = count < limit
 
-  // 974–975, 1109–1119. A takeover recovers publication; any other claim prepares a run.
+  // 975–976, 1118–1128. A takeover recovers publication; any other claim prepares a run.
   pure def assigned(g: Grant, publishing: bool): Local =
     { ...idle, grant: g, phase: if (publishing) Recovering else Preparing }
 
@@ -44,7 +44,7 @@ module supervision {
     | PrepFailed => { ...l, phase: Failing }
   }
 
-  // 902–912, 956–968. Record the reason before waiting for every process to exit.
+  // 902–912, 957–969. Record the reason before waiting for every process to exit.
   pure def stop(l: Local, reason: Phase): Local = {
     ...l, phase: reason,
     child: if (l.child == Absent) Absent else Stopping,
@@ -58,7 +58,7 @@ module supervision {
     else if (cause == IdleTool) stop(l, HungTool)
     else stop(l, HungAgent)
 
-  // 931–933, 960–964. A result or question can win the race with a stop request.
+  // 932–934, 961–965. A result or question can win the race with a stop request.
   pure def record(l: Local, outcome: Outcome): Local = {
     val reason = if (outcome == Usable) Finishing else Failing
     stop({ ...l, outcome: outcome }, reason)
@@ -110,7 +110,7 @@ module supervision {
     change(w, prepare(local.get(w), result)),
   }
 
-  // 1114–1138. Takeover fails if the required download fails or a required base is
+  // 1123–1147. Takeover fails if the required download fails or a required base is
   // unavailable. An empty bundle is valid. Takeover never starts an execution agent.
   action recover(w: Worker, result: Recovery): bool = {
     val l = local.get(w)
@@ -184,7 +184,7 @@ module supervision {
     }
   }
 
-  // 421–424, 609–622, 1164–1169, 1229–1234. Collapse the transfer retries into
+  // 421–424, 609–622, 1173–1178, 1241–1246. Collapse the transfer retries into
   // their final result. Failure of an optional upload never changes the outcome.
   action uploadCheckpoint(w: Worker, stored: bool): bool = {
     val l = local.get(w)
@@ -200,7 +200,7 @@ module supervision {
     }
   }
 
-  // 935–940, 1229–1234, 1328–1335. Cleanup waits for the process boundary and
+  // 936–941, 1241–1246, 1340–1347. Cleanup waits for the process boundary and
   // for either verified publication or the outcome of a best-effort transfer.
   action cleanup(w: Worker): bool = {
     val l = local.get(w)

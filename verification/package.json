@@ -7,5 +7,9 @@
     "@nirvana/control-plane": "workspace:*",
     "@nirvana/wire": "workspace:*",
     "@nirvana/worker": "workspace:*"
+  },
+  "devDependencies": {
+    "@firfi/quint-connect": "^4.1.0",
+    "zod": "^4.0.0"
   }
 }

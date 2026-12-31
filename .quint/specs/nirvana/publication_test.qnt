@@ -192,7 +192,7 @@ module publication_test {
     .then(pr(A, PrAck))
     .expect(collision)
     .then(pr(B, PrAck))
-    .expect(b.phase == UpdatePr and b.retries == 1)
+    .expect(b.phase == UpdatePr and b.retries == 0)
     .then(pr(B, PrAck))
     .expect(b.phase == Finish and b.retries == 0)
     .then(send(A))
@@ -200,7 +200,9 @@ module publication_test {
     .then(send(B))
     .expect(finished and job.result.commit == C1 and forge.pr.status == Open)
 
-  run refusedReplacement = originalAndReplacement.then(externalPush).then(push(B, PushAck))
+  run refusedReplacement = inspecting.then(download(B)).then(externalPush)
+    .expect(competing and not(history(forge).contains(C1)))
+    .then(push(B, PushAck))
     .expect(b.phase == ResolveConflict)
 
   run replacementRejectsItsOwnTrailerTest = refusedReplacement
@@ -209,11 +211,16 @@ module publication_test {
     .then(compose(B, Clean))
     .expect(b.retries == 0)
     .then(push(B, PushAck))
+    .expect(forge.tip == M2 and forge.pr.status == Missing and job.lease == Active)
     .expect(forge.commits.get(M2).trailer == G1 and forge.commits.get(M2).message == MergeMessage)
 
   run recoversNewestMergeBelowExternalTipTest = refusedReplacement
+    .then(compose(B, Clean)).then(push(B, PushAck))
+    .then(push(A, PushAck))
+    .expect(a.phase == OpenPr and forge.tip == M2 and history(forge).contains(C1))
     .then(pr(A, PrAck))
-    .then(compose(B, Clean)).then(push(B, PushAck)).then(externalPush)
+    .expect(normalized(forge.pr.body) == PublisherMessage and forge.pr.head == M2)
+    .then(externalPush)
     .expect(forge.tip == LaterExternal and history(forge) == Set(Base, C1, External, M2, LaterExternal))
     .then(renew(A)).then(expire).then(claim(A, true)).then(inspect(A, Stored, false))
     .expect(twice and recovered and a.phase == UpdatePr and a.revision.id == M2 and evidence)
@@ -243,8 +250,31 @@ module publication_test {
     .then(pr(A, BadDraft))
     .expect(exhausted)
 
-  run closedPrTest = pushed
-    .then(pr(A, PrReplyLost)).then(closePr).then(pr(A, PrAck))
+  run lostPrReplyTest = pushed
+    .then(pr(A, PrReplyLost))
+    .expect(collision and a.phase == OpenPr and a.retries == 1 and forge.pr.status == Open)
+    .then(pr(A, PrAck))
+    .expect(a.phase == UpdatePr and a.retries == 1)
+    .then(pr(A, PrAck))
+    .expect(a.phase == Finish and a.retries == 0)
+    .then(send(A))
+    .expect(finished and job.result.commit == C1 and forge.pr.status == Open and evidence)
+
+  run takeoverRecreatesClosedPrTest = pushed
+    .then(pr(A, PrReplyLost))
+    .expect(a.phase == OpenPr and a.retries == 1 and forge.pr.status == Open)
+    .then(expire).then(closePr).then(claim(B, true)).then(download(B))
+    .expect(b.phase == OpenPr and b.revision.id == C1 and forge.pr.status == Closed)
+    .then(pr(B, PrAck)).then(send(B))
+    .expect(finished and job.result.commit == C1 and job.result.pr == forge.pr and forge.pr.status == Open and evidence)
+
+  run closedTargetPrFailsTest = begin(Draft, false)
+    .then(resumeWork(A, Changes)).then(compose(A, Clean)).then(upload(A, Stored)).then(send(A))
+    .then(closePr).then(push(A, PushAck))
+    .expect(a.phase == UpdatePr and forge.pr.status == Closed)
+    .then(pr(A, PrAck))
+    .expect(a.phase == UpdatePr and a.retries == 1 and forge.pr.status == Closed)
+    .then(pr(A, PrAck))
     .expect(exhausted)
     .then(send(A))
     .expect(job.lease == Failed and forge.pr.status == Closed and job.stored.bundle == Changes)
@@ -252,7 +282,7 @@ module publication_test {
   run recoveryReusesDraftTest = begin(Base, true)
     .then(resumeWork(A, Changes)).then(compose(A, Clean)).then(upload(A, Stored)).then(send(A))
     .then(push(A, PushAck)).then(pr(A, PrReplyLost))
-    .expect(forge.pr.status == DraftPr and a.phase == UpdatePr and a.retries == 1)
+    .expect(forge.pr.status == DraftPr and a.phase == OpenPr and a.retries == 1)
     .then(expire).then(claim(B, true)).then(download(B))
     .expect(recovered and b.phase == Finish)
     .then(send(B))
@@ -292,7 +322,7 @@ module publication_test {
     .expect(finished and job.result.commit == C1 and job.result.pr.base == ExistingBase)
     .expect(job.result.pr.status == Open and normalized(job.result.pr.body) == PublisherMessage)
 
-  // 1188–1192. Initial attempt does not count as a retry.
+  // 1197–1201. Initial attempt does not count as a retry.
   run productionPublicationRetriesTest = all {
     0.to(2).forall(count => canRetry(count, 3)),
     not(canRetry(3, 3)),

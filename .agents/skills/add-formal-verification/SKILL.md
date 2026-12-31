@@ -17,10 +17,10 @@ Delegate Quint syntax, operators, CLI flags, and structural review mechanics to 
 
 ## Sync record
 
-- **Verification sync change:** `urrzxtxn` (synced to `docs/design/v0.md` change `xpnxttuk`)
-- **Design change:** `xpnxttuk`, `docs/design/v0.md` SHA-256 `571746182e34e9bb71966955d036c54a331bf965c3dde4f3d1afed9dc4711c4c`
+- **Last committed verification sync:** `urrzxtxn` (synced to `docs/design/v0.md` change `xpnxttuk`)
+- **Design working copy:** `docs/design/v0.md` SHA-256 `d90364e50655ca15bf40db578b4c5232a1663cf7b1b26c916cd36e7227eedab1`; `docs/design/wire-v0.md` SHA-256 `106d3f4134c25a318a58939a0ed57c37084f971a608341afd6d9ecc14bdb7e3c`
 - **Tooling:** `quint 0.35.1` pinned in [mise.toml](../../../mise.toml) and [mise.lock](../../../mise.lock), with TLC via Apalache `0.62.4`
-- **Product code coverage:** None yet. When Phase 2 adds implementation packages, map each covered file and function into the coverage table below and advance the sync commit only after confirming the models describe the code.
+- **Replay coverage:** `mise exec -- bun test verification/tests/quint-*.test.ts` replays 155 named stateful cases against the libraries. The two pure retry-limit tests run only in Quint. TLC checks the models, not the implementation.
 
 Advance the sync commit only after you verify that the changed design or code matches the models and every affected check passes.
 
@@ -69,7 +69,7 @@ Follow these rules in addition to [the Quint modeling guide](../quint/guidelines
 	mise run quint
 	```
 
-	This runs [.mise/tasks/quint/_default](../../../.mise/tasks/quint/_default), checking all 10 `.qnt` files with `quint typecheck`, running all 5 `*_test.qnt` suites (155 tests), and printing current SHA-256 digests.
+	This runs [.mise/tasks/quint/_default](../../../.mise/tasks/quint/_default), checking all 10 `.qnt` files with `quint typecheck`, running all 5 `*_test.qnt` suites (157 tests), and printing current SHA-256 digests.
 
 3. **Run exhaustive TLC on every modified model.**
 

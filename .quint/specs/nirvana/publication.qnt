@@ -1,4 +1,4 @@
-// docs/design/v0.md 291–328, 591–634, 1049–1200, 1354–1409.
+// docs/design/v0.md 291–328, 591–634, 1050–1209, 1366–1421.
 module publication {
   type Worker = A | B
   type Grant = Unassigned | G1 | G2 | G3
@@ -101,7 +101,7 @@ module publication {
       and p.status == desired and normalized(p.body) == message
       and lineage(f, p.head).contains(commit)
 
-  pure def prPhase(f: Forge): Phase = if (f.pr.status == Missing) OpenPr else UpdatePr
+  def prPhase(f: Forge): Phase = if (not(targetPr) and not(openPr(f.pr))) OpenPr else UpdatePr
   def afterEmpty(l: Local): Local = success(l, if (targetPr) UpdatePr else Finish)
 
   action install(w: Worker, l: Local, j: Job, f: Forge): bool = all {
@@ -139,7 +139,7 @@ module publication {
     }
   }
 
-  // 1400–1404. Resume at the question commit and restore its session; never apply the asking bundle.
+  // 1412–1416. Resume at the question commit and restore its session; never apply the asking bundle.
   action resumeWork(w: Worker, bundle: Bundle): bool = {
     val l = locals.get(w)
     val resumed = { ...l, session: AnsweredQuestion, base: question, bundle: bundle }
@@ -164,7 +164,7 @@ module publication {
   pure def readyRevision(r: Revision, work: Grant): bool =
     r.clean and r.deleted == Set(AgentDeletion) and r.trailer == work and r.message != NoMessage
 
-  // 1061–1067, 1176–1192. Resolve against fetched history without changing the stored bundle.
+  // 1062–1068, 1185–1201. Resolve against fetched history without changing the stored bundle.
   action compose(w: Worker, result: WorkResult): bool = {
     val l = locals.get(w)
     val merging = l.phase == ResolveConflict
@@ -230,7 +230,7 @@ module publication {
     }
   }
 
-  // 1114–1138. A trailer beats bundle import, including when the prerequisite base is unavailable.
+  // 1123–1147. A trailer beats bundle import, including when the prerequisite base is unavailable.
   action inspect(w: Worker, result: StorageResult, baseAvailable: bool): bool = {
     val l = locals.get(w)
     val c = job.stored
@@ -253,12 +253,14 @@ module publication {
     }
   }
 
-  // 1171–1178. A refusal sends the worker to conflict resolution without spending or resetting a retry.
+  // 1180–1187. A refusal sends the worker to conflict resolution without spending or resetting a retry.
   action push(w: Worker, result: PushResult): bool = {
     val l = locals.get(w)
     val r = l.revision
-    val present = forge.tip == r.id
-    val conflict = not(history(forge).subseteq(r.ancestors))
+    // 1086–1094, 1130–1135. An intervening push can already include this revision.
+    val remote = history(forge)
+    val present = remote.contains(r.id)
+    val conflict = not(remote.subseteq(r.ancestors))
     val original = job.stored.revision
     val withOriginal = if (r.ancestors.contains(original.id))
       { ...forge, commits: forge.commits.put(original.id, original) } else forge
@@ -284,10 +286,12 @@ module publication {
     | _ => p
   }
 
-  // 1095–1107. Body and draft change together; validate the returned object, not a later read.
+  // 1096–1116, 1189–1191. Inspecting an already-open PR is part of the same attempt.
   action pr(w: Worker, result: PrResult): bool = {
     val l = locals.get(w)
-    val allowed = if (l.phase == OpenPr) forge.pr.status == Missing else openPr(forge.pr)
+    val allowed = if (l.phase == OpenPr) not(targetPr) and not(openPr(forge.pr)) else openPr(forge.pr)
+    val alreadyOpen = l.phase == OpenPr and not(targetPr) and openPr(forge.pr)
+      and result != PrError and result != PrReplyLost
     val changed = {
       ...forge.pr, status: desiredPr, body: Formatted(l.revision.message),
       head: forge.tip, base: if (l.phase == OpenPr) IntendedBase else forge.pr.base,
@@ -297,7 +301,9 @@ module publication {
     val commit = if (l.revision.id == NoCommit) l.base else l.revision.id
     val valid = wrote and result != PrReplyLost and validPr(forge, receipt, targetPr, desiredPr, l.revision.message, commit)
     val response = if (valid) success({ ...l, receipt: receipt }, Finish)
-      else retry(l, if (targetPr) UpdatePr else if (wrote) UpdatePr else prPhase(forge), RetriesSpent)
+      else if (alreadyOpen) { ...l, phase: UpdatePr }
+      else if (result == PrReplyLost) retry(l, l.phase, RetriesSpent)
+      else retry(l, if (wrote) UpdatePr else prPhase(forge), RetriesSpent)
     all {
       l.online,
       Set(OpenPr, UpdatePr).contains(l.phase),
@@ -477,7 +483,7 @@ module publication {
   observation twice = job.grant == G3 and job.work == G1
   observation competing = workers.exists(w => {
     val l = locals.get(w)
-    l.phase == Pushing and not(history(forge).subseteq(l.revision.ancestors))
+    l.phase == Pushing and not(history(forge).contains(l.revision.id)) and not(history(forge).subseteq(l.revision.ancestors))
   })
   observation collision = workers.exists(w => locals.get(w).phase == OpenPr and openPr(forge.pr))
   observation recovered = workers.exists(w => locals.get(w).observedTip != NoCommit)

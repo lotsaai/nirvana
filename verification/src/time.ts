@@ -7,7 +7,7 @@ const MAX_REQUESTS = 5000;
 export class VirtualTime implements Time {
   #now: Date;
   #order = 0;
-  readonly #scheduled = new Map<number, { readonly due: number; readonly action: () => void }>();
+  readonly #scheduled = new Map<number, { due: number; readonly action: () => void }>();
 
   constructor(start: Date) {
     this.#now = start;
@@ -43,6 +43,12 @@ export class VirtualTime implements Time {
 
   moveTo(instant: Date): void {
     this.#now = new Date(instant);
+  }
+
+  /** The server clock advances while all currently scheduled clients are suspended. */
+  suspendClients(ms: number): void {
+    for (const timer of this.#scheduled.values()) timer.due += ms;
+    this.moveTo(new Date(this.#now.getTime() + ms));
   }
 
   readonly #work = new Set<Promise<null>>();

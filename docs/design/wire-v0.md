@@ -240,12 +240,12 @@ Repositories are fetched and pushed over standard Git URLs (including local `fil
 
 Production `workspaced` calls the real forge REST API directly ([docs/design/v0.md](v0.md), section 4, optionally obtaining the auth token from the forge CLI such as `gh auth token`) through four abstract pull-request operations (`PullRequest` and method schemas live in [wire-v0.schema.json](wire-v0.schema.json)). Because create and update API responses return the full `PullRequest` object directly, `workspaced` validates the returned PR (`open: true`, matching source `branch`, matching destination `base` for new PRs while `target_pr` retains its destination, intended `draft` state, matching normalized `body`, and `commit` matching or including the pushed commit) and settles `job_finished` immediately without an extra post-create `forge_read_pr` call (`forge_find_pr` and `forge_read_pr` are used only for `target_pr`, `already_open` collisions, and takeover recovery). `forge_update_pr` accepts optional `body` and `draft` (at least one required), updating both atomically on Gitea (`PATCH`) and encapsulating GitHub's REST `PATCH` plus GraphQL draft transition idempotently behind one call. In black-box tests only, setting `NIRVANA_FORGE_RPC_URL` switches that adapter to send those four methods as standard JSON-RPC 2.0 `POST` requests to a test double, allowing deterministic injection of `already_open`, `closed`, stale `commit` heads, fork PRs, and `transient_error` without touching production forge implementations.
 
-| Method            | `params` schema       | `result` schema                                                  | Observable `error.data.reason`           |
-| ----------------- | --------------------- | ---------------------------------------------------------------- | ---------------------------------------- |
-| `forge_find_pr`   | `ForgeFindPrParams`   | `ForgeFindPrResult` (`pr: PullRequest \| null`, excluding forks) | `transient_error`                        |
-| `forge_read_pr`   | `ForgeReadPrParams`   | `ForgeReadPrResult` (`pr: PullRequest`)                          | `not_found`, `transient_error`           |
-| `forge_create_pr` | `ForgeCreatePrParams` | `ForgeCreatePrResult` (`pr: PullRequest`)                        | `already_open`, `transient_error`        |
-| `forge_update_pr` | `ForgeUpdatePrParams` | `ForgeReadPrResult` (`pr: PullRequest`)                          | `not_found`, `closed`, `transient_error` |
+| Method            | `params` schema       | `result` schema                                                                 | Observable `error.data.reason`           |
+| ----------------- | --------------------- | ------------------------------------------------------------------------------- | ---------------------------------------- |
+| `forge_find_pr`   | `ForgeFindPrParams`   | `ForgeFindPrResult` (`pr: PullRequest \| null`, open PRs only, excluding forks) | `transient_error`                        |
+| `forge_read_pr`   | `ForgeReadPrParams`   | `ForgeReadPrResult` (`pr: PullRequest`)                                         | `not_found`, `transient_error`           |
+| `forge_create_pr` | `ForgeCreatePrParams` | `ForgeCreatePrResult` (`pr: PullRequest`)                                       | `already_open`, `transient_error`        |
+| `forge_update_pr` | `ForgeUpdatePrParams` | `ForgeReadPrResult` (`pr: PullRequest`)                                         | `not_found`, `closed`, `transient_error` |
 
 ### 8.3 Agent interface
 

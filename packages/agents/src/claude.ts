@@ -54,13 +54,11 @@ function matchesClaudeFamily(family: "sonnet" | "opus" | "haiku" | "fable", repo
   );
 }
 
-function matchesRequestedModel(requested: string, reported: string, source: "init" | "assistant", env: Record<string, string>): boolean {
+function matchesRequestedModel(requested: string, reported: string, env: Record<string, string>): boolean {
   if (reported === requested) return true;
   const requestedTag = contextTag(requested);
   const reportedTag = contextTag(reported);
-  if (requestedTag !== null) {
-    if (source === "init" ? reportedTag !== requestedTag : reportedTag !== null && reportedTag !== requestedTag) return false;
-  }
+  if (requestedTag !== null && reportedTag !== requestedTag) return false;
   const baseRequested = stripContextTag(requested).toLowerCase();
   const baseReported = stripContextTag(reported).toLowerCase();
   if (baseRequested === "default" || baseRequested === "best") return baseReported.length > 0;
@@ -427,16 +425,14 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions = {}): AgentAdapt
         if (n === "aborted") return yield ABORTED;
         if (n.done) break;
         const msg = n.value;
-        if (opts.model !== undefined) {
-          const checked =
-            msg.type === "system" && msg.subtype === "init"
-              ? ({ source: "init", model: msg.model } as const)
-              : msg.type === "assistant" && !msg.parent_tool_use_id && !(msg.error && msg.message.model === "<synthetic>")
-                ? ({ source: "assistant", model: msg.message.model } as const)
-                : undefined;
-          if (checked && typeof checked.model === "string" && !matchesRequestedModel(opts.model, checked.model, checked.source, env)) {
-            throw new Error(`SDK reported model "${checked.model}" instead`);
-          }
+        if (
+          opts.model !== undefined &&
+          msg.type === "system" &&
+          msg.subtype === "init" &&
+          typeof msg.model === "string" &&
+          !matchesRequestedModel(opts.model, msg.model, env)
+        ) {
+          throw new Error(`SDK reported model "${msg.model}" instead`);
         }
         yield* mapMessage(msg, state);
         if (msg.type === "result") {

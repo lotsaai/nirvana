@@ -16,7 +16,7 @@ export function isModelNotice(line: string): boolean {
     typeof notice === "object" &&
     notice !== null &&
     !Array.isArray(notice) &&
-    notice.model === model &&
+    (notice.model === model || notice.model === `${model}[1m]`) &&
     typeof notice.query_source === "string" &&
     notice.query_source.length > 0
   );
