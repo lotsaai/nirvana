@@ -16,5 +16,6 @@ betterleaks = "latest"
 python = "latest"
 cloudflare-cf = "latest"
 "npm:@informalsystems/quint" = "latest"
+java = "latest"
 
 [env]

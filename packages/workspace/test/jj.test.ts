@@ -515,8 +515,7 @@ describe.skipIf(!!unsupported)("jj driver: review fixes (codex round)", () => {
     await git(ws.path, "checkout", "-q", "--detach");
     await commitFile(ws, "a.txt", "A");
     await commitFile(ws, "b.txt", "B");
-    const r = await gitRun(ws.path, "-c", "sequence.editor=sed -i s/^pick/edit/", "rebase", "-i", "HEAD~2");
-    expect(r.code).toBe(0); // stopped at A, rebase in progress
+    await git(ws.path, "-c", "sequence.editor=sed -i.bak s/^pick/edit/", "rebase", "-i", "HEAD~2");
     await f.driver.checkpoint(ws);
     expect(await ref(mirror, `refs/heads/${ws.branch}`)).toBe(ws.baseSha);
     await git(ws.path, "rebase", "--abort");

@@ -20,15 +20,17 @@ async function scratch(): Promise<string> {
 const LONG = `${"p".repeat(90)}/${"f".repeat(120)}-é.jsonl`;
 const PREFIXED = `${"m".repeat(80)}/${"n".repeat(80)}`;
 
-/** Runs the system tar in a folder that holds these files, and a symbolic link. */
+/** Runs GNU tar in a folder that holds these files, and a symbolic link. */
 async function systemTar(files: Readonly<Record<string, string>>, ...args: readonly string[]): Promise<Uint8Array> {
+  const binary = Bun.which(process.platform === "darwin" ? "gtar" : "tar");
+  if (!binary) throw new Error("Archive tests require GNU tar (on macOS: brew install gnu-tar).");
   const dir = await scratch();
   for (const [path, content] of Object.entries(files)) {
     await mkdir(dirname(join(dir, path)), { recursive: true });
     await writeFile(join(dir, path), content);
   }
   await symlink("/etc", join(dir, "link"));
-  const tar = Bun.spawn(["tar", "-cf", "-", ...args], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const tar = Bun.spawn([binary, "-cf", "-", ...args], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [bytes, stderr, code] = await Promise.all([tar.stdout.bytes(), tar.stderr.text(), tar.exited]);
   if (code !== 0) throw new Error(stderr);
   return bytes;

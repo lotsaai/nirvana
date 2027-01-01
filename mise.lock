@@ -205,6 +205,54 @@ url = "https://github.com/jdx/hk/releases/download/v2.18.0/hk-x86_64-pc-windows-
 signer = "sigstore-oidc:https://github.com/jdx/hk/.github/workflows/release.yml"
 repository_ids = { repository = "922514152" }
 
+[[tools.java]]
+version = "27.0.1.1+4"
+backend = "core:java"
+specifiers = ["latest"]
+unsupported_platforms = [
+    "macos-x64",
+    "macos-x64-baseline",
+]
+
+[tools.java.options]
+shorthand_vendor = "temurin"
+
+[tools.java."platforms.linux-arm64"]
+checksum = "sha256:fc6986815165fc9506eb6a01ace00942f5c91c993102355ab01cea3e2de9736d"
+url = "https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/OpenJDK27U-jdk_aarch64_linux_hotspot_27.0.1.1_4.tar.gz"
+
+[tools.java."platforms.linux-arm64-musl"]
+checksum = "sha256:59acad2d59372019deed763257b4f0b3413399f964462bd64bbf4cf9af6e8367"
+url = "https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/OpenJDK27U-jdk_aarch64_alpine-linux_hotspot_27.0.1.1_4.tar.gz"
+
+[tools.java."platforms.linux-x64"]
+checksum = "sha256:005e57ee860978acfeeff1be2b30f770664fe2b941e9b803c61c76992086d107"
+url = "https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/OpenJDK27U-jdk_x64_linux_hotspot_27.0.1.1_4.tar.gz"
+
+[tools.java."platforms.linux-x64-baseline"]
+checksum = "sha256:005e57ee860978acfeeff1be2b30f770664fe2b941e9b803c61c76992086d107"
+url = "https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/OpenJDK27U-jdk_x64_linux_hotspot_27.0.1.1_4.tar.gz"
+
+[tools.java."platforms.linux-x64-musl"]
+checksum = "sha256:5ac34cbeed56fba0456cf94d1d8df3568ab852e196f54abf5172257f3d167dda"
+url = "https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/OpenJDK27U-jdk_x64_alpine-linux_hotspot_27.0.1.1_4.tar.gz"
+
+[tools.java."platforms.linux-x64-musl-baseline"]
+checksum = "sha256:5ac34cbeed56fba0456cf94d1d8df3568ab852e196f54abf5172257f3d167dda"
+url = "https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/OpenJDK27U-jdk_x64_alpine-linux_hotspot_27.0.1.1_4.tar.gz"
+
+[tools.java."platforms.macos-arm64"]
+checksum = "sha256:bd5ff11de5e247372e8b27df700938bd02fe8fe81e24cd297e1daeb027d3151b"
+url = "https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/OpenJDK27U-jdk_aarch64_mac_hotspot_27.0.1.1_4.tar.gz"
+
+[tools.java."platforms.windows-x64"]
+checksum = "sha256:e3e9ac4d0f9213ae8b79021063bcfe3111aabf42b94b9a28e836fe75e719fd87"
+url = "https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/OpenJDK27U-jdk_x64_windows_hotspot_27.0.1.1_4.zip"
+
+[tools.java."platforms.windows-x64-baseline"]
+checksum = "sha256:e3e9ac4d0f9213ae8b79021063bcfe3111aabf42b94b9a28e836fe75e719fd87"
+url = "https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/OpenJDK27U-jdk_x64_windows_hotspot_27.0.1.1_4.zip"
+
 [[tools.jj]]
 version = "0.48.0"
 backend = "aqua:jj-vcs/jj"

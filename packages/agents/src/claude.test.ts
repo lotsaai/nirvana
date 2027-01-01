@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -46,7 +46,8 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-const sessionFile = (w: Workspace, id = SESSION) => join(dir, "config/projects", w.path.replaceAll(/[^a-zA-Z0-9]/gu, "-"), `${id}.jsonl`);
+const sessionFile = (w: Workspace, id = SESSION) =>
+  join(dir, "config/projects", realpathSync(w.path).replaceAll(/[^a-zA-Z0-9]/gu, "-"), `${id}.jsonl`);
 const writeSession = (w: Workspace, text: string) => {
   mkdirSync(dirname(sessionFile(w)), { recursive: true });
   writeFileSync(sessionFile(w), text);

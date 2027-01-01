@@ -25,7 +25,9 @@ export function removeTree(path: string): void {
     rmSync(path, { recursive: true, force: true });
   } catch (error) {
     if (process.platform === "win32" || !(error instanceof Error) || !("code" in error)) throw error;
-    if (error.code !== "EACCES" && error.code !== "EPERM") throw error;
+    // On macOS, Bun can report a nonempty parent instead of the permission error in its child.
+    const nonemptyOnMac = process.platform === "darwin" && error.code === "ENOTEMPTY";
+    if (error.code !== "EACCES" && error.code !== "EPERM" && !nonemptyOnMac) throw error;
     makeDirectoriesWritable(path);
     rmSync(path, { recursive: true, force: true });
   }

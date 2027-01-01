@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, test, vi } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -379,7 +379,7 @@ for await (const line of console) {
   break;
 }`;
   const { environment, path, ref, events, said } = await startAgent(program);
-  expect(JSON.parse(said)).toEqual([path, EXECUTION, path, "Do it"]);
+  expect(JSON.parse(said)).toEqual([realpathSync(path), EXECUTION, path, "Do it"]);
   expect((await events.next()).done).toBe(true);
   expect(await environment.lastWrite(ref)).toBeGreaterThan(0);
   const files = await environment.transcript(EXECUTION, null);

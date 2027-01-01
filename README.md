@@ -64,6 +64,7 @@ Two local workers then ask and answer a question through that deployment. Produc
 ## Development
 
 Activate mise in your shell (`mise activate`) or prefix commands with `mise exec --`, otherwise the installed tools are not on PATH.
+The archive tests require GNU tar. On macOS, run `brew install gnu-tar` to put `gtar` on PATH.
 
 ```sh
 mise install              # bun, jj, hk, pkl, betterleaks and Quint, pinned in mise.toml and mise.lock
