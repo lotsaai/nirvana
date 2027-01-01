@@ -220,7 +220,7 @@ test("a Pi publisher on jj refuses a shell and a non-conflict deletion on start 
   } finally {
     await sandbox.cleanup();
   }
-});
+}, 15_000);
 
 test("an agent that is stopped before its first message leaves a transcript and can be resumed", async () => {
   const t = await setup();

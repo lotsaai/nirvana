@@ -1,6 +1,6 @@
-// Stands between who launches a program and `bun run --no-orphans`. On Linux, Bun can be killed along with its parent
-// before it has ended the processes it answers for. This parent outlives the one that launches, and tells Bun to end them.
-import { dlopen } from "bun:ffi";
+// Outlives the daemon so it can clean up the launch when the daemon exits.
+import { dlopen, ptr } from "bun:ffi";
+import type { Launch } from "./launch.ts";
 import { stopMarked } from "./marked.ts";
 
 // On Linux --no-orphans can return after signalling a detached child but before it exits.
@@ -15,6 +15,32 @@ function adoptChildren() {
   return symbols;
 }
 
+// Own the job handle here, not in the runner. Every descendant inherits job membership, including Git hooks that
+// outlive the Git process. The OS closes the handle and terminates the job even if the guard is forcibly stopped.
+function enterWindowsJob(): void {
+  const { symbols } = dlopen("kernel32.dll", {
+    CreateJobObjectW: { args: ["ptr", "ptr"], returns: "ptr" },
+    SetInformationJobObject: { args: ["ptr", "i32", "ptr", "u32"], returns: "i32" },
+    OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
+    AssignProcessToJobObject: { args: ["ptr", "ptr"], returns: "i32" },
+    CloseHandle: { args: ["ptr"], returns: "i32" },
+    GetLastError: { args: [], returns: "u32" },
+  });
+  const job = symbols.CreateJobObjectW(null, null);
+  if (!job) throw new Error(`CreateJobObjectW failed (${symbols.GetLastError()})`);
+  const limits = Buffer.alloc(144); // JOBOBJECT_EXTENDED_LIMIT_INFORMATION on 64-bit Windows
+  limits.writeUInt32LE(0x2000, 16); // BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+  if (!symbols.SetInformationJobObject(job, 9, ptr(limits), limits.length))
+    throw new Error(`SetInformationJobObject failed (${symbols.GetLastError()})`);
+  const self = symbols.OpenProcess(0x101, 0, process.pid); // PROCESS_SET_QUOTA | PROCESS_TERMINATE
+  if (!self) throw new Error(`OpenProcess failed (${symbols.GetLastError()})`);
+  try {
+    if (!symbols.AssignProcessToJobObject(job, self)) throw new Error(`AssignProcessToJobObject failed (${symbols.GetLastError()})`);
+  } finally {
+    symbols.CloseHandle(self);
+  }
+}
+
 const [command = "", ...args] = process.argv.slice(2);
 // The channel is not for the program.
 const { NODE_CHANNEL_FD: _fd, NODE_CHANNEL_SERIALIZATION_MODE: _mode, ...env } = process.env;
@@ -26,6 +52,17 @@ let stopping = false;
 
 // Nothing is started before this process is on record, and is told so.
 process.once("message", async () => {
+  if (process.platform === "win32") {
+    enterWindowsJob();
+    const launch: Launch = JSON.parse(Buffer.from(command, "base64url").toString());
+    const child = Bun.spawn([...launch.command], {
+      cwd: launch.cwd,
+      env: { ...env, PATH: launch.path },
+      stdio: ["inherit", "inherit", "inherit"],
+    });
+    await child.exited;
+    process.exit(child.exitCode ?? 1);
+  }
   const reaper = process.platform === "linux" ? adoptChildren() : null;
   runner = Bun.spawn([command, ...args], { env, stdio: ["inherit", "inherit", "inherit"] });
   await runner.exited;

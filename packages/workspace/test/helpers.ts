@@ -7,19 +7,27 @@ import { run, runChecked, safeEnv } from "../src/index.ts";
 export const JJ_TEST_CONFIG = '[user]\nname = "t"\nemail = "t@t"\n';
 
 /**
- * Isolate the process from the developer's git/jj configuration: HOME points at a fresh directory (the drivers'
- * allowlisted env inherits HOME, so the developer's global git and jj config are not found). That home holds a jj
- * config with a test identity; git helper commands pass theirs with `-c`.
+ * Isolate the process from the developer's git/jj configuration, including on Windows where tools need not look in HOME.
+ * The isolated home holds a jj config with a test identity; git helper commands pass theirs with `-c`.
  * Call from beforeAll, and the returned function from afterAll.
  */
 export async function isolateHome(): Promise<{ dir: string; restore: () => Promise<void> }> {
   const dir = await mkdtemp(join(tmpdir(), "nirvana-ws-test-"));
   const home = join(dir, "home");
-  await mkdir(join(home, ".config", "jj"), { recursive: true });
-  await writeFile(join(home, ".config", "jj", "config.toml"), JJ_TEST_CONFIG);
-  const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+  const jjDir = join(home, ".config", "jj");
+  const jjConfig = join(jjDir, "config.toml");
+  await mkdir(jjDir, { recursive: true });
+  await writeFile(jjConfig, JJ_TEST_CONFIG);
+  const saved = {
+    HOME: process.env.HOME,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+    JJ_CONFIG: process.env.JJ_CONFIG,
+  };
   process.env.HOME = home;
   delete process.env.XDG_CONFIG_HOME;
+  process.env.GIT_CONFIG_GLOBAL = join(home, ".gitconfig");
+  process.env.JJ_CONFIG = jjConfig;
   return {
     dir,
     restore: async () => {

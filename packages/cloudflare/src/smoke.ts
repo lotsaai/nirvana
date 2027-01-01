@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { type AdminMethod, createWireClient, gitRef, type JobId, repositoryUrl } from "@nirvana/wire";
 
 export function adminAt(origin: string, token: string) {
@@ -17,8 +18,7 @@ export function adminAt(origin: string, token: string) {
 }
 
 // No paid inference in a release check. The second invocation has only the downloaded checkpoint.
-const program = `#!${process.execPath}
-import { join } from "node:path";
+const program = `import { join } from "node:path";
 for await (const input of console) {
   const run = JSON.parse(input);
   const send = (event) => console.log(JSON.stringify(event));
@@ -44,7 +44,8 @@ export async function smoke(origin: string, token: string, restart?: () => Promi
   const run = crypto.randomUUID();
   const repo = repositoryUrl(`https://smoke.invalid/${run}/source.git`);
   const source = join(dir, "source");
-  const agent = join(dir, "agent");
+  const windows = process.platform === "win32";
+  const agent = join(dir, windows ? "agent.cmd" : "agent");
   const config = join(dir, "gitconfig");
   const env = {
     PATH: process.env.PATH,
@@ -85,8 +86,14 @@ export async function smoke(origin: string, token: string, restart?: () => Promi
     }
   };
   try {
-    await writeFile(agent, program, { mode: 0o700 });
-    await writeFile(config, `[user]\nname=Smoke\nemail=smoke@example.invalid\n[url "${source}"]\ninsteadOf=${repo}\n`);
+    if (windows) {
+      const script = join(dir, "agent.js");
+      await writeFile(script, program);
+      await writeFile(agent, `@"${process.execPath}" "${script}"\r\n`);
+    } else {
+      await writeFile(agent, `#!${process.execPath}\n${program}`, { mode: 0o700 });
+    }
+    await writeFile(config, `[user]\nname=Smoke\nemail=smoke@example.invalid\n[url "${pathToFileURL(source).href}"]\ninsteadOf=${repo}\n`);
     for (const args of [
       ["init", "--initial-branch=main", source],
       ["-C", source, "commit", "--allow-empty", "-m", "base"],

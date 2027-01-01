@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createVersionControl, createWorkspaceDriver, jjUnsupportedReason, probeTools, restoreWork, withRepoLock } from "../src/index.ts";
-import { brand, git, isolateHome, makeRepos } from "./helpers.ts";
+import { brand, git, isolateHome, jj, makeRepos } from "./helpers.ts";
 
 setDefaultTimeout(60_000);
 const noJj = jjUnsupportedReason(await probeTools());
@@ -14,6 +14,8 @@ beforeAll(async () => {
   home = await isolateHome();
   await git(home.dir, "config", "--global", "user.name", "worker");
   await git(home.dir, "config", "--global", "user.email", "worker@example.invalid");
+  // Reproduce Git for Windows' default checkout conversion on every platform.
+  await git(home.dir, "config", "--global", "core.autocrlf", "true");
   ({ mirror } = await makeRepos(home.dir));
 });
 afterAll(() => home.restore());
@@ -37,6 +39,12 @@ for (const prefer of ["jj", "worktree"] as const) {
     }
     const show = (ws: { path: string }, name: string) => git(ws.path, "show", `HEAD:${name}`);
 
+    async function markExecutable(ws: { path: string }, name: string) {
+      if (process.platform !== "win32") chmodSync(join(ws.path, name), 0o755);
+      else if (prefer === "jj") await jj(ws.path, "file", "chmod", "x", name);
+      else await git(ws.path, "add", "--chmod=+x", "--", name);
+    }
+
     test("commits everything: new, large, executable and deleted files, and ignored ones that git tracks", async () => {
       const { ws, vc, at } = await setup("commit");
       writeFileSync(at("new file.txt"), "new\n");
@@ -45,7 +53,7 @@ for (const prefer of ["jj", "worktree"] as const) {
       await git(ws.path, "add", "--force", "tracked.ignored");
       writeFileSync(at("local.ignored"), "secret\n");
       rmSync(at("README.md"));
-      chmodSync(at(".gitignore"), 0o755);
+      await markExecutable(ws, ".gitignore");
       expect(await vc.status()).toContain("large.bin");
       expect(await vc.commit("work\n\nNirvana-Execution: x")).toStartWith("Committed: ");
       expect(await git(ws.path, "status", "--porcelain", "--", ".", ":(exclude).jj")).toBe("");
@@ -92,7 +100,7 @@ for (const prefer of ["jj", "worktree"] as const) {
         rmSync(join(dir, ".gitignore"));
       });
       writeFileSync(at("README.md"), "ours\n");
-      chmodSync(at("README.md"), 0o755);
+      await markExecutable(ws, "README.md");
       writeFileSync(at(".gitignore"), "ours\n");
       await vc.commit("work");
       const conflicts = await vc.merge(other, "merge");
@@ -108,7 +116,7 @@ for (const prefer of ["jj", "worktree"] as const) {
       expect(await vc.resolve(".gitignore", null)).toContain("No conflict is left");
       await vc.commit("merged\n\nNirvana-Execution: x");
       expect(await show(ws, "README.md")).toBe("both");
-      expect(statSync(at("README.md")).mode & 0o111).not.toBe(0);
+      expect(await git(ws.path, "ls-tree", "HEAD", "README.md")).toStartWith("100755");
       expect(await git(ws.path, "ls-tree", "--name-only", "HEAD")).toBe("README.md");
       await git(ws.path, "merge-base", "--is-ancestor", other, "HEAD");
       expect(await git(ws.path, "status", "--porcelain", "--", ".", ":(exclude).jj")).toBe("");
@@ -144,8 +152,8 @@ for (const prefer of ["jj", "worktree"] as const) {
       expect(await git(ws.path, "ls-tree", "--name-only", "HEAD")).toBe(".gitignore");
     });
 
-    test("a conflict in a file whose name has a line break names that file only", async () => {
-      const name = "one\ntwo.txt";
+    test("a conflict in an unusually named file names that file only", async () => {
+      const name = process.platform === "win32" ? "one☃[two].txt" : "one\ntwo.txt";
       const base = await pushed("newline", (dir) => {
         writeFileSync(join(dir, name), "base\n");
         writeFileSync(join(dir, "two.txt"), "base\n");
@@ -173,7 +181,8 @@ for (const prefer of ["jj", "worktree"] as const) {
       writeFileSync(at("new.txt"), "new\n");
       writeFileSync(at("large.bin"), Buffer.alloc(3_000_000, 1));
       writeFileSync(at("README.md"), "ours\n");
-      chmodSync(at("README.md"), 0o755);
+      // On Unix, the filesystem also carries a working-copy mode change.
+      if (process.platform !== "win32") chmodSync(at("README.md"), 0o755);
       rmSync(at(".gitignore"));
       await vc.commit("no trailer");
       const tree = await git(ws.path, "rev-parse", "HEAD^{tree}");

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { startNirvanad } from "./daemon.ts";
 
 const command = [process.execPath, join(import.meta.dir, "../src/main.ts")];
 const env = { PATH: process.env.PATH, NIRVANA_DATA_DIR: import.meta.dir, NIRVANA_LISTEN_ADDR: "127.0.0.1:0" };
@@ -12,28 +13,20 @@ test("nirvanad refuses to listen without an admin token", async () => {
   expect(await new Response(child.stderr).text()).toContain("NIRVANA_ADMIN_TOKEN is not set");
 });
 
-test("nirvanad serves health and shuts down on SIGTERM", async () => {
+const windows = process.platform === "win32";
+
+test(`nirvanad serves health and drains after ${windows ? "Windows process termination" : "SIGTERM"}`, async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "nirvanad-"));
-  const child = Bun.spawn(command, {
-    env: { ...env, NIRVANA_DATA_DIR: dataDir, NIRVANA_ADMIN_TOKEN: "admin" },
-    stdout: "pipe",
-    stderr: "inherit",
-  });
   try {
-    let output = "";
-    for await (const chunk of child.stdout) {
-      output += Buffer.from(chunk).toString();
-      if (output.includes("\n")) break;
+    const daemon = await startNirvanad(dataDir, "admin");
+    const health = new URL("/healthz", daemon.origin);
+    try {
+      expect(await (await fetch(health)).json()).toEqual({ status: "ok" });
+    } finally {
+      await daemon.stop();
     }
-    const origin = output.trim().split(" ").at(-1);
-    if (!origin) throw new Error("no listening address");
-    expect(await (await fetch(new URL("/healthz", origin))).json()).toEqual({ status: "ok" });
-    child.kill("SIGTERM");
-    expect(await child.exited).toBe(0);
-    expect(child.signalCode).toBeNull();
+    await expect(fetch(health)).rejects.toThrow();
   } finally {
-    if (child.exitCode === null) child.kill("SIGKILL");
-    await child.exited;
     await rm(dataDir, { recursive: true, force: true });
   }
 }, 15000);

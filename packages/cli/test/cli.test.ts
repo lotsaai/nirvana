@@ -3,10 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type DefName, parseDef } from "@nirvana/wire";
+import { startNirvanad } from "../../nirvanad/test/daemon.ts";
 import { askQuestion, QUESTION } from "./scenario.ts";
 
 const CLI = join(import.meta.dir, "../src/cli.ts");
-const DAEMON = join(import.meta.dir, "../../nirvanad/src/main.ts");
 const TOKEN = crypto.randomUUID();
 const JOB = JSON.stringify({
   title: "Choose destination",
@@ -17,24 +17,15 @@ const JOB = JSON.stringify({
 
 async function startDaemon() {
   const dir = await mkdtemp(join(tmpdir(), "nirvana-cli-"));
-  const child = Bun.spawn([process.execPath, DAEMON], {
-    env: { PATH: process.env.PATH, NIRVANA_ADMIN_TOKEN: TOKEN, NIRVANA_DATA_DIR: dir, NIRVANA_LISTEN_ADDR: "127.0.0.1:0" },
-    stdout: "pipe",
-    stderr: "inherit",
-  });
+  const daemon = startNirvanad(dir, TOKEN);
   onTestFinished(async () => {
-    if (child.exitCode === null) child.kill("SIGTERM");
-    await child.exited;
-    await rm(dir, { force: true, recursive: true });
+    try {
+      await (await daemon).stop();
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
   });
-  const decoder = new TextDecoder();
-  let output = "";
-  for await (const chunk of child.stdout) {
-    output += decoder.decode(chunk, { stream: true });
-    const origin = /^nirvanad listens on (http:\/\/127\.0\.0\.1:\d+)$/mu.exec(output)?.[1];
-    if (origin) return origin;
-  }
-  throw new Error(`No daemon listening address in ${output}`);
+  return (await daemon).origin;
 }
 
 async function cli(args: readonly string[], env: Record<string, string> = {}, input?: string) {

@@ -21,6 +21,8 @@ The design is [docs/design/v0.md](docs/design/v0.md).
 ## Running it
 
 Install Bun, Git and jj. Set `NIRVANA_WORKSPACE_DRIVER=worktree` to use Git alone.
+On Windows, use a short `NIRVANA_DATA_DIR` for jj workspaces: jj's nested operation files can exceed the Windows
+path limit. If that limit applies and you cannot shorten the path, use the worktree driver.
 Sign in to the agents you advertise. Configure Git credentials separately for fetch and push.
 Set `NIRVANA_GITHUB_TOKEN` for GitHub. For GitHub Enterprise, also set `NIRVANA_GITHUB_URL` to its HTTPS origin.
 For Gitea, set `NIRVANA_GITEA_URL` to the installation URL and set `NIRVANA_GITEA_TOKEN`.
@@ -64,7 +66,8 @@ Two local workers then ask and answer a question through that deployment. Produc
 ## Development
 
 Activate mise in your shell (`mise activate`) or prefix commands with `mise exec --`, otherwise the installed tools are not on PATH.
-The archive tests require GNU tar. On macOS, run `brew install gnu-tar` to put `gtar` on PATH.
+The archive tests require GNU tar. On macOS, run `brew install gnu-tar` to put `gtar` on PATH. On Windows, put the
+`usr/bin` directory from Git for Windows on PATH so the tests can find GNU tar alongside the system's BSD tar.
 
 ```sh
 mise install              # bun, jj, hk, pkl, betterleaks and Quint, pinned in mise.toml and mise.lock

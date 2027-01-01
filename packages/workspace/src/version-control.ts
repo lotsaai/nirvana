@@ -58,7 +58,8 @@ export async function restoreWork(ws: Workspace, tree: string): Promise<void> {
   }
   const git = (...args: string[]) => runChecked(["git", ...args], ws.path, env);
   await git("add", "--all", ...WORK); // what is in the index and not in the tree is then deleted
-  await git("read-tree", "--reset", "-u", tree);
+  // jj snapshots the bytes on disk without reversing Git's automatic line-ending conversion.
+  await git(...(ws.driver === "jj" ? ["-c", "core.autocrlf=false"] : []), "read-tree", "--reset", "-u", tree);
   await git("reset", "--quiet", "--mixed", ws.baseSha);
 }
 

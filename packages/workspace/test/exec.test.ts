@@ -8,26 +8,49 @@ import { interruptible, run, withRepoLock } from "../src/index.ts";
 test("an interrupted command ends with everything it has started, also what ignores SIGTERM", async () => {
   const dir = mkdtempSync(join(tmpdir(), "exec-test-"));
   const started = Promise.withResolvers<number>();
+  let reported = "";
   const server = Bun.listen({
     hostname: "127.0.0.1",
     port: 0,
-    socket: { data: (_socket, bytes) => started.resolve(Number(bytes.toString())) },
+    socket: {
+      data: (_socket, bytes) => {
+        reported += bytes.toString();
+      },
+      end: () => {
+        started.resolve(Number(reported));
+      },
+    },
   });
+  const abort = new AbortController();
+  const deaf = `
+    process.on("SIGTERM", () => {});
+    require("node:net").connect(${server.port}, "127.0.0.1").end(String(process.pid));
+    require("node:fs").watch(".", () => {});
+  `;
+  const parent = "await Bun.spawn([process.execPath, '-e', process.argv[1]], { stderr: 'inherit' }).exited";
+  const running = interruptible(abort.signal, () => run([process.execPath, "-e", parent, deaf], dir));
   try {
-    const abort = new AbortController();
-    const deaf = `process.on("SIGTERM", () => {}); require("node:net").connect(${server.port}, "127.0.0.1").write(String(process.pid))`;
-    const running = interruptible(abort.signal, () => run(["bash", "-c", `'${process.execPath}' -e '${deaf}' & wait`], dir));
-    const pid = await started.promise;
+    const pid = await Promise.race([
+      started.promise,
+      running.then(({ code, stderr }) => {
+        throw new Error(`command exited before its child connected (exit ${code}): ${stderr}`);
+      }),
+    ]);
+    expect(isRunning(pid)).toBe(true);
     abort.abort(new Error("enough"));
     await expect(running).rejects.toThrow("enough");
     expect(isRunning(pid)).toBe(false);
-    await expect(interruptible(abort.signal, () => run(["touch", "late"], dir))).rejects.toThrow("enough");
+    await expect(interruptible(abort.signal, () => run([process.execPath, "-e", 'await Bun.write("late", "")'], dir))).rejects.toThrow(
+      "enough",
+    );
     expect(await Bun.file(join(dir, "late")).exists()).toBe(false);
   } finally {
+    abort.abort();
+    await Promise.allSettled([running]);
     server.stop(true);
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}, 10_000);
 
 test("who gives up waiting for a repository lock leaves it to the next, and never to two at once", async () => {
   const { promise: held, resolve: release } = Promise.withResolvers<null>();

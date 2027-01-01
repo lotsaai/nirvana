@@ -35,7 +35,7 @@ test("a recorded process is stopped, and one that has its id now is not", async 
 
   await stopIdentified(JSON.parse(JSON.stringify(identity)));
   await child.exited;
-  expect(child.signalCode).toBe("SIGTERM");
+  expect(isRunning(child)).toBe(false);
   expect(identifyLeader(child.pid)).toBeNull();
   // It is gone, so there is nothing to wait for.
   await stopIdentified(identity);

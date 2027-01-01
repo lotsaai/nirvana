@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmod, mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   defaultDriver,
@@ -63,20 +63,23 @@ describe("version probe (triage 7, amendment 4)", () => {
   test("probeTools reads fake binaries on PATH and reports a missing one as null", async () => {
     const bin = join(home.dir, `bin-${++counter}`);
     await mkdir(bin, { recursive: true });
-    const fake = async (name: string, line: string) => {
-      await writeFile(join(bin, name), `#!/bin/sh\necho '${line}'\n`);
-      await chmod(join(bin, name), 0o755);
+    const fake = async (dir: string, name: string, line: string) => {
+      if (process.platform === "win32") {
+        await writeFile(join(dir, `${name}.cmd`), `@echo ${line}\r\n`);
+      } else {
+        const script = join(dir, name);
+        await writeFile(script, `#!/bin/sh\necho '${line}'\n`, { mode: 0o755 });
+      }
     };
-    await fake("jj", "jj 0.45.2-deadbeef");
-    await fake("git", "git version 2.47.3");
+    await fake(bin, "jj", "jj 0.45.2-deadbeef");
+    await fake(bin, "git", "git version 2.47.3");
     const old = await probeTools(safeEnv({ PATH: bin }));
     expect(old).toEqual({ jj: [0, 45, 2], git: [2, 47, 3] });
     expect(jjUnsupportedReason(old)).toBeDefined();
 
     const noJj = join(home.dir, `bin-${++counter}`);
     await mkdir(noJj, { recursive: true });
-    await fake("git", "git version 2.47.3");
-    await symlink(join(bin, "git"), join(noJj, "git"));
+    await fake(noJj, "git", "git version 2.47.3");
     expect(await probeTools(safeEnv({ PATH: noJj }))).toEqual({ jj: null, git: [2, 47, 3] });
   });
 });
@@ -98,7 +101,11 @@ describe("driver selection", () => {
     const bin = join(home.dir, `bin-${++counter}`);
     await mkdir(bin, { recursive: true });
     const gitPath = must(Bun.which("git"), "git on PATH");
-    await symlink(gitPath, join(bin, "git"));
+    if (process.platform === "win32") {
+      await writeFile(join(bin, "git.cmd"), `@"${gitPath}" %*\r\n`);
+    } else {
+      await symlink(gitPath, join(bin, "git"));
+    }
     const d = createWorkspaceDriver({ root: root(), probe: () => probeTools(safeEnv({ PATH: bin })) });
     const ws = await create(d);
     expect(ws.driver).toBe("worktree");
@@ -143,20 +150,24 @@ describe("driver selection", () => {
     await expect(create(nonBare, seed)).rejects.toThrow(/bare mirror/u);
   });
 
-  test.skipIf(!realSupported)("destroy and checkpoint route on the handle's own driver, whatever the dispatcher prefers", async () => {
-    const r = root();
-    const auto = createWorkspaceDriver({ root: r });
-    const jjWs = await create(auto);
-    const wtOnly = createWorkspaceDriver({ root: r, prefer: "worktree" });
-    const wtWs = await create(wtOnly);
-    expect([jjWs.driver, wtWs.driver]).toEqual(["jj", "worktree"]);
-    for (const [d, ws] of [
-      [wtOnly, jjWs],
-      [auto, wtWs],
-    ] as const) {
-      expect((await run(["git", "rev-parse", "--abbrev-ref", "HEAD"], ws.path)).stdout.trim()).toBe(ws.branch);
-      await d.checkpoint(ws);
-      await d.destroy(ws);
-    }
-  });
+  test.skipIf(!realSupported)(
+    "destroy and checkpoint route on the handle's own driver, whatever the dispatcher prefers",
+    async () => {
+      const r = root();
+      const auto = createWorkspaceDriver({ root: r });
+      const jjWs = await create(auto);
+      const wtOnly = createWorkspaceDriver({ root: r, prefer: "worktree" });
+      const wtWs = await create(wtOnly);
+      expect([jjWs.driver, wtWs.driver]).toEqual(["jj", "worktree"]);
+      for (const [d, ws] of [
+        [wtOnly, jjWs],
+        [auto, wtWs],
+      ] as const) {
+        expect((await run(["git", "rev-parse", "--abbrev-ref", "HEAD"], ws.path)).stdout.trim()).toBe(ws.branch);
+        await d.checkpoint(ws);
+        await d.destroy(ws);
+      }
+    },
+    15_000,
+  );
 });

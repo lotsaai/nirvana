@@ -66,7 +66,7 @@ export function suite<S>(model: string, schema: z.ZodType<S>, play: (steps: read
   mkdirSync(`${root}/mbt`, { recursive: true });
   const dir = mkdtempSync(`${root}/mbt/${model}-`);
   const runs = inputs(spec, dir, model);
-  const result = Bun.spawnSync(["quint", "test", spec, "--out-itf", `${dir}/{test}.itf.json`]);
+  const result = Bun.spawnSync(["quint", "test", spec, "--backend", "typescript", "--seed", "42", "--out-itf", `${dir}/{test}.itf.json`]);
   if (!result.success || !runs.length) throw new Error(`${spec}: ${result.stdout.toString()} ${result.stderr.toString()}`);
   rmSync(`${dir}/ir.json`);
   rmSync(`${dir}/locations.json`);

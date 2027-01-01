@@ -65,7 +65,19 @@ test.each([
   await child.exited;
   expect(pids.filter(isRunning)).toEqual([]);
   for (let read = await reader.read(); !read.done; read = await reader.read()) text += decoder.decode(read.value);
-  expect(text).toBe(output);
+  // Windows stops the process tree without delivering a POSIX signal to the program.
+  expect(text).toBe(process.platform === "win32" ? "ready\n" : output);
+});
+
+test("nothing is left when a running launch loses its daemon's IPC channel", async () => {
+  const child = start(await scratch(), [process.execPath, "-e", "console.log(process.pid); process.stdin.resume()"]);
+  const { value } = await child.stdout.getReader().read();
+  const pid = Number(new TextDecoder().decode(value).trim());
+  expect(isRunning(pid)).toBe(true);
+  child.disconnect();
+  await child.exited;
+  expect(isRunning(pid)).toBe(false);
+  expect(await new Response(child.stderr).text()).not.toMatch(/^error:/mu);
 });
 
 async function killDaemon(): Promise<number[]> {
@@ -116,9 +128,14 @@ test("the folder of the program does not configure its launch", async () => {
   const cwd = await scratch();
   await writeFile(join(cwd, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
   await writeFile(join(cwd, "preload.ts"), 'await Bun.write("loaded", "");\n');
-  await writeFile(join(cwd, "package.json"), '{ "scripts": { "launch": "touch loaded" } }\n');
+  await writeFile(join(cwd, "package.json"), '{ "scripts": { "launch": "bun preload.ts" } }\n');
   await writeFile(join(cwd, ".env"), "FROM_FOLDER=yes\n");
-  const child = start(cwd, ["sh", "-c", "echo $FROM_FOLDER"]);
-  expect(await new Response(child.stdout).text()).toBe("\n");
+  const printEnv =
+    process.platform === "win32"
+      ? ["cmd.exe", "/d", "/c", "if defined FROM_FOLDER echo %FROM_FOLDER%"]
+      : ["sh", "-c", 'if [ -n "$FROM_FOLDER" ]; then echo "$FROM_FOLDER"; fi'];
+  const child = start(cwd, printEnv);
+  expect(await new Response(child.stdout).text()).toBe("");
+  expect(await child.exited).toBe(0);
   expect(existsSync(join(cwd, "loaded"))).toBe(false);
 });

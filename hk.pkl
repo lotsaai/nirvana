@@ -11,14 +11,14 @@ local linters = new Mapping<String, Step> {
     // drizzle-kit writes the migrations and mise its locks, and nothing changes them afterwards.
     exclude = List("**/.agents/skills/**", "**/drizzle/**", ".mise/locks/**")
     depends = "oxlint"
-    check = "node_modules/.bin/oxfmt --check {{files}}"
-    fix = "node_modules/.bin/oxfmt {{files}}"
+    check = "bun run fmt:check {{files}}"
+    fix = "bun run fmt {{files}}"
   }
   ["oxlint"] = new Step {
     glob = List("**/*.ts", "**/*.tsx")
     exclude = List("**/.agents/skills/**")
-    check = "node_modules/.bin/oxlint {{files}}"
-    fix = "node_modules/.bin/oxlint --fix {{files}}"
+    check = "bun run lint {{files}}"
+    fix = "bun run lint:fix {{files}}"
   }
   ["typecheck"] = new Step {
     glob = List("**/*.ts", "**/*.tsx", "tsconfig*.json", "package.json")

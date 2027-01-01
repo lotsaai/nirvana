@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { contentOf } from "../src/lib/content.ts";
@@ -20,17 +20,28 @@ async function scratch(): Promise<string> {
 const LONG = `${"p".repeat(90)}/${"f".repeat(120)}-é.jsonl`;
 const PREFIXED = `${"m".repeat(80)}/${"n".repeat(80)}`;
 
-/** Runs GNU tar in a folder that holds these files, and a symbolic link. */
+function findGnuTar(): string {
+  // Windows ships BSD tar in System32, which can precede GNU tar from Git for Windows.
+  const candidates =
+    process.platform === "win32"
+      ? Bun.spawnSync(["where.exe", "tar"]).stdout.toString().trim().split(/\r?\n/u)
+      : [Bun.which(process.platform === "darwin" ? "gtar" : "tar")];
+  for (const binary of candidates) {
+    if (binary && Bun.spawnSync([binary, "--version"]).stdout.toString().startsWith("tar (GNU tar)")) return binary;
+  }
+  throw new Error("Archive tests require GNU tar on PATH (Git for Windows includes it; on macOS: brew install gnu-tar).");
+}
+
+const gnuTar = findGnuTar();
+
+/** Runs GNU tar in a folder that holds these files. */
 async function systemTar(files: Readonly<Record<string, string>>, ...args: readonly string[]): Promise<Uint8Array> {
-  const binary = Bun.which(process.platform === "darwin" ? "gtar" : "tar");
-  if (!binary) throw new Error("Archive tests require GNU tar (on macOS: brew install gnu-tar).");
   const dir = await scratch();
   for (const [path, content] of Object.entries(files)) {
     await mkdir(dirname(join(dir, path)), { recursive: true });
     await writeFile(join(dir, path), content);
   }
-  await symlink("/etc", join(dir, "link"));
-  const tar = Bun.spawn([binary, "-cf", "-", ...args], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const tar = Bun.spawn([gnuTar, "-cf", "-", ...args], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [bytes, stderr, code] = await Promise.all([tar.stdout.bytes(), tar.stderr.text(), tar.exited]);
   if (code !== 0) throw new Error(stderr);
   return bytes;
@@ -90,13 +101,26 @@ test.each([
   ["a long path with a parent folder", ["-P", `--transform=s,^a$,${"x/".repeat(60)}../y,`, "a"], "unsafe path"],
   ["an empty part", ["-P", "--transform=s,^a$,x//y,", "a"], "unsafe path"],
   ["a backslash", ["--transform=s,^a$,x\\\\y,", "a"], "unsafe path"],
-  ["a symbolic link", ["link", "a"], "not a file"],
   ["a hard link", ["a", "a"], "not a file"],
-  ["a device", ["-C", "/", "dev/null"], "not a file"],
   ["a file twice", ["--hard-dereference", "a", "a"], "twice"],
 ])("%s is refused", async (_name, args, message) => {
   expect(await refusal(await systemTar({ a: "a" }, ...args))).toContain(message);
   expect(existsSync("/tmp/nirvana-escaped")).toBe(false);
+});
+
+test.each([
+  ["a symbolic link", "2", "target"],
+  ["a device", "3", ""],
+])("%s is refused", async (_name, type, target) => {
+  // Build the archive entry without requiring host permission to create symlinks or devices.
+  const tar = await systemTar({ a: "" }, "--format=ustar", "a");
+  const header = Buffer.from(tar.buffer, tar.byteOffset, 512);
+  header.fill(0x20, 148, 156);
+  header.write(type, 156, "ascii");
+  header.write(target, 157, "ascii");
+  const checksum = header.reduce((sum, byte) => sum + byte, 0);
+  header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
+  expect(await refusal(tar)).toContain("not a file");
 });
 
 test("an archive that is cut off or damaged is refused", async () => {

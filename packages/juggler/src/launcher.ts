@@ -1,4 +1,4 @@
-// Runs one program under `bun run --no-orphans`, which ends all that the program has started when this ends. See launch.ts.
+// Runs one program inside the process boundary set up by launch.ts and guard.ts.
 import type { Launch } from "./launch.ts";
 
 const { command, cwd, path, grace }: Launch = JSON.parse(Buffer.from(process.argv[2] ?? "", "base64url").toString());

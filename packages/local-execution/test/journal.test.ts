@@ -15,6 +15,8 @@ import { EARLIER, execution } from "../../worker/test/earlier-record.ts";
 
 const dirs: string[] = [];
 afterEach(async () => {
+  // Release transient SQLite statements before deleting the database on Windows.
+  if (process.platform === "win32") Bun.gc(true);
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 async function journalWith(record: object) {

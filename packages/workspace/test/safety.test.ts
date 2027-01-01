@@ -20,6 +20,7 @@ for (const prefer of ["worktree", "jj"] as const) {
     test("discards unpushed commits, detached work and dirty files without affecting the base", async () => {
       const driver = createWorkspaceDriver({ root: join(home.dir, prefer), prefer });
       const ws = await driver.create({ executionId: brand(`discard-${prefer}`), repoPath: mirror, baseRef: "main" });
+      const readme = await Bun.file(join(ws.path, "README.md")).text();
       await writeFile(join(ws.path, "done.txt"), "unpublished\n");
       await git(ws.path, "add", ".");
       await git(ws.path, "commit", "-q", "-m", "private");
@@ -35,8 +36,8 @@ for (const prefer of ["worktree", "jj"] as const) {
       expect(await git(mirror, "rev-parse", "main")).toBe(ws.baseSha);
       await driver.destroy(ws);
       const next = await driver.create({ executionId: ws.executionId, repoPath: mirror, baseRef: "main" });
-      expect(await Bun.file(join(next.path, "README.md")).text()).toBe("hi\n");
+      expect(await Bun.file(join(next.path, "README.md")).text()).toBe(readme);
       await driver.destroy(next);
-    });
+    }, 20_000);
   });
 }

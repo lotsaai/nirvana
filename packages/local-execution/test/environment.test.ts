@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drizzle } from "drizzle-orm/bun-sqlite";
+import { isRunning } from "@nirvana/juggler";
 import { branchName, commentId, commitId, executionId, gitRef, renderQuestions, repositoryUrl } from "@nirvana/wire";
 import type { AgentEvent, WorkspaceMeta } from "@nirvana/wire";
 import { type JobRun, type PublishingRun, runRef } from "@nirvana/worker";
@@ -12,6 +13,7 @@ import { gitRepository, localEnvironment, openDatabase } from "../src/index.ts";
 import { executionFolder } from "../src/lib/files.ts";
 import { exclusively, mirrorPath } from "../src/lib/git.ts";
 import { forgetProcess, localRunRef, recordedProcess, rememberProcess } from "../src/processes.ts";
+import { workspaceHub } from "../src/workspace.ts";
 
 // Real repositories, workspaces and processes, each in a temporary folder. What the worker makes of them is in verification/.
 const EXECUTION = executionId("01950000-0000-7000-8000-000000000001");
@@ -19,6 +21,7 @@ const BRANCH = branchName("feature");
 const TRAILER = `Nirvana-Execution: ${EXECUTION}`;
 const MESSAGE = `Add the thing\n\nWhat was done\n---\n# not a comment\n\n${TRAILER}`;
 const NEVER = new AbortController().signal;
+const REPOSITORY_TIMEOUT_MS = 20_000;
 const DRIVERS = [
   ["jj", "worktree"],
   ["worktree", "jj"],
@@ -31,7 +34,7 @@ beforeAll(async () => {
   home = await mkdtemp(join(tmpdir(), "nirvana-identity-"));
   // These lines mean the same to Git and in TOML.
   const file = join(home, "identity.toml");
-  writeFileSync(file, '[user]\nname = "Worker"\nemail = "worker@example.test"\n');
+  writeFileSync(file, '[user]\nname = "Worker"\nemail = "worker@example.test"\n[core]\nautocrlf = false\n');
   Object.assign(process.env, { GIT_CONFIG_GLOBAL: file, JJ_CONFIG: file });
 });
 afterAll(async () => {
@@ -48,7 +51,11 @@ afterEach(async () => {
 
 function openTestDatabase(dataDir: string) {
   const client = openDatabase(dataDir);
-  undo.push(() => client.close());
+  undo.push(() => {
+    client.close();
+    // Drizzle's transient statements can keep a closed SQLite database file open until GC on Windows.
+    if (process.platform === "win32") Bun.gc(true);
+  });
   return client;
 }
 
@@ -108,29 +115,33 @@ function commit(driver: Driver, path: string, message = MESSAGE): void {
 }
 const CLEAN = { uncommittedPaths: [], untrackedPaths: [], conflictedPaths: [] };
 
-test.each(["--object-format=sha256", "--ref-format=reftable"])("auto selects the driver per mirror with %s", async (format) => {
-  const compatible = await startRemote();
-  const incompatible = await startRemote(format);
-  const dataDir = join(compatible.dir, "machine");
-  const repository = gitRepository(dataDir);
-  const client = openTestDatabase(dataDir);
-  const environment = localEnvironment(client, { dataDir });
-  const mirror = mirrorPath({ dataDir, repo: incompatible.repo, signal: NEVER });
-  command(compatible.dir, "git", "init", "--bare", format, mirror);
-  const baseRef = gitRef("main");
-  for (const { repo } of [compatible, incompatible]) await repository.resolve(repo, baseRef, NEVER);
+test.each(["--object-format=sha256", "--ref-format=reftable"])(
+  "auto selects the driver per mirror with %s",
+  async (format) => {
+    const compatible = await startRemote();
+    const incompatible = await startRemote(format);
+    const dataDir = join(compatible.dir, "machine");
+    const repository = gitRepository(dataDir);
+    const client = openTestDatabase(dataDir);
+    const environment = localEnvironment(client, { dataDir });
+    const mirror = mirrorPath({ dataDir, repo: incompatible.repo, signal: NEVER });
+    command(compatible.dir, "git", "init", "--bare", format, mirror);
+    const baseRef = gitRef("main");
+    for (const { repo } of [compatible, incompatible]) await repository.resolve(repo, baseRef, NEVER);
 
-  const request = { execution: EXECUTION, baseRef, branch: BRANCH };
-  const good = { ...request, repo: compatible.repo, base: compatible.base };
-  const bad = { ...request, repo: incompatible.repo, base: incompatible.base };
-  const strict = localEnvironment(client, { dataDir, driver: "jj" });
-  await expect(strict.prepare(bad)).rejects.toThrow("jj requires a bare SHA-1 mirror with file-based refs");
-  const jj = await environment.prepare(good);
-  expect(jj.driver).toBe("jj");
-  const worktree = await environment.prepare(bad);
-  expect(worktree.driver).toBe("worktree");
-  expect(readFileSync(join(worktree.path, "a.txt"), "utf8")).toBe("base\n");
-});
+    const request = { execution: EXECUTION, baseRef, branch: BRANCH };
+    const good = { ...request, repo: compatible.repo, base: compatible.base };
+    const bad = { ...request, repo: incompatible.repo, base: incompatible.base };
+    const strict = localEnvironment(client, { dataDir, driver: "jj" });
+    await expect(strict.prepare(bad)).rejects.toThrow("jj requires a bare SHA-1 mirror with file-based refs");
+    const jj = await environment.prepare(good);
+    expect(jj.driver).toBe("jj");
+    const worktree = await environment.prepare(bad);
+    expect(worktree.driver).toBe("worktree");
+    expect(readFileSync(join(worktree.path, "a.txt"), "utf8")).toBe("base\n");
+  },
+  REPOSITORY_TIMEOUT_MS,
+);
 
 test("invalid workspace metadata cannot direct cleanup to an unrelated directory", async () => {
   const remote = await startRemote();
@@ -202,57 +213,65 @@ test.each(DRIVERS)(
     await environment.destroy(EXECUTION);
     expect(existsSync(path)).toBe(false);
   },
-  15_000,
+  REPOSITORY_TIMEOUT_MS,
 );
 
-test.each(["jj", "worktree"] as const)("what a publishing agent has spoiled is seen, and undone (%s)", async (driver) => {
-  const remote = await startRemote();
-  const { environment, prepare } = await startMachine(remote, driver);
-  const { path } = await prepare();
-  writeFileSync(join(path, "work.txt"), "work\n");
-  rmSync(join(path, "old.txt"));
-  const { ref } = await environment.snapshot(EXECUTION);
-  rmSync(join(path, "work.txt"));
-  writeFileSync(join(path, "old.txt"), "old\n");
-  writeFileSync(join(path, "x.txt"), "x");
-  commit(driver, path, "Wrong");
-  writeFileSync(join(path, "left.txt"), "x");
-  const spoiled = await environment.inspect(EXECUTION, ref);
-  expect(spoiled).toMatchObject({ deletedSinceSnapshot: ["work.txt"], deletedFromBase: [], head: { message: "Wrong" } });
-  expect([...spoiled.uncommittedPaths, ...spoiled.untrackedPaths]).toEqual(["left.txt"]);
+test.each(["jj", "worktree"] as const)(
+  "what a publishing agent has spoiled is seen, and undone (%s)",
+  async (driver) => {
+    const remote = await startRemote();
+    const { environment, prepare } = await startMachine(remote, driver);
+    const { path } = await prepare();
+    writeFileSync(join(path, "work.txt"), "work\n");
+    rmSync(join(path, "old.txt"));
+    const { ref } = await environment.snapshot(EXECUTION);
+    rmSync(join(path, "work.txt"));
+    writeFileSync(join(path, "old.txt"), "old\n");
+    writeFileSync(join(path, "x.txt"), "x");
+    commit(driver, path, "Wrong");
+    writeFileSync(join(path, "left.txt"), "x");
+    const spoiled = await environment.inspect(EXECUTION, ref);
+    expect(spoiled).toMatchObject({ deletedSinceSnapshot: ["work.txt"], deletedFromBase: [], head: { message: "Wrong" } });
+    expect([...spoiled.uncommittedPaths, ...spoiled.untrackedPaths]).toEqual(["left.txt"]);
 
-  await environment.reset(EXECUTION, ref);
-  expect(readFileSync(join(path, "work.txt"), "utf8")).toBe("work\n");
-  expect(["old.txt", "left.txt", "x.txt"].map((file) => existsSync(join(path, file)))).toEqual([false, false, false]);
-  expect(await environment.facts(EXECUTION)).toMatchObject({ branchTip: remote.base, head: { commit: remote.base } });
-});
+    await environment.reset(EXECUTION, ref);
+    expect(readFileSync(join(path, "work.txt"), "utf8")).toBe("work\n");
+    expect(["old.txt", "left.txt", "x.txt"].map((file) => existsSync(join(path, file)))).toEqual([false, false, false]);
+    expect(await environment.facts(EXECUTION)).toMatchObject({ branchTip: remote.base, head: { commit: remote.base } });
+  },
+  REPOSITORY_TIMEOUT_MS,
+);
 
-test("concurrent jj reset and facts preserve work on both branches of one mirror", async () => {
-  const remote = await startRemote();
-  const { environment, prepare } = await startMachine(remote, "jj");
-  const { path, repoPath } = await prepare();
-  const second = executionId("01950000-0000-7000-8000-000000000002");
-  const branch = branchName("second");
-  const other = await environment.prepare({ execution: second, repo: remote.repo, base: remote.base, baseRef: gitRef("main"), branch });
+test(
+  "concurrent jj reset and facts preserve work on both branches of one mirror",
+  async () => {
+    const remote = await startRemote();
+    const { environment, prepare } = await startMachine(remote, "jj");
+    const { path, repoPath } = await prepare();
+    const second = executionId("01950000-0000-7000-8000-000000000002");
+    const branch = branchName("second");
+    const other = await environment.prepare({ execution: second, repo: remote.repo, base: remote.base, baseRef: gitRef("main"), branch });
 
-  writeFileSync(join(path, "saved.txt"), "saved\n");
-  const { ref } = await environment.snapshot(EXECUTION);
-  writeFileSync(join(path, "spoiled.txt"), "spoiled\n");
-  commit("jj", path, "Spoiled");
+    writeFileSync(join(path, "saved.txt"), "saved\n");
+    const { ref } = await environment.snapshot(EXECUTION);
+    writeFileSync(join(path, "spoiled.txt"), "spoiled\n");
+    commit("jj", path, "Spoiled");
 
-  writeFileSync(join(other.path, "second.txt"), "second\n");
-  command(other.path, "jj", "commit", "--message=Second");
-  const head = commitId(command(other.path, "jj", "log", "--no-graph", "-r", "@-", "-T", "commit_id"));
-  command(`${other.path}.jj`, "jj", "bookmark", "set", branch, "-r", head);
-  expect(command(repoPath, "git", "rev-parse", branch)).toBe(remote.base);
+    writeFileSync(join(other.path, "second.txt"), "second\n");
+    command(other.path, "jj", "commit", "--message=Second");
+    const head = commitId(command(other.path, "jj", "log", "--no-graph", "-r", "@-", "-T", "commit_id"));
+    command(workspaceHub(other.path), "jj", "bookmark", "set", branch, "-r", head);
+    expect(command(repoPath, "git", "rev-parse", branch)).toBe(remote.base);
 
-  const [, facts] = await Promise.all([environment.reset(EXECUTION, ref), environment.facts(second)]);
-  expect(facts).toMatchObject({ ...CLEAN, branchTip: head, head: { commit: head, message: "Second", isDescendantOfBase: true } });
-  expect(command(repoPath, "git", "rev-parse", BRANCH)).toBe(remote.base);
-  expect(readFileSync(join(path, "saved.txt"), "utf8")).toBe("saved\n");
-  expect(existsSync(join(path, "spoiled.txt"))).toBe(false);
-  expect(command(repoPath, "git", "show", `${branch}:second.txt`)).toBe("second");
-});
+    const [, facts] = await Promise.all([environment.reset(EXECUTION, ref), environment.facts(second)]);
+    expect(facts).toMatchObject({ ...CLEAN, branchTip: head, head: { commit: head, message: "Second", isDescendantOfBase: true } });
+    expect(command(repoPath, "git", "rev-parse", BRANCH)).toBe(remote.base);
+    expect(readFileSync(join(path, "saved.txt"), "utf8")).toBe("saved\n");
+    expect(existsSync(join(path, "spoiled.txt"))).toBe(false);
+    expect(command(repoPath, "git", "show", `${branch}:second.txt`)).toBe("second");
+  },
+  REPOSITORY_TIMEOUT_MS,
+);
 
 test.each(["jj", "worktree"] as const)(
   "a competing push is refused, fetched and merged (%s)",
@@ -302,62 +321,98 @@ test.each(["jj", "worktree"] as const)(
     expect(remote.show("a.txt").stdout.toString()).toBe("both\n");
     expect(remote.show("gone.txt").exitCode).toBe(128);
   },
-  15_000,
+  REPOSITORY_TIMEOUT_MS,
 );
 
-test.each(["jj", "worktree"] as const)("a workspace whose creation was interrupted is made again (%s)", async (driver) => {
-  const remote = await startRemote();
-  const { prepare } = await startMachine(remote, driver);
-  const { path, repoPath } = await prepare();
-  // Git keeps the worktree that it was making locked.
-  if (driver === "worktree") command(repoPath, "git", "worktree", "lock", path);
-  writeFileSync(join(path, "partial"), "x");
-  await prepare();
-  expect([existsSync(join(path, "partial")), readFileSync(join(path, "a.txt"), "utf8")]).toEqual([false, "base\n"]);
-});
+test.each(["jj", "worktree"] as const)(
+  "a workspace whose creation was interrupted is made again (%s)",
+  async (driver) => {
+    const remote = await startRemote();
+    const { prepare } = await startMachine(remote, driver);
+    const { path, repoPath } = await prepare();
+    // Git keeps the worktree that it was making locked.
+    if (driver === "worktree") command(repoPath, "git", "worktree", "lock", path);
+    writeFileSync(join(path, "partial"), "x");
+    await prepare();
+    expect([existsSync(join(path, "partial")), readFileSync(join(path, "a.txt"), "utf8")]).toEqual([false, "base\n"]);
+  },
+  REPOSITORY_TIMEOUT_MS,
+);
 
 test("a push that is stopped does not reach the branch, and leaves no process", async () => {
   const remote = await startRemote();
   const { repo, base } = remote;
   const { repository } = await startMachine(remote, "worktree");
-  const [held, ended] = [Promise.withResolvers<null>(), Promise.withResolvers<null>()];
+  const held = Promise.withResolvers<number>();
+  let reported = "";
   const server = Bun.listen({
     hostname: "127.0.0.1",
     port: 0,
-    socket: { open: () => held.resolve(null), data: () => {}, close: () => ended.resolve(null) },
+    socket: {
+      data: (_socket, bytes) => {
+        reported += bytes.toString();
+      },
+      end: () => held.resolve(Number(reported)),
+    },
   });
   undo.push(() => server.stop(true));
-  const hold = `await Bun.connect({ hostname: "127.0.0.1", port: ${server.port}, socket: { data() {} } })`;
-  writeFileSync(join(remote.origin, "hooks/pre-receive"), `#!/bin/sh\nexec '${process.execPath}' -e '${hold}'\n`, { mode: 0o755 });
+  const hold = `
+    require("node:fs").watch(".", () => {});
+    require("node:net").connect(${server.port}, "127.0.0.1").end(String(process.pid));
+  `;
+  const bun = process.execPath.replaceAll("\\", "/");
+  writeFileSync(join(remote.origin, "hooks/pre-receive"), `#!/bin/sh\nexec '${bun}' -e '${hold}'\n`, { mode: 0o755 });
   const lost = new AbortController();
   const push = repository.push({ repo, branch: BRANCH, commit: base, work: null }, lost.signal);
-  await held.promise;
-  lost.abort(new Error("the lease ran out"));
-  await expect(push).rejects.toThrow("the lease ran out");
-  await ended.promise;
-  expect(remote.tip()).toBe("");
-});
+  try {
+    const pid = await Promise.race([
+      held.promise,
+      push.then((result) => {
+        throw new Error(`the push returned ${result} before the hook started`);
+      }),
+    ]);
+    expect(isRunning(pid)).toBe(true);
+    lost.abort(new Error("the lease ran out"));
+    await expect(push).rejects.toThrow("the lease ran out");
+    expect(isRunning(pid)).toBe(false);
+    expect(remote.tip()).toBe("");
+  } finally {
+    lost.abort();
+    await Promise.allSettled([push]);
+  }
+}, 10_000);
 
-test("a revision is a branch, a tag or a commit, and no expression", async () => {
-  const remote = await startRemote();
-  const { repo, base } = remote;
-  const { repository } = await startMachine(remote, "worktree");
-  const resolve = (ref: string) => repository.resolve(repo, gitRef(ref), NEVER);
-  expect(await resolve("main")).toEqual({ commit: base, isBranch: true, defaultBranch: branchName("main") });
-  expect(await resolve(base)).toMatchObject({ commit: base, isBranch: false });
-  command(remote.origin, "git", "tag", "v1", base);
-  remote.publish("main", { later: "moved" });
-  expect(await resolve("v1")).toMatchObject({ commit: base, isBranch: false });
-  for (const name of ["main~1", "main~0", "nowhere", "HEAD", "--all", "main@{0}"]) expect((await resolve(name)).commit, name).toBeNull();
-  const nowhere = commitId("b".repeat(40));
-  expect([await repository.obtain(repo, base, NEVER), await repository.obtain(repo, nowhere, NEVER)]).toEqual([true, false]);
-}, 15_000);
+test(
+  "a revision is a branch, a tag or a commit, and no expression",
+  async () => {
+    const remote = await startRemote();
+    const { repo, base } = remote;
+    const { repository } = await startMachine(remote, "worktree");
+    const resolve = (ref: string) => repository.resolve(repo, gitRef(ref), NEVER);
+    expect(await resolve("main")).toEqual({ commit: base, isBranch: true, defaultBranch: branchName("main") });
+    expect(await resolve(base)).toMatchObject({ commit: base, isBranch: false });
+    command(remote.origin, "git", "tag", "v1", base);
+    remote.publish("main", { later: "moved" });
+    expect(await resolve("v1")).toMatchObject({ commit: base, isBranch: false });
+    for (const name of ["main~1", "main~0", "nowhere", "HEAD", "--all", "main@{0}"]) expect((await resolve(name)).commit, name).toBeNull();
+    const nowhere = commitId("b".repeat(40));
+    expect([await repository.obtain(repo, base, NEVER), await repository.obtain(repo, nowhere, NEVER)]).toEqual([true, false]);
+  },
+  REPOSITORY_TIMEOUT_MS,
+);
 
 /** A machine whose agent is this program, and a run of it that has said its first word. */
 async function startAgent(program: string, prompt = "Do it") {
   const remote = await startRemote();
-  const agent = join(remote.dir, "agent");
-  writeFileSync(agent, `#!${process.execPath}\n${program}\n`, { mode: 0o755 });
+  const windows = process.platform === "win32";
+  const agent = join(remote.dir, windows ? "agent.cmd" : "agent");
+  if (windows) {
+    const script = join(remote.dir, "agent.js");
+    writeFileSync(script, program);
+    writeFileSync(agent, `@"${process.execPath}" "${script}"\r\n`);
+  } else {
+    writeFileSync(agent, `#!${process.execPath}\n${program}\n`, { mode: 0o755 });
+  }
   const { client, settings, environment, prepare } = await startMachine(remote, "worktree", "machine", agent);
   const { path } = await prepare();
   const request: JobRun = { role: "job", execution: EXECUTION, agent: "claude", prompt };
@@ -692,7 +747,7 @@ test.each(["worktree", "jj"] as const)(
     });
     expect(facts.head?.commit ?? null).toBe(facts.branchTip);
   },
-  8000,
+  REPOSITORY_TIMEOUT_MS,
 );
 
 test("SDK Claude child reports invalid thinking effort without opening a model session", async () => {
@@ -716,110 +771,114 @@ test("SDK Claude child reports invalid thinking effort without opening a model s
   ]);
 });
 
-test("SDK Claude child streams a real SDK turn and makes its transcript portable", async () => {
-  const remote = await startRemote();
-  const model = "claude-sonnet-4-6";
-  const prompts: string[] = [];
-  const server = Bun.serve({
-    port: 0,
-    hostname: "127.0.0.1",
-    async fetch(request) {
-      const path = new URL(request.url).pathname;
-      if (path.endsWith("/count_tokens")) return Response.json({ input_tokens: 4 });
-      if (!path.endsWith("/messages")) return Response.json({});
-      prompts.push(await request.text());
-      const text = "Claude via loopback";
-      const usage = { input_tokens: 4, output_tokens: 0 };
-      const frames = [
-        {
-          type: "message_start",
-          message: {
-            type: "message",
-            id: "msg_local",
-            role: "assistant",
-            model,
-            content: [],
-            stop_reason: null,
-            stop_sequence: null,
-            usage,
+test(
+  "SDK Claude child streams a real SDK turn and makes its transcript portable",
+  async () => {
+    const remote = await startRemote();
+    const model = "claude-sonnet-4-6";
+    const prompts: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path.endsWith("/count_tokens")) return Response.json({ input_tokens: 4 });
+        if (!path.endsWith("/messages")) return Response.json({});
+        prompts.push(await request.text());
+        const text = "Claude via loopback";
+        const usage = { input_tokens: 4, output_tokens: 0 };
+        const frames = [
+          {
+            type: "message_start",
+            message: {
+              type: "message",
+              id: "msg_local",
+              role: "assistant",
+              model,
+              content: [],
+              stop_reason: null,
+              stop_sequence: null,
+              usage,
+            },
           },
-        },
-        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
-        { type: "content_block_stop", index: 0 },
-        { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } },
-        { type: "message_stop" },
-      ];
-      return new Response(frames.map((frame) => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(""), {
-        headers: { "content-type": "text/event-stream" },
-      });
-    },
-  });
-  const isolated = {
-    HOME: join(remote.dir, "claude-home"),
-    CLAUDE_CONFIG_DIR: join(remote.dir, "claude-home", ".claude"),
-    ANTHROPIC_BASE_URL: server.url.origin,
-    ANTHROPIC_AUTH_TOKEN: "local-only",
-    ANTHROPIC_API_KEY: "",
-    CLAUDE_CODE_OAUTH_TOKEN: "",
-  };
-  const previous = Object.keys(isolated).map((name) => [name, process.env[name]] as const);
-  undo.push(() => {
-    server.stop(true);
-    for (const [name, value] of previous) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
-  });
-  mkdirSync(isolated.CLAUDE_CONFIG_DIR, { recursive: true });
-  Object.assign(process.env, isolated);
-  const from = await startMachine(remote, "worktree", "claude-source", null);
-  const to = await startMachine(remote, "worktree", "claude-target", null);
-  await from.prepare();
-  await to.prepare();
-  const job: JobRun = {
-    execution: EXECUTION,
-    role: "job",
-    agent: "claude",
-    prompt: "remember-me-for-claude",
-    model,
-    thinkingEffort: "low",
-  };
-  const ref = await from.environment.reserve(job);
-  undo.push(() => from.environment.stop(ref));
-  const events = await Array.fromAsync(from.environment.begin(ref));
-  expect(events.at(-1)).toEqual({ type: "result", outcome: "completed", summary: "Claude via loopback" });
-  const started = events.find((event) => event.type === "status" && event.status === "session_started");
-  if (started?.status !== "session_started") throw new Error("Claude did not publish a session id");
-  await from.environment.stop(ref);
-  const saved = await from.environment.transcript(EXECUTION, started.session_id);
-  const binaryPath = `${started.session_id}/tool-results/call 1.bin`;
-  const binaryBytes = Uint8Array.of(0, 1, 0xff, 0xfe, 0xc3, 13, 10, 13, 10, 0x80);
-  await to.environment.restoreSession(
-    EXECUTION,
-    (async function* () {
-      for (const { path, content } of saved) yield { path, parts: content.open() };
-      yield {
-        path: binaryPath,
-        parts: (async function* () {
-          yield binaryBytes;
-        })(),
-      };
-    })(),
-  );
-  const resume = await to.environment.reserve({ ...job, session: started.session_id, steer: "resume-claude-from-checkpoint" });
-  undo.push(() => to.environment.stop(resume));
-  const resumed = await Array.fromAsync(to.environment.begin(resume));
-  expect(resumed.at(-1)).toEqual({ type: "result", outcome: "completed", summary: "Claude via loopback" });
-  const carried = prompts.find((body) => body.includes("resume-claude-from-checkpoint"));
-  expect(carried).toContain("remember-me-for-claude");
-  expect(carried).toContain("Claude via loopback");
-  const continued = await to.environment.transcript(EXECUTION, started.session_id);
-  const preserved = continued.find((entry) => entry.path === binaryPath);
-  expect(preserved).toBeDefined();
-  const actualBytes = preserved ? Buffer.concat(await Array.fromAsync(preserved.content.open())) : Buffer.alloc(0);
-  expect(actualBytes.toString("hex")).toBe(Buffer.from(binaryBytes).toString("hex"));
-}, 8000);
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } },
+          { type: "message_stop" },
+        ];
+        return new Response(frames.map((frame) => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(""), {
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    const isolated = {
+      HOME: join(remote.dir, "claude-home"),
+      CLAUDE_CONFIG_DIR: join(remote.dir, "claude-home", ".claude"),
+      ANTHROPIC_BASE_URL: server.url.origin,
+      ANTHROPIC_AUTH_TOKEN: "local-only",
+      ANTHROPIC_API_KEY: "",
+      CLAUDE_CODE_OAUTH_TOKEN: "",
+    };
+    const previous = Object.keys(isolated).map((name) => [name, process.env[name]] as const);
+    undo.push(() => {
+      server.stop(true);
+      for (const [name, value] of previous) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    });
+    mkdirSync(isolated.CLAUDE_CONFIG_DIR, { recursive: true });
+    Object.assign(process.env, isolated);
+    const from = await startMachine(remote, "worktree", "claude-source", null);
+    const to = await startMachine(remote, "worktree", "claude-target", null);
+    await from.prepare();
+    await to.prepare();
+    const job: JobRun = {
+      execution: EXECUTION,
+      role: "job",
+      agent: "claude",
+      prompt: "remember-me-for-claude",
+      model,
+      thinkingEffort: "low",
+    };
+    const ref = await from.environment.reserve(job);
+    undo.push(() => from.environment.stop(ref));
+    const events = await Array.fromAsync(from.environment.begin(ref));
+    expect(events.at(-1)).toEqual({ type: "result", outcome: "completed", summary: "Claude via loopback" });
+    const started = events.find((event) => event.type === "status" && event.status === "session_started");
+    if (started?.status !== "session_started") throw new Error("Claude did not publish a session id");
+    await from.environment.stop(ref);
+    const saved = await from.environment.transcript(EXECUTION, started.session_id);
+    const binaryPath = `${started.session_id}/tool-results/call 1.bin`;
+    const binaryBytes = Uint8Array.of(0, 1, 0xff, 0xfe, 0xc3, 13, 10, 13, 10, 0x80);
+    await to.environment.restoreSession(
+      EXECUTION,
+      (async function* () {
+        for (const { path, content } of saved) yield { path, parts: content.open() };
+        yield {
+          path: binaryPath,
+          parts: (async function* () {
+            yield binaryBytes;
+          })(),
+        };
+      })(),
+    );
+    const resume = await to.environment.reserve({ ...job, session: started.session_id, steer: "resume-claude-from-checkpoint" });
+    undo.push(() => to.environment.stop(resume));
+    const resumed = await Array.fromAsync(to.environment.begin(resume));
+    expect(resumed.at(-1)).toEqual({ type: "result", outcome: "completed", summary: "Claude via loopback" });
+    const carried = prompts.find((body) => body.includes("resume-claude-from-checkpoint"));
+    expect(carried).toContain("remember-me-for-claude");
+    expect(carried).toContain("Claude via loopback");
+    const continued = await to.environment.transcript(EXECUTION, started.session_id);
+    const preserved = continued.find((entry) => entry.path === binaryPath);
+    expect(preserved).toBeDefined();
+    const actualBytes = preserved ? Buffer.concat(await Array.fromAsync(preserved.content.open())) : Buffer.alloc(0);
+    expect(actualBytes.toString("hex")).toBe(Buffer.from(binaryBytes).toString("hex"));
+  },
+  REPOSITORY_TIMEOUT_MS,
+);
 
 test("abort lets a cooperating agent finish before stop", async () => {
   const { environment, ref, events, said } = await startAgent(
