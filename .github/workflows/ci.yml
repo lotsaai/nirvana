@@ -14,9 +14,19 @@ permissions:
 
 jobs:
   ci:
-    name: ci
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ci
+            runner: ubuntu-latest
+            timeout: 120
+          - name: ci (macOS)
+            runner: macos-latest
+            timeout: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,7 +43,19 @@ jobs:
           git config --global user.name "nirvana-ci"
           git config --global user.email "ci@nirvana.invalid"
 
+      - name: Install GNU tar for archive tests
+        if: runner.os == 'macOS'
+        run: brew install gnu-tar
+
       - run: bun install --frozen-lockfile
+
       - run: mise run verify
+        if: runner.os == 'Linux'
         env:
           NIRVANA_TLC_TIMEOUT_SECONDS: "900"
+
+      - name: Check and test on macOS
+        if: runner.os == 'macOS'
+        run: |
+          mise run check
+          mise run test
