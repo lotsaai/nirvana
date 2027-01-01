@@ -22,7 +22,7 @@ const marker = "NIRVANA_LAUNCH_ID";
 const launchId = process.platform === "darwin" ? crypto.randomUUID() : undefined;
 if (launchId) env[marker] = launchId;
 let runner: Bun.Subprocess | null = null;
-let parentGone = false;
+let stopping = false;
 
 // Nothing is started before this process is on record, and is told so.
 process.once("message", async () => {
@@ -35,13 +35,15 @@ process.once("message", async () => {
     }
   }
   // Bun's macOS tracker can miss an orphan if its intermediate parent exits before the tracker sees it.
-  if (parentGone && launchId) await stopMarked(marker, launchId);
+  if (stopping && launchId) await stopMarked(marker, launchId);
   process.exit(runner.exitCode ?? 1);
 });
-process.on("SIGTERM", () => (runner ? runner.kill("SIGTERM") : process.exit(1)));
-// Who has launched this has gone.
-process.on("disconnect", () => {
-  parentGone = true;
-  if (runner) runner.kill("SIGHUP");
-  else process.exit(1);
-});
+
+function stop(signal: "SIGTERM" | "SIGHUP"): void {
+  if (!runner) process.exit(1);
+  stopping = true;
+  runner.kill(signal);
+}
+
+process.on("SIGTERM", () => stop("SIGTERM"));
+process.on("disconnect", () => stop("SIGHUP"));

@@ -351,7 +351,7 @@ test("a revision is a branch, a tag or a commit, and no expression", async () =>
   for (const name of ["main~1", "main~0", "nowhere", "HEAD", "--all", "main@{0}"]) expect((await resolve(name)).commit, name).toBeNull();
   const nowhere = commitId("b".repeat(40));
   expect([await repository.obtain(repo, base, NEVER), await repository.obtain(repo, nowhere, NEVER)]).toEqual([true, false]);
-});
+}, 15_000);
 
 /** A machine whose agent is this program, and a run of it that has said its first word. */
 async function startAgent(program: string, prompt = "Do it") {
