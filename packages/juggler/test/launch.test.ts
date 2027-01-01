@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { isRunning, LAUNCH_OPTIONS, launch, release, waitForExit } from "../src/index.ts";
 
 const { PATH } = process.env;
@@ -106,9 +106,8 @@ test("a program gets its arguments, folder, input and environment as they are", 
 });
 
 test("only the program writes to its error output", async () => {
-  const child = start(await scratch(), [process.execPath, "-e", "console.error('refused'); process.exit(3)"], {
-    PATH: dirname(process.execPath),
-  });
+  const cwd = await scratch();
+  const child = start(cwd, [process.execPath, "-e", "console.error('refused'); process.exit(3)"], { PATH, HOME: cwd });
   expect(await new Response(child.stderr).text()).toBe("refused\n");
   expect(await child.exited).toBe(3);
 });

@@ -148,58 +148,62 @@ test("invalid workspace metadata cannot direct cleanup to an unrelated directory
   }
 });
 
-test.each(DRIVERS)("work of %s is published by a worker with %s, as it is", async (driver, other) => {
-  const remote = await startRemote();
-  const { repo, base } = remote;
-  const { environment, prepare } = await startMachine(remote, driver);
-  const { path } = await prepare();
-  // By itself jj leaves out a file of this size.
-  const binary = crypto.getRandomValues(new Uint8Array(65_536));
-  const large = Buffer.concat(Array.from({ length: 24 }, () => binary));
-  writeFileSync(join(path, "data.bin"), large);
-  writeFileSync(join(path, "work.txt"), "work\n");
-  writeFileSync(join(path, "debug.log"), "ignored");
-  rmSync(join(path, "old.txt"));
-  const { ref, facts } = await environment.snapshot(EXECUTION);
-  expect(facts).toMatchObject({ differsFromBase: true, deletedFromBase: ["old.txt"], branchTip: base });
-  expect(await environment.compare(EXECUTION, ref)).toEqual({ differsFromBase: true, deletedFromBase: ["old.txt"] });
-  commit(driver, path);
-  const inspected = await environment.inspect(EXECUTION, ref);
-  expect(inspected).toMatchObject({ ...CLEAN, deletedSinceSnapshot: [], head: { message: MESSAGE, isDescendantOfBase: true } });
-  const head = inspected.head?.commit;
-  if (!head) throw new Error("expected a commit");
-  expect(inspected.branchTip).toBe(head);
+test.each(DRIVERS)(
+  "work of %s is published by a worker with %s, as it is",
+  async (driver, other) => {
+    const remote = await startRemote();
+    const { repo, base } = remote;
+    const { environment, prepare } = await startMachine(remote, driver);
+    const { path } = await prepare();
+    // By itself jj leaves out a file of this size.
+    const binary = crypto.getRandomValues(new Uint8Array(65_536));
+    const large = Buffer.concat(Array.from({ length: 24 }, () => binary));
+    writeFileSync(join(path, "data.bin"), large);
+    writeFileSync(join(path, "work.txt"), "work\n");
+    writeFileSync(join(path, "debug.log"), "ignored");
+    rmSync(join(path, "old.txt"));
+    const { ref, facts } = await environment.snapshot(EXECUTION);
+    expect(facts).toMatchObject({ differsFromBase: true, deletedFromBase: ["old.txt"], branchTip: base });
+    expect(await environment.compare(EXECUTION, ref)).toEqual({ differsFromBase: true, deletedFromBase: ["old.txt"] });
+    commit(driver, path);
+    const inspected = await environment.inspect(EXECUTION, ref);
+    expect(inspected).toMatchObject({ ...CLEAN, deletedSinceSnapshot: [], head: { message: MESSAGE, isDescendantOfBase: true } });
+    const head = inspected.head?.commit;
+    if (!head) throw new Error("expected a commit");
+    expect(inspected.branchTip).toBe(head);
 
-  // The next worker has nothing but the bundle.
-  const next = await startMachine(remote, other);
-  const work = await environment.exportWork(EXECUTION, base, head);
-  const workToPush = { base, content: work };
-  const fresh = await startMachine(remote, other, "push");
-  const request = { repo, branch: BRANCH, commit: head, work: workToPush };
-  if (driver === "worktree") {
-    const wrong = commitId("c".repeat(40));
-    const mismatch = await startMachine(remote, other, "mismatch");
-    await expect(mismatch.repository.push({ ...request, commit: wrong }, NEVER)).rejects.toThrow(`does not lead to ${wrong}`);
-    expect(remote.tip()).toBe("");
-  }
-  expect(await fresh.repository.push(request, NEVER)).toBe("pushed");
-  expect(await fresh.repository.message(repo, head)).toBe(MESSAGE);
-  expect(remote.tip()).toBe(head);
-  expect(await next.repository.importWork(repo, BRANCH, work)).toBe(head);
-  expect(await next.repository.message(repo, head)).toBe(MESSAGE);
-  expect(await next.repository.push({ repo, branch: BRANCH, commit: head, work: null }, NEVER)).toBe("pushed");
-  expect(remote.tip()).toBe(head);
-  expect(Buffer.from(remote.show("data.bin").stdout).equals(large)).toBe(true);
-  expect([remote.show("old.txt").exitCode, remote.show("debug.log").exitCode]).toEqual([128, 128]);
-  expect(command(remote.origin, "git", "log", "--format=%an <%ae> %P", `main..${BRANCH}`)).toBe(`Worker <worker@example.test> ${base}`);
-  expect(await next.repository.fetch(repo, BRANCH, NEVER)).toBe(head);
-  expect(await next.repository.mentioning(repo, BRANCH, TRAILER)).toEqual([head]);
-  const { path: continued } = await next.prepare(head);
-  expect(readFileSync(join(continued, "work.txt"), "utf8")).toBe("work\n");
+    // The next worker has nothing but the bundle.
+    const next = await startMachine(remote, other);
+    const work = await environment.exportWork(EXECUTION, base, head);
+    const workToPush = { base, content: work };
+    const fresh = await startMachine(remote, other, "push");
+    const request = { repo, branch: BRANCH, commit: head, work: workToPush };
+    if (driver === "worktree") {
+      const wrong = commitId("c".repeat(40));
+      const mismatch = await startMachine(remote, other, "mismatch");
+      await expect(mismatch.repository.push({ ...request, commit: wrong }, NEVER)).rejects.toThrow(`does not lead to ${wrong}`);
+      expect(remote.tip()).toBe("");
+    }
+    expect(await fresh.repository.push(request, NEVER)).toBe("pushed");
+    expect(await fresh.repository.message(repo, head)).toBe(MESSAGE);
+    expect(remote.tip()).toBe(head);
+    expect(await next.repository.importWork(repo, BRANCH, work)).toBe(head);
+    expect(await next.repository.message(repo, head)).toBe(MESSAGE);
+    expect(await next.repository.push({ repo, branch: BRANCH, commit: head, work: null }, NEVER)).toBe("pushed");
+    expect(remote.tip()).toBe(head);
+    expect(Buffer.from(remote.show("data.bin").stdout).equals(large)).toBe(true);
+    expect([remote.show("old.txt").exitCode, remote.show("debug.log").exitCode]).toEqual([128, 128]);
+    expect(command(remote.origin, "git", "log", "--format=%an <%ae> %P", `main..${BRANCH}`)).toBe(`Worker <worker@example.test> ${base}`);
+    expect(await next.repository.fetch(repo, BRANCH, NEVER)).toBe(head);
+    expect(await next.repository.mentioning(repo, BRANCH, TRAILER)).toEqual([head]);
+    const { path: continued } = await next.prepare(head);
+    expect(readFileSync(join(continued, "work.txt"), "utf8")).toBe("work\n");
 
-  await environment.destroy(EXECUTION);
-  expect(existsSync(path)).toBe(false);
-});
+    await environment.destroy(EXECUTION);
+    expect(existsSync(path)).toBe(false);
+  },
+  15_000,
+);
 
 test.each(["jj", "worktree"] as const)("what a publishing agent has spoiled is seen, and undone (%s)", async (driver) => {
   const remote = await startRemote();

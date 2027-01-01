@@ -13,7 +13,11 @@ export function isMarked(pid: number, name: string, value: string): boolean {
   try {
     return readProcessCommand(pid, { environmentKeys: [name] })?.environment[name] === value;
   } catch (error) {
-    if (error instanceof ProcSafeError && (UNREADABLE.has(error.code) || HAS_ENDED.test(error.message))) return false;
+    if (error instanceof ProcSafeError) {
+      if (UNREADABLE.has(error.code) || HAS_ENDED.test(error.message)) return false;
+      // Darwin can report EINVAL when the process has no readable argument area.
+      if (process.platform === "darwin" && error.message.endsWith("(os error 22)")) return false;
+    }
     throw error;
   }
 }
