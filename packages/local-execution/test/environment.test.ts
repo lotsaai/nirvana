@@ -21,7 +21,7 @@ const BRANCH = branchName("feature");
 const TRAILER = `Nirvana-Execution: ${EXECUTION}`;
 const MESSAGE = `Add the thing\n\nWhat was done\n---\n# not a comment\n\n${TRAILER}`;
 const NEVER = new AbortController().signal;
-const REPOSITORY_TIMEOUT_MS = 20_000;
+const REPOSITORY_TIMEOUT_MS = process.platform === "win32" ? 35_000 : 20_000;
 const DRIVERS = [
   ["jj", "worktree"],
   ["worktree", "jj"],
@@ -321,7 +321,7 @@ test.each(["jj", "worktree"] as const)(
     expect(remote.show("a.txt").stdout.toString()).toBe("both\n");
     expect(remote.show("gone.txt").exitCode).toBe(128);
   },
-  REPOSITORY_TIMEOUT_MS,
+  30_000,
 );
 
 test.each(["jj", "worktree"] as const)(
@@ -547,13 +547,19 @@ const stray = Bun.spawn([process.execPath, "-e", "process.stdin.resume()"], { st
 stray.unref();
 say(process.pid + " " + stray.pid);
 process.stdin.resume();`;
-  const { settings, ref, said } = await startAgent(program);
+  const { settings, ref, said, events } = await startAgent(program);
   const pids = said.split(" ").map(Number);
-  expect(pids.map(isAlive)).toEqual([true, true]);
+  expect(pids.every(isRunning)).toBe(true);
   // It has only what is on the disk.
   using recovered = openDatabase(settings.dataDir);
+  const db = drizzle(recovered);
+  const run = localRunRef(ref);
+  const identity = recordedProcess(db, settings.dataDir, run);
+  if (!identity) throw new Error("the agent has no recorded process");
   await localEnvironment(recovered, settings).stop(ref);
-  expect(pids.map(isAlive)).toEqual([false, false]);
+  expect([identity.pid, ...pids].filter(isRunning)).toEqual([]);
+  expect(recordedProcess(db, settings.dataDir, run)).toBeNull();
+  expect((await events.next()).done).toBe(true);
 });
 
 test("a program that there is not is refused before a run has a name", async () => {
@@ -701,7 +707,7 @@ test("SDK child preserves Pi questions and replies across a hung run and another
   const second = await Array.fromAsync(target.environment.begin(retry));
   expect(second.at(-1)).toEqual({ type: "result", outcome: "completed", summary: "continued" });
   expect(apiRequests.at(-1)?.match(/owner-answer-receipt/gu)).toHaveLength(1);
-}, 8000);
+}, 30_000);
 
 test.each(["worktree", "jj"] as const)(
   "SDK publisher only reads or commits on %s and adds the held work's trailer",

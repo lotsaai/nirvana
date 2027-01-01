@@ -1,6 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { run, runChecked, safeEnv } from "./exec.ts";
+import { interruptible, run, runChecked, safeEnv } from "./exec.ts";
 import type { Workspace } from "./types.ts";
 
 /**
@@ -50,16 +51,68 @@ const nul = (s: string) => s.split("\0").filter(Boolean);
  */
 export async function restoreWork(ws: Workspace, tree: string): Promise<void> {
   const env = safeEnv({ GIT_TERMINAL_PROMPT: "0" });
+  const git = (...args: string[]) => runChecked(["git", ...args], ws.path, env);
   if (ws.driver === "jj") {
-    const jj = (...args: string[]) => runChecked([...JJ, ...args], ws.path, env);
+    const jj = (...args: string[]) =>
+      runChecked([...JJ, "--config=working-copy.eol-conversion=none", "--config=snapshot.max-new-file-size=0", ...args], ws.path, env);
+    // Keep Git's checkout path checks without writing files through its attribute filters.
+    const treeId = (await git("rev-parse", "--verify", "--end-of-options", `${tree}^{tree}`)).trim();
+    await git("read-tree", "--dry-run", "--reset", "-u", treeId);
+    const snapshot = (
+      await git(
+        "-c",
+        "user.name=Nirvana",
+        "-c",
+        "user.email=nirvana@localhost",
+        "commit-tree",
+        treeId,
+        "-p",
+        ws.baseSha,
+        "--no-gpg-sign",
+        "-m",
+        "Restore workspace tree",
+      )
+    ).trim();
     await jj("new", `commit_id(${ws.baseSha})`);
+    // jj leaves ignored paths alone, but an ignored entry must not block a path present in the snapshot.
+    const added = nul(
+      await git("diff-tree", "-r", "--no-commit-id", "--name-only", "--no-renames", "--diff-filter=A", "-z", ws.baseSha, treeId),
+    );
+    const dirs = new Set<string>();
+    const blocking = new Set<string>();
+    for (const path of added) {
+      let prefix = "";
+      for (const part of path.split("/")) {
+        prefix = prefix ? `${prefix}/${part}` : part;
+        if (dirs.has(prefix)) continue;
+        const entry = lstatSync(join(ws.path, prefix), { throwIfNoEntry: false });
+        if (!entry) break;
+        if (prefix === path || !entry.isDirectory()) {
+          blocking.add(prefix);
+          break;
+        }
+        dirs.add(prefix);
+      }
+    }
+    const paths = [...blocking];
+    for (let i = 0; i < paths.length; i += 500) {
+      await jj("file", "track", "--include-ignored", ...paths.slice(i, i + 500).map((path) => `root:${JSON.stringify(path)}`));
+    }
+    // A unique remote name imports the revision without a local bookmark or a ref that the mirror's fetch prunes.
+    const ref = `refs/remotes/nirvana-restore-${randomUUID()}/snapshot`;
+    try {
+      await git("update-ref", ref, snapshot);
+      await jj("restore", "--from", `commit_id(${snapshot})`);
+    } finally {
+      // A canceled restore must still release its temporary ref.
+      await interruptible(new AbortController().signal, () => git("update-ref", "-d", ref));
+    }
     await jj("bookmark", "set", ws.branch, "-r", "@-", "--allow-backwards");
     await jj("git", "export");
+    return;
   }
-  const git = (...args: string[]) => runChecked(["git", ...args], ws.path, env);
   await git("add", "--all", ...WORK); // what is in the index and not in the tree is then deleted
-  // jj snapshots the bytes on disk without reversing Git's automatic line-ending conversion.
-  await git(...(ws.driver === "jj" ? ["-c", "core.autocrlf=false"] : []), "read-tree", "--reset", "-u", tree);
+  await git("read-tree", "--reset", "-u", tree);
   await git("reset", "--quiet", "--mixed", ws.baseSha);
 }
 

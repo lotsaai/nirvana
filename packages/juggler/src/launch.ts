@@ -24,9 +24,16 @@ export function release(child: Bun.Subprocess): void {
   if (child.exitCode === null && child.signalCode === null) child.send("start");
 }
 
+/** Requests a stop from the guard. Wait on the child's exit before reusing anything the command was using. */
+export function requestStop(child: Bun.Subprocess): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === "win32") child.disconnect();
+  else child.kill("SIGTERM");
+}
+
 /**
  * The command that runs a program so that nothing it has started outlives it, a stop, or this process. All of that has
- * ended when the command has. Stop it with SIGTERM so the guard can end its runner.
+ * ended when the command has. Use requestStop() so the guard can end its runner.
  */
 export function launch({ grace = 2000, ...launched }: Omit<Launch, "grace"> & Partial<Pick<Launch, "grace">>): string[] {
   const told: Launch = { ...launched, grace };

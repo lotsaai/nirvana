@@ -22,8 +22,12 @@ async function stay(env: Readonly<Record<string, string>> = {}, code = STAY, ...
 
 const isRunning = ({ exitCode, signalCode }: Bun.Subprocess): boolean => exitCode === null && signalCode === null;
 
-test("a recorded process is stopped, and one that has its id now is not", async () => {
-  const child = await stay();
+test("a recorded launch is stopped, and one that has its id now is not", async () => {
+  const command = launch({ command: [process.execPath, "-e", STAY], cwd: process.cwd(), path: PATH });
+  const child = Bun.spawn(command, { ...LAUNCH_OPTIONS, env: { PATH }, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  started.push(child);
+  release(child);
+  expect(new TextDecoder().decode((await child.stdout.getReader().read()).value)).toBe("ready\n");
   const identity = identifyLeader(child.pid);
   if (!identity) throw new Error("the process was not identified");
   const { start, startSinceBoot } = identity;
@@ -48,6 +52,12 @@ test("a program does not run before it is released, and never when its daemon le
   expect(identifyLeader(abandoned.pid)).not.toBeNull();
   abandoned.disconnect();
   expect(await new Response(abandoned.stdout).text()).toBe("");
+
+  const recorded = spawn();
+  const identity = identifyLeader(recorded.pid);
+  if (!identity) throw new Error("the process was not identified");
+  await stopIdentified(identity);
+  expect(await new Response(recorded.stdout).text()).toBe("");
 
   const released = spawn();
   release(released);

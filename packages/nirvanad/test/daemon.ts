@@ -1,19 +1,49 @@
-import { join } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+
+export async function daemonTestDirectory(prefix: string) {
+  const path = await mkdtemp(join(tmpdir(), prefix));
+  return {
+    path,
+    async [Symbol.asyncDispose]() {
+      // Windows can still report a sharing violation on persistence files immediately after shutdown.
+      const deadline = performance.now() + 2000;
+      for (;;) {
+        try {
+          await rm(path, { recursive: true, force: true });
+          return;
+        } catch (error) {
+          if (
+            process.platform !== "win32" ||
+            !(error instanceof Error && "code" in error && error.code === "EBUSY") ||
+            performance.now() >= deadline
+          ) {
+            throw error;
+          }
+          await Bun.sleep(25);
+        }
+      }
+    },
+  };
+}
 
 async function terminateWindows(pid: number) {
-  // Keep handles to the runtime and workerd before Windows tears down the launcher. Workerd can still hold the
-  // data directory after stdout closes, so wait for process exit rather than trying to remove a locked directory.
+  // Only the Bun runtime and its workerd own the persisted data. Windows can also list a console host beneath
+  // the launcher, but the console belongs to the surrounding session and need not exit with nirvanad.
+  const bun = basename(process.execPath).replaceAll("'", "''");
   const command = `
     $ErrorActionPreference = 'Stop'
-    $launcher = Get-Process -Id ${pid}
-    $processes = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId
-    $parents = @(${pid})
-    $descendants = while ($parents.Count) {
-      $parents = @($processes | Where-Object { $_.ParentProcessId -in $parents } | ForEach-Object ProcessId)
-      $parents
+    $launcher = Get-Process -Id ${pid} -ErrorAction SilentlyContinue
+    $processes = Get-CimInstance Win32_Process -Property Name,ProcessId,ParentProcessId
+    $runtime = @($processes | Where-Object { $_.ParentProcessId -eq ${pid} -and $_.Name -eq '${bun}' })
+    $workerd = $processes | Where-Object { $_.ParentProcessId -in $runtime.ProcessId -and $_.Name -eq 'workerd.exe' }
+    $ids = @($runtime.ProcessId; $workerd.ProcessId) | Where-Object { $_ }
+    $children = if ($ids) { Get-Process -Id $ids -ErrorAction SilentlyContinue }
+    if ($launcher) {
+      try { Stop-Process -InputObject $launcher -Force }
+      catch { if (!$launcher.HasExited) { throw } }
     }
-    $children = if ($descendants) { Get-Process -Id $descendants -ErrorAction SilentlyContinue }
-    Stop-Process -InputObject $launcher -Force
     if ($children) { Wait-Process -InputObject $children -Timeout 8 }
   `;
   const stopper = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command], { stderr: "pipe" });
@@ -54,6 +84,7 @@ export async function startNirvanad(dataDir: string, token: string) {
       }
       await drained;
     };
-    return { origin, stop: () => (stopped ??= stop()) };
+    const dispose = () => (stopped ??= stop());
+    return { origin, stop: dispose, [Symbol.asyncDispose]: dispose };
   }
 }

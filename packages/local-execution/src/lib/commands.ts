@@ -1,4 +1,4 @@
-import { LAUNCH_OPTIONS, launch, release } from "@nirvana/juggler";
+import { LAUNCH_OPTIONS, launch, release, requestStop } from "@nirvana/juggler";
 
 export interface CommandOptions {
   readonly cwd: string;
@@ -23,7 +23,7 @@ export async function run(command: readonly string[], { cwd, env, signal }: Comm
   const launched = launch({ command, cwd, path: env.PATH });
   const child = Bun.spawn(launched, { ...LAUNCH_OPTIONS, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   release(child);
-  const stop = () => child.kill();
+  const stop = () => requestStop(child);
   signal.addEventListener("abort", stop);
   try {
     const [stdout, stderr, code] = await Promise.all([child.stdout.bytes(), child.stderr.text(), child.exited]);

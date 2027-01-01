@@ -25,6 +25,8 @@ jobs:
             runner: ubuntu-latest
           - name: ci (macOS)
             runner: macos-latest
+          - name: ci (Windows)
+            runner: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -69,6 +71,13 @@ jobs:
           mkdir -p "$dir"
           gh release download "evaluator/$version" --repo quint-co/quint \
             --pattern "quint_evaluator-$arch-apple-darwin.tar.gz" --output - | tar -xz -C "$dir"
+
+      - name: Configure Windows test environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:ProgramFiles\Git\usr\bin"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value @("TMP=$env:RUNNER_TEMP", "TEMP=$env:RUNNER_TEMP")
 
       - run: bun install --frozen-lockfile
 

@@ -88,14 +88,20 @@ describe("driver selection", () => {
   const create = (d: ReturnType<typeof createWorkspaceDriver>, repoPath = mirror) =>
     d.create({ executionId: brand(`s${++counter}`), repoPath, baseRef: "main" });
 
-  test("jj < 0.46, git < 2.42, or jj missing fall back to the worktree driver", async () => {
-    for (const tools of [T("jj 0.45.2", "git version 2.47.3"), T("jj 0.48.0", "git version 2.41.0"), T(null, "git version 2.47.3")]) {
+  test.each([
+    ["jj < 0.46", T("jj 0.45.2", "git version 2.47.3")],
+    ["Git < 2.42", T("jj 0.48.0", "git version 2.41.0")],
+    ["jj missing", T(null, "git version 2.47.3")],
+  ] as const)(
+    "uses a worktree with %s",
+    async (_, tools) => {
       const d = createWorkspaceDriver({ root: root(), probe: async () => tools });
       const ws = await create(d);
       expect(ws.driver).toBe("worktree");
       await d.destroy(ws);
-    }
-  });
+    },
+    15_000,
+  );
 
   test("falls back when the real PATH has no jj (stub PATH through the real probe)", async () => {
     const bin = join(home.dir, `bin-${++counter}`);
@@ -119,12 +125,16 @@ describe("driver selection", () => {
     await d.destroy(ws);
   });
 
-  test.skipIf(!realSupported)("uses jj for a bare mirror with supported tools (real probe)", async () => {
-    const d = createWorkspaceDriver({ root: root() });
-    const ws = await create(d);
-    expect(ws.driver).toBe("jj");
-    await d.destroy(ws);
-  });
+  test.skipIf(!realSupported)(
+    "uses jj for a bare mirror with supported tools (real probe)",
+    async () => {
+      const d = createWorkspaceDriver({ root: root() });
+      const ws = await create(d);
+      expect(ws.driver).toBe("jj");
+      await d.destroy(ws);
+    },
+    15_000,
+  );
 
   test("falls back for a mirror that jj cannot read", async () => {
     const probe = async () => T("jj 0.48.0", "git version 2.47.3");

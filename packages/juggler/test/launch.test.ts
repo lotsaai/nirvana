@@ -3,7 +3,8 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isRunning, LAUNCH_OPTIONS, launch, release, waitForExit } from "../src/index.ts";
+import { PinnedProcess } from "@openclaw/proc-safe/windows-job";
+import { identifyLeader, isRunning, LAUNCH_OPTIONS, launch, release, requestStop, stopIdentified, waitForExit } from "../src/index.ts";
 
 const { PATH } = process.env;
 /** Leaves a process in a session of its own, and one that has also lost its parent. Writes down both when they run. */
@@ -58,11 +59,16 @@ test.each([
   const reader = child.stdout.getReader();
   const decoder = new TextDecoder();
   let text = "";
-  while (!text.includes("ready\n")) text += decoder.decode((await reader.read()).value);
+  while (!text.includes("ready\n")) {
+    const read = await reader.read();
+    if (read.done) throw new Error("the program exited before it was ready");
+    text += decoder.decode(read.value);
+  }
   const pids = await scattered(cwd);
   expect(pids.every(isRunning)).toBe(true);
-  child.kill();
+  requestStop(child);
   await child.exited;
+  if (process.platform === "win32") expect(child.exitCode).toBe(1);
   expect(pids.filter(isRunning)).toEqual([]);
   for (let read = await reader.read(); !read.done; read = await reader.read()) text += decoder.decode(read.value);
   // Windows stops the process tree without delivering a POSIX signal to the program.
@@ -70,14 +76,46 @@ test.each([
 });
 
 test("nothing is left when a running launch loses its daemon's IPC channel", async () => {
-  const child = start(await scratch(), [process.execPath, "-e", "console.log(process.pid); process.stdin.resume()"]);
+  const cwd = await scratch();
+  const child = start(cwd, [process.execPath, "-e", `${SCATTER} console.log(process.pid); process.stdin.resume()`]);
   const { value } = await child.stdout.getReader().read();
-  const pid = Number(new TextDecoder().decode(value).trim());
-  expect(isRunning(pid)).toBe(true);
+  const pids = [Number(new TextDecoder().decode(value).trim()), ...(await scattered(cwd))];
+  expect(pids.every(isRunning)).toBe(true);
   child.disconnect();
   await child.exited;
-  expect(isRunning(pid)).toBe(false);
+  if (process.platform === "win32") expect(child.exitCode).toBe(1);
+  expect(pids.filter(isRunning)).toEqual([]);
   expect(await new Response(child.stderr).text()).not.toMatch(/^error:/mu);
+});
+
+test.skipIf(process.platform !== "win32")("a recovered stop drains the job with a retained descendant handle", async () => {
+  const cwd = await scratch();
+  const guard = start(cwd, [process.execPath, "-e", `${SCATTER} console.log('ready'); process.stdin.resume()`]);
+  const { value } = await guard.stdout.getReader().read();
+  expect(new TextDecoder().decode(value).trim()).toBe("ready");
+  const identity = identifyLeader(guard.pid);
+  const pids = await scattered(cwd);
+  const [pid] = pids;
+  if (!identity || pid === undefined) throw new Error("the launch did not start");
+  using member = PinnedProcess.open(pid, { access: "lifetime-owner" });
+  expect(member?.identity.exited).toBe(false);
+  await stopIdentified(identity);
+  expect(member?.identity.exited).toBe(true);
+  expect([guard.pid, ...pids].filter(isRunning)).toEqual([]);
+});
+
+test.skipIf(process.platform !== "win32")("kill-on-close still stops the job when the guard is forcibly killed", async () => {
+  const cwd = await scratch();
+  const guard = start(cwd, [process.execPath, "-e", `${SCATTER} console.log('ready'); process.stdin.resume()`]);
+  const { value } = await guard.stdout.getReader().read();
+  expect(new TextDecoder().decode(value).trim()).toBe("ready");
+  const pids = await scattered(cwd);
+  expect(pids.every(isRunning)).toBe(true);
+  guard.kill("SIGKILL");
+  await guard.exited;
+  const deadline = AbortSignal.timeout(2000);
+  await Promise.all(pids.map((pid) => waitForExit(pid, deadline)));
+  expect(pids.filter(isRunning)).toEqual([]);
 });
 
 async function killDaemon(): Promise<number[]> {

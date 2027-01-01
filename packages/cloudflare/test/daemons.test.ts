@@ -1,15 +1,14 @@
 import { once } from "node:events";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gitRef, idempotencyKey, repositoryUrl } from "@nirvana/wire";
-import { startNirvanad } from "../../nirvanad/test/daemon.ts";
+import { daemonTestDirectory, startNirvanad } from "../../nirvanad/test/daemon.ts";
 import { adminAt, smoke } from "../src/smoke.ts";
 
 test("a fresh worker continues a question after a control-plane restart, using the original R2 session", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "nirvana-control-"));
+  await using data = await daemonTestDirectory("nirvana-control-");
+  const dir = data.path;
   const token = crypto.randomUUID();
   let server = await startNirvanad(dir, token);
   try {
@@ -37,13 +36,13 @@ test("a fresh worker continues a question after a control-plane restart, using t
     expect((await restarted.call("job_create", { ...job, title: "new" })).job_id > created.job_id).toBe(true);
   } finally {
     await server.stop();
-    await rm(dir, { recursive: true, force: true });
   }
 }, 60000);
 
 test("workspaced resumes Pi after a crash and publishes the saved edit through the GitHub API", async () => {
-  const root = await mkdtemp(join(tmpdir(), "nirvana-publish-"));
-  const control = await startNirvanad(join(root, "control"), "admin");
+  await using data = await daemonTestDirectory("nirvana-publish-");
+  const root = data.path;
+  await using control = await startNirvanad(join(root, "control"), "admin");
   const admin = adminAt(control.origin, "admin");
   const remote = join(root, "remote");
   const config = join(root, ".gitconfig");
@@ -181,7 +180,5 @@ test("workspaced resumes Pi after a crash and publishes the saved edit through t
     if (daemon?.exitCode === null) daemon.kill("SIGTERM");
     await daemon?.exited;
     await service.stop(true);
-    await control.stop();
-    await rm(root, { recursive: true, force: true });
   }
 }, 45000);

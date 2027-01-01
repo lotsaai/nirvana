@@ -187,16 +187,63 @@ for (const prefer of ["jj", "worktree"] as const) {
       await vc.commit("no trailer");
       const tree = await git(ws.path, "rev-parse", "HEAD^{tree}");
       expect(await vc.merge(other, "merge")).toContain("README.md");
+      writeFileSync(at("dropped.bin"), Buffer.alloc(3_000_000, 2));
       await restoreWork(ws, tree);
       expect(await git(ws.path, "rev-parse", "HEAD")).toBe(ws.baseSha);
       expect(await git(mirror, "rev-parse", ws.branch)).toBe(ws.baseSha);
       expect(existsSync(at("theirs.txt"))).toBe(false);
+      expect(existsSync(at("dropped.bin"))).toBe(false);
       await vc.commit("work\n\nNirvana-Execution: x");
       expect(await git(ws.path, "rev-parse", "HEAD^{tree}")).toBe(tree);
       expect(await git(ws.path, "rev-parse", "HEAD^")).toBe(ws.baseSha);
       await driver().checkpoint(ws);
       expect(await git(mirror, "rev-parse", ws.branch)).toBe(await git(ws.path, "rev-parse", "HEAD"));
     });
+
+    if (prefer === "jj") {
+      test.each(["text eol=crlf", "text"])("jj restore preserves snapshot bytes with %s attributes", async (attributes) => {
+        const { ws, vc, at } = await setup(`restore-${attributes === "text" ? "default-eol" : "explicit-eol"}`);
+        await git(mirror, "config", "core.autocrlf", "input");
+        await git(mirror, "config", "core.eol", "crlf");
+        try {
+          const contents = "one\ntwo\n";
+          writeFileSync(at(".gitattributes"), `*.txt ${attributes}\n`);
+          writeFileSync(at("script.txt"), contents);
+          writeFileSync(at("data.ignored"), "snapshot");
+          await git(ws.path, "add", "--force", ".gitattributes", "script.txt", "data.ignored");
+          await git(ws.path, "update-index", "--chmod=+x", "script.txt");
+          const tree = await git(ws.path, "write-tree");
+          writeFileSync(at("script.txt"), "discard this edit\n");
+          writeFileSync(at("data.ignored"), "discard this too");
+          writeFileSync(at("unrelated.ignored"), "keep this");
+
+          await restoreWork(ws, tree);
+
+          expect(readFileSync(at("script.txt"), "utf8")).toBe(contents);
+          expect(readFileSync(at("data.ignored"), "utf8")).toBe("snapshot");
+          expect(readFileSync(at("unrelated.ignored"), "utf8")).toBe("keep this");
+          expect(await git(mirror, "for-each-ref", "refs/remotes/nirvana-restore-*/*", "refs/heads/snapshot")).toBe("");
+          await vc.commit("restored");
+          expect(await git(ws.path, "rev-parse", "HEAD^{tree}")).toBe(tree);
+        } finally {
+          await git(mirror, "config", "--unset", "core.autocrlf");
+          await git(mirror, "config", "--unset", "core.eol");
+        }
+      });
+
+      test("jj restore refuses to overwrite workspace metadata and releases its import ref", async () => {
+        const { ws, at } = await setup("restore-metadata");
+        const blob = await git(ws.path, "rev-parse", "HEAD:README.md");
+        await git(ws.path, "update-index", "--add", "--cacheinfo", `100644,${blob},.jj`);
+        const tree = await git(ws.path, "write-tree");
+        await git(ws.path, "reset", "--quiet", "--mixed", ws.baseSha);
+        const metadata = readFileSync(at(".jj/repo"), "utf8");
+
+        await expect(restoreWork(ws, tree)).rejects.toThrow(/reserved .*\.jj/iu);
+        expect(readFileSync(at(".jj/repo"), "utf8")).toBe(metadata);
+        expect(await git(mirror, "for-each-ref", "refs/remotes/nirvana-restore-*/*", "refs/heads/snapshot")).toBe("");
+      });
+    }
 
     test("a workspace that is discarded does not wait for a fetch that stalls", async () => {
       const { ws } = await setup("stalled");

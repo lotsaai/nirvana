@@ -1,9 +1,7 @@
-import { expect, onTestFinished, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { type DefName, parseDef } from "@nirvana/wire";
-import { startNirvanad } from "../../nirvanad/test/daemon.ts";
+import { daemonTestDirectory, startNirvanad } from "../../nirvanad/test/daemon.ts";
 import { askQuestion, QUESTION } from "./scenario.ts";
 
 const CLI = join(import.meta.dir, "../src/cli.ts");
@@ -14,19 +12,6 @@ const JOB = JSON.stringify({
   repo: "https://example.test/repo.git",
   base_ref: "main",
 });
-
-async function startDaemon() {
-  const dir = await mkdtemp(join(tmpdir(), "nirvana-cli-"));
-  const daemon = startNirvanad(dir, TOKEN);
-  onTestFinished(async () => {
-    try {
-      await (await daemon).stop();
-    } finally {
-      await rm(dir, { force: true, recursive: true });
-    }
-  });
-  return (await daemon).origin;
-}
 
 async function cli(args: readonly string[], env: Record<string, string> = {}, input?: string) {
   const child = Bun.spawn([process.execPath, CLI, ...args], {
@@ -50,7 +35,9 @@ test("help needs no credentials and admin commands fail without them", async () 
 });
 
 test("CLI administers queued jobs, workers, questions, replies, and continuations over /rpc", async () => {
-  const origin = await startDaemon();
+  await using dir = await daemonTestDirectory("nirvana-cli-");
+  await using daemon = await startNirvanad(dir.path, TOKEN);
+  const { origin } = daemon;
   const env = { NIRVANA_ADMIN_TOKEN: TOKEN, NIRVANA_CONTROL_URL: `${origin}/ignored` };
   async function get<K extends DefName>(schema: K, args: readonly string[], input?: string) {
     const result = await cli(args, env, input);
@@ -103,4 +90,4 @@ test("CLI administers queued jobs, workers, questions, replies, and continuation
   const resumed = await get("ReplyResumeResult", ["reply_resume", reply.reply_id]);
   expect(resumed.job_id).not.toBe(reply.job_id);
   expect((await get("JobGetResult", ["job_get", resumed.job_id])).job).toMatchObject({ status: "queued", reply_id: reply.reply_id });
-}, 10_000);
+}, 30_000);
