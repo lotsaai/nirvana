@@ -47,6 +47,27 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install gnu-tar
 
+      - name: Install pinned Quint evaluator on macOS
+        if: runner.os == 'macOS'
+        env:
+          # Required by Quint 0.35.1 in mise.lock. Download directly to avoid API rate limits.
+          QUINT_EVALUATOR_VERSION: v0.8.0
+        run: |
+          case "$RUNNER_ARCH" in
+            ARM64) arch=aarch64; checksum=cc016a73031f8717f7c7b9f2a54eb21b15d58b2a1f1ee7f1750a225e00a76672 ;;
+            X64) arch=x86_64; checksum=7d0bf5d2955ec1644025c9ff0fa97f4b50c158bf3167c55d0a882a3dee51efbb ;;
+            *) echo "Unsupported macOS runner architecture: $RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          dir="${QUINT_HOME:-$HOME/.quint}/rust-evaluator-$QUINT_EVALUATOR_VERSION"
+          asset="quint_evaluator-$arch-apple-darwin.tar.gz"
+          mkdir -p "$dir"
+          cd "$dir"
+          curl --fail --silent --show-error --location --output "$asset" \
+            "https://github.com/quint-co/quint/releases/download/evaluator/$QUINT_EVALUATOR_VERSION/$asset"
+          shasum -a 256 -c <<< "$checksum  $asset"
+          tar -xzf "$asset"
+          rm "$asset"
+
       - run: bun install --frozen-lockfile
 
       - run: mise run verify

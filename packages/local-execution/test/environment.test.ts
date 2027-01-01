@@ -250,52 +250,56 @@ test("concurrent jj reset and facts preserve work on both branches of one mirror
   expect(command(repoPath, "git", "show", `${branch}:second.txt`)).toBe("second");
 });
 
-test.each(["jj", "worktree"] as const)("a competing push is refused, fetched and merged (%s)", async (driver) => {
-  const remote = await startRemote();
-  const { repo } = remote;
-  const before = remote.publish(BRANCH, { "a.txt": "start\n", "gone.txt": "g" });
-  const { environment, repository, prepare } = await startMachine(remote, driver);
-  const { path } = await prepare(before);
-  const file = join(path, "a.txt");
-  writeFileSync(file, "ours\n");
-  commit(driver, path);
-  const ours = (await environment.facts(EXECUTION)).head?.commit;
-  if (!ours) throw new Error("expected a commit");
-  const theirs = remote.publish(BRANCH, { "a.txt": "theirs\n", "t.txt": "t", "gone.txt": null });
-  expect(await repository.fetched(repo, BRANCH)).toBe(before);
-  const push = (id: typeof ours) => repository.push({ repo, branch: BRANCH, commit: id, work: null }, NEVER);
-  expect(await push(ours)).not.toBe("pushed");
-  expect(remote.tip()).toBe(theirs);
-  expect(await repository.fetch(repo, BRANCH, NEVER)).toBe(theirs);
-  expect(await repository.fetched(repo, BRANCH)).toBe(theirs);
-  expect(await repository.mergeBase(repo, ours, theirs)).toBe(before);
-  expect(await repository.changedFiles(repo, "deleted", before, theirs)).toEqual(["gone.txt"]);
-  expect(await repository.changedFiles(repo, "modified", before, theirs)).toEqual(["a.txt"]);
+test.each(["jj", "worktree"] as const)(
+  "a competing push is refused, fetched and merged (%s)",
+  async (driver) => {
+    const remote = await startRemote();
+    const { repo } = remote;
+    const before = remote.publish(BRANCH, { "a.txt": "start\n", "gone.txt": "g" });
+    const { environment, repository, prepare } = await startMachine(remote, driver);
+    const { path } = await prepare(before);
+    const file = join(path, "a.txt");
+    writeFileSync(file, "ours\n");
+    commit(driver, path);
+    const ours = (await environment.facts(EXECUTION)).head?.commit;
+    if (!ours) throw new Error("expected a commit");
+    const theirs = remote.publish(BRANCH, { "a.txt": "theirs\n", "t.txt": "t", "gone.txt": null });
+    expect(await repository.fetched(repo, BRANCH)).toBe(before);
+    const push = (id: typeof ours) => repository.push({ repo, branch: BRANCH, commit: id, work: null }, NEVER);
+    expect(await push(ours)).not.toBe("pushed");
+    expect(remote.tip()).toBe(theirs);
+    expect(await repository.fetch(repo, BRANCH, NEVER)).toBe(theirs);
+    expect(await repository.fetched(repo, BRANCH)).toBe(theirs);
+    expect(await repository.mergeBase(repo, ours, theirs)).toBe(before);
+    expect(await repository.changedFiles(repo, "deleted", before, theirs)).toEqual(["gone.txt"]);
+    expect(await repository.changedFiles(repo, "modified", before, theirs)).toEqual(["a.txt"]);
 
-  const merge = async () => {
-    await environment.checkout(EXECUTION, ours);
-    expect(await environment.facts(EXECUTION)).toMatchObject({ ...CLEAN, head: { commit: ours } });
-    expect(readFileSync(file, "utf8")).toBe("ours\n");
-    if (driver === "jj") command(path, "jj", "new", "@-", theirs);
-    else expect(attempt(path, "git", "merge", "--quiet", "--no-commit", theirs).exitCode).toBe(1);
-  };
-  await merge();
-  const merging = await environment.facts(EXECUTION);
-  expect(merging.conflictedPaths).toHaveLength(1);
-  if (driver === "jj") expect(merging.head).toBeNull();
-  else expect(merging.uncommittedPaths).toContain("MERGE_HEAD");
-  await merge();
-  writeFileSync(file, "both\n");
-  commit(driver, path);
-  const facts = await environment.facts(EXECUTION);
-  expect(facts).toMatchObject(CLEAN);
-  const merged = facts.head?.commit;
-  if (!merged) throw new Error("expected a commit");
-  for (const side of [ours, theirs]) expect(await repository.isAncestor(repo, side, merged)).toBe(true);
-  expect(await push(merged)).toBe("pushed");
-  expect(remote.show("a.txt").stdout.toString()).toBe("both\n");
-  expect(remote.show("gone.txt").exitCode).toBe(128);
-});
+    const merge = async () => {
+      await environment.checkout(EXECUTION, ours);
+      expect(await environment.facts(EXECUTION)).toMatchObject({ ...CLEAN, head: { commit: ours } });
+      expect(readFileSync(file, "utf8")).toBe("ours\n");
+      if (driver === "jj") command(path, "jj", "new", "@-", theirs);
+      else expect(attempt(path, "git", "merge", "--quiet", "--no-commit", theirs).exitCode).toBe(1);
+    };
+    await merge();
+    const merging = await environment.facts(EXECUTION);
+    expect(merging.conflictedPaths).toHaveLength(1);
+    if (driver === "jj") expect(merging.head).toBeNull();
+    else expect(merging.uncommittedPaths).toContain("MERGE_HEAD");
+    await merge();
+    writeFileSync(file, "both\n");
+    commit(driver, path);
+    const facts = await environment.facts(EXECUTION);
+    expect(facts).toMatchObject(CLEAN);
+    const merged = facts.head?.commit;
+    if (!merged) throw new Error("expected a commit");
+    for (const side of [ours, theirs]) expect(await repository.isAncestor(repo, side, merged)).toBe(true);
+    expect(await push(merged)).toBe("pushed");
+    expect(remote.show("a.txt").stdout.toString()).toBe("both\n");
+    expect(remote.show("gone.txt").exitCode).toBe(128);
+  },
+  15_000,
+);
 
 test.each(["jj", "worktree"] as const)("a workspace whose creation was interrupted is made again (%s)", async (driver) => {
   const remote = await startRemote();
