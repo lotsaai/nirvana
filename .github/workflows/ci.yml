@@ -41,9 +41,15 @@ jobs:
           git config --global user.name "nirvana-ci"
           git config --global user.email "ci@nirvana.invalid"
 
-      - name: Install GNU tar for archive tests
+      - name: Install GNU tar and timeout on macOS
         if: runner.os == 'macOS'
-        run: brew install gnu-tar
+        run: |
+          set -euo pipefail
+          brew install gnu-tar coreutils
+          bin="$RUNNER_TEMP/nirvana-bin"
+          mkdir -p "$bin"
+          ln -s "$(brew --prefix coreutils)/bin/gtimeout" "$bin/timeout"
+          echo "$bin" >> "$GITHUB_PATH"
 
       - name: Install Quint evaluator on macOS
         if: runner.os == 'macOS'
