@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rm, stat, watch, writeFile } from "node:fs/promises";
+import { mkdir, readdir, realpath, rm, stat, watch, writeFile } from "node:fs/promises";
 import { basename, join, normalize } from "node:path";
 import {
   createJjDriver,
@@ -27,6 +27,8 @@ let counter = 0;
 
 beforeAll(async () => {
   home = await isolateHome();
+  // Git lists worktrees under the real directory, not aliases such as /var on macOS.
+  home.dir = await realpath(home.dir);
   ({ seed, mirror } = await makeRepos(home.dir));
 });
 afterAll(async () => home.restore());
