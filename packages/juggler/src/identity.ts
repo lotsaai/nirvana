@@ -1,6 +1,7 @@
 import { mkdtempDisposableSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ProcSafeError } from "@openclaw/proc-safe/errors";
 import { type ProcessIdentity as Observed, readProcessIdentity } from "@openclaw/proc-safe/identity";
 import { stopWindowsJob } from "./windows-job.ts";
 
@@ -25,7 +26,19 @@ function isSame({ start, startSinceBoot }: ProcessIdentity, found: Observed): bo
 
 /** Null when no such process lives, which a zombie does not. */
 function observe(pid: number): Observed | null {
-  const found = readProcessIdentity(pid);
+  let found: Observed | null;
+  try {
+    found = readProcessIdentity(pid);
+  } catch (error) {
+    if (
+      process.platform !== "linux" ||
+      !(error instanceof ProcSafeError) ||
+      !/^incomplete: procfs thread(?: count|-group ID) unavailable$/u.test(error.message)
+    )
+      throw error;
+    // Linux can unlink a PID while proc-safe is still reading its open procfs entry.
+    found = readProcessIdentity(pid);
+  }
   return found?.exited ? null : found;
 }
 
