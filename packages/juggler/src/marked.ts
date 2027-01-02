@@ -1,7 +1,7 @@
 import { ProcSafeError } from "@openclaw/proc-safe/errors";
-import { readProcessCommand } from "@openclaw/proc-safe/inspect";
+import { listProcesses, readProcessCommand } from "@openclaw/proc-safe/inspect";
 import psList from "ps-list";
-import { signalProcess, waitForExit } from "./identity.ts";
+import { isRunning, signalProcess, waitForExit } from "./identity.ts";
 
 const TERM_GRACE_MS = 2000;
 /** Of a process that is ending, or that this user may not look into. */
@@ -19,7 +19,11 @@ export function isMarked(pid: number, name: string, value: string): boolean {
       if (UNREADABLE.has(error.code) || HAS_ENDED.test(error.message)) return false;
       // Darwin can report EINVAL when the process has no readable argument area.
       if (process.platform === "darwin" && error.message.endsWith("(os error 22)")) return false;
-      if (process.platform === "win32" && PARTIAL_COPY.test(error.message)) return false;
+      if (process.platform === "win32") {
+        if (PARTIAL_COPY.test(error.message)) return false;
+        // ERROR_NOACCESS can mean the process lost its address space. Do not infer exit from the read failure alone.
+        if (error.code === "operation-failed" && error.message.endsWith("ReadProcessMemory failed (998)") && !isRunning(pid)) return false;
+      }
     }
     throw error;
   }
@@ -28,9 +32,15 @@ export function isMarked(pid: number, name: string, value: string): boolean {
 /** The processes of this user that have this variable in their environment, wherever they were started from. */
 export async function findMarked(name: string, value: string): Promise<number[]> {
   const marked: number[] = [];
-  for (const { pid } of await psList({ all: false })) {
-    // Windows includes the system idle entry, which is not an inspectable process.
-    if (pid > 0 && isMarked(pid, name, value)) marked.push(pid);
+  if (process.platform === "win32") {
+    // ps-list ignores its owner filter on Windows. Keep unknown owners eligible, but don't read other users' environments.
+    for (const { pid, owner, identity } of listProcesses({ timeoutMs: 5000 })) {
+      if (pid > 0 && owner !== "different" && !identity?.exited && isMarked(pid, name, value)) marked.push(pid);
+    }
+  } else {
+    for (const { pid } of await psList({ all: false })) {
+      if (pid > 0 && isMarked(pid, name, value)) marked.push(pid);
+    }
   }
   return marked;
 }
