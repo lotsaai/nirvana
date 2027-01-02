@@ -20,7 +20,7 @@ echo "Typecheck passed (10/10)."
 echo "==> Running all 5 deterministic Quint test suites"
 for m in "${MODELS[@]}"; do
   echo "--- ${m}_test ---"
-  quint test "$SPEC_DIR/${m}_test.qnt" --main "${m}_test"
+  quint test "$SPEC_DIR/${m}_test.qnt" --main "${m}_test" --backend typescript --seed 42
 done
 
 echo "==> File digests"

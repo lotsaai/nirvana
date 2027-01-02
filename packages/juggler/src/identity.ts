@@ -1,7 +1,9 @@
 import { mkdtempDisposableSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ProcSafeError } from "@openclaw/proc-safe/errors";
 import { type ProcessIdentity as Observed, readProcessIdentity } from "@openclaw/proc-safe/identity";
+import { stopWindowsJob } from "./windows-job.ts";
 
 /** A process id is used again after its process has ended, but not with the same start. */
 export interface ProcessIdentity {
@@ -24,7 +26,19 @@ function isSame({ start, startSinceBoot }: ProcessIdentity, found: Observed): bo
 
 /** Null when no such process lives, which a zombie does not. */
 function observe(pid: number): Observed | null {
-  const found = readProcessIdentity(pid);
+  let found: Observed | null;
+  try {
+    found = readProcessIdentity(pid);
+  } catch (error) {
+    if (
+      process.platform !== "linux" ||
+      !(error instanceof ProcSafeError) ||
+      !/^incomplete: procfs thread(?: count|-group ID) unavailable$/u.test(error.message)
+    )
+      throw error;
+    // Linux can unlink a PID while proc-safe is still reading its open procfs entry.
+    found = readProcessIdentity(pid);
+  }
   return found?.exited ? null : found;
 }
 
@@ -51,7 +65,7 @@ export async function waitForExit(pid: number, signal?: AbortSignal): Promise<vo
       String(pid),
     ];
   }
-  const waiter = Bun.spawn(command, { stdout: "ignore", stderr: "pipe", signal });
+  const waiter = Bun.spawn(command, { stdout: "ignore", stderr: "pipe", ...(signal && { signal }) });
   const [code, error] = await Promise.all([waiter.exited, new Response(waiter.stderr).text()]);
   if (!signal?.aborted && isRunning(pid)) throw new Error(`waiting for pid ${pid} failed (${code}): ${error.trim()}`);
 }
@@ -73,8 +87,9 @@ export function signalProcess(pid: number, signal: "SIGTERM" | "SIGKILL"): void 
   }
 }
 
-/** Stops a recorded process, and returns when it has ended. Another one that has its id now is left alone. */
+/** Stops a recorded launch, and waits for its guard to finish. A new process with the same ID is left alone. */
 export async function stopIdentified(identity: ProcessIdentity): Promise<void> {
+  if (process.platform === "win32") return stopWindowsJob(identity);
   const found = observe(identity.pid);
   if (!found || !isSame(identity, found)) return;
   signalProcess(identity.pid, "SIGTERM");

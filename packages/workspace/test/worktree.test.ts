@@ -162,16 +162,19 @@ describe("destroy", () => {
 });
 
 describe("run", () => {
+  const printEnv = [process.execPath, "-e", "console.log(JSON.stringify(process.env))"];
+
   test("does not leak the worker's environment", async () => {
     const f = fresh();
     const ws = await create(f);
     process.env.NIRVANA_TEST_SECRET = "do-not-leak";
     try {
-      const r = await run(["env"], ws.path, safeEnv({ EXTRA_VAR: "ok" }));
+      const r = await run(printEnv, ws.path, safeEnv({ EXTRA_VAR: "ok" }));
       expect(r.code).toBe(0);
-      expect(r.stdout).not.toContain("NIRVANA_TEST_SECRET");
-      expect(r.stdout).toContain("EXTRA_VAR=ok");
-      expect(r.stdout).toContain("PATH=");
+      const env: NodeJS.ProcessEnv = JSON.parse(r.stdout);
+      expect(env).not.toHaveProperty("NIRVANA_TEST_SECRET");
+      expect(env).toHaveProperty("EXTRA_VAR", "ok");
+      expect(env).toHaveProperty("PATH");
     } finally {
       delete process.env.NIRVANA_TEST_SECRET;
     }
@@ -180,9 +183,10 @@ describe("run", () => {
   test("run() defaults to safeEnv, not the full process env", async () => {
     process.env.NIRVANA_TEST_SECRET = "do-not-leak";
     try {
-      const r = await run(["env"], tmp);
-      expect(r.stdout).not.toContain("NIRVANA_TEST_SECRET");
-      expect(r.stdout).toContain("PATH=");
+      const r = await run(printEnv, tmp);
+      const env: NodeJS.ProcessEnv = JSON.parse(r.stdout);
+      expect(env).not.toHaveProperty("NIRVANA_TEST_SECRET");
+      expect(env).toHaveProperty("PATH");
       expect(safeEnv()).not.toHaveProperty("NIRVANA_TEST_SECRET");
     } finally {
       delete process.env.NIRVANA_TEST_SECRET;
@@ -190,8 +194,11 @@ describe("run", () => {
   });
 
   test("the whole output is returned, however large, and a failure has the command's stderr", async () => {
-    const r = await run(["sh", "-c", "head -c 3000000 /dev/zero | tr '\\0' a; head -c 3000000 /dev/zero | tr '\\0' b >&2"], tmp);
+    const r = await run(
+      [process.execPath, "-e", "process.stdout.write('a'.repeat(3000000)); process.stderr.write('b'.repeat(3000000));"],
+      tmp,
+    );
     expect([r.stdout.length, r.stderr.length]).toEqual([3_000_000, 3_000_000]);
-    await expect(runChecked(["sh", "-c", "echo why >&2; exit 3"], tmp)).rejects.toThrow(/exit 3.*why/u);
+    await expect(runChecked([process.execPath, "-e", "console.error('why'); process.exitCode = 3;"], tmp)).rejects.toThrow(/exit 3.*why/u);
   });
 });

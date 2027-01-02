@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { nativeFiles, SDK_ENV } from "@nirvana/agents/native";
-import { identifyLeader, LAUNCH_OPTIONS, launch, release, stopIdentified, stopMarked } from "@nirvana/juggler";
+import { identifyLeader, LAUNCH_OPTIONS, launch, release, requestStop, stopIdentified, stopMarked } from "@nirvana/juggler";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { compile, parseAs, refTo } from "@nirvana/wire";
 import type { ExecutionId, RepositoryUrl, WorkspaceMeta } from "@nirvana/wire";
@@ -144,14 +144,14 @@ export function localEnvironment(client: Database, { dataDir, driver = "auto", t
     const identity = identifyLeader(child.pid);
     if (!identity) {
       // A restarted worker could not find it, so nothing of it may run.
-      child.kill();
+      requestStop(child);
       throw new Error("the process of the agent has ended before it could be recorded");
     }
     try {
       rememberProcess(db, parts, identity);
     } catch (error) {
       // The guard has not been released, so it has not started the harness.
-      child.kill();
+      requestStop(child);
       throw error;
     }
     release(child);
@@ -229,7 +229,7 @@ export function localEnvironment(client: Database, { dataDir, driver = "auto", t
       const parts = localRunRef(ref);
       const child = runs.get(ref)?.child;
       if (child) {
-        child.kill("SIGTERM");
+        requestStop(child);
         await child.exited;
       } else {
         const identity = recordedProcess(db, dataDir, parts);

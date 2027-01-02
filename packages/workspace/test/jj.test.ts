@@ -1,7 +1,7 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rm, stat, watch, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readdir, realpath, rm, stat, watch, writeFile } from "node:fs/promises";
+import { basename, join, normalize } from "node:path";
 import {
   createJjDriver,
   jjHubPath,
@@ -14,6 +14,9 @@ import {
 } from "../src/index.ts";
 import { brand, git, gitRun, isolateHome, jj, JJ_TEST_CONFIG, makeRepos, must } from "./helpers.ts";
 
+// These tests each run a series of real Git and jj commands, whose startup takes longer on Windows.
+setDefaultTimeout(20_000);
+
 const unsupported = jjUnsupportedReason(await probeTools());
 if (unsupported) console.warn(`jj driver tests skipped: ${unsupported}`);
 
@@ -24,6 +27,8 @@ let counter = 0;
 
 beforeAll(async () => {
   home = await isolateHome();
+  // Git lists worktrees under the real directory, not aliases such as /var on macOS.
+  home.dir = await realpath(home.dir);
   ({ seed, mirror } = await makeRepos(home.dir));
 });
 afterAll(async () => home.restore());
@@ -40,6 +45,11 @@ function fresh(extra: Partial<Parameters<typeof createJjDriver>[0]> = {}, repo =
 const ref = (repo: string, name: string) => git(repo, "rev-parse", "--verify", "--quiet", name);
 const refExists = async (repo: string, name: string) => (await gitRun(repo, "rev-parse", "--verify", "--quiet", name)).code === 0;
 const isAttached = async (ws: Workspace) => (await gitRun(ws.path, "symbolic-ref", "-q", "HEAD")).code === 0;
+const gitWorktreePaths = async (repo: string) =>
+  (await git(repo, "worktree", "list", "--porcelain", "-z"))
+    .split("\0")
+    .filter((field) => field.startsWith("worktree "))
+    .map((field) => normalize(field.slice("worktree ".length)));
 const commitFile = async (ws: Workspace, name: string, msg: string) => {
   await writeFile(join(ws.path, name), `${msg}\n`);
   await git(ws.path, "add", name);
@@ -61,7 +71,7 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
     expect(existsSync(join(ws.path, ".git"))).toBe(true); // plain git works in here
     expect(await git(ws.path, "symbolic-ref", "HEAD")).toBe(`refs/heads/${ws.branch}`);
     expect(await ref(mirror, `refs/heads/${ws.branch}`)).toBe(base); // exported, not just a jj bookmark
-    expect(await git(mirror, "worktree", "list")).toContain(ws.path);
+    expect(await gitWorktreePaths(mirror)).toContain(ws.path);
     expect(await git(ws.path, "status", "--porcelain", "--ignored")).toBe("!! .jj/");
     expect(JSON.parse(JSON.stringify(ws))).toEqual(ws);
   });
@@ -128,7 +138,7 @@ describe.skipIf(!!unsupported)("jj driver: create", () => {
     expect(await jj(hub, "log", "--no-graph", "-r", `bookmarks(exact:"nirvana-execution-${id}")`, "-T", "commit_id")).toBe(before);
     expect(await jj(hub, "workspace", "list", "-T", 'name ++ "\\n"')).not.toContain(`exec-${id}`);
     expect(existsSync(join(f.root, id))).toBe(false);
-    expect(await git(mirror, "worktree", "list")).not.toContain(join(f.root, id));
+    expect(await gitWorktreePaths(mirror)).not.toContain(join(f.root, id));
   });
 
   test("triage 5: create fails (and rolls back) when git cannot write the branch", async () => {
@@ -201,7 +211,7 @@ describe.skipIf(!!unsupported)("jj driver: hub initialization is serialized (tri
     expect(inits).toBe(1);
     expect(maxActive).toBe(1);
     expect(new Set(results.map((w) => w.hubPath)).size).toBe(1);
-    expect((await readdir(join(f.root, ".hub"))).filter((e) => !e.includes("."))).toHaveLength(1); // no tmp/lock leftovers
+    expect(await readdir(join(f.root, ".hub"))).toEqual([basename(jjHubPath(f.root, mirror))]); // no staging or lock directories left
     const names = (await jj(must(results[0], "first result").hubPath, "workspace", "list", "-T", 'name ++ "\\n"')).split("\n");
     expect(names.sort()).toEqual(["default", ...results.map((w) => w.workspaceName)].sort());
   });
@@ -235,7 +245,7 @@ describe.skipIf(!!unsupported)("jj driver: hub initialization is serialized (tri
     const out = await Promise.all(procs);
     for (const r of out) expect(r.stderr + r.stdout).toContain('"driver":"jj"');
     for (const r of out) expect(r.code).toBe(0);
-    expect((await readdir(join(f.root, ".hub"))).filter((e) => !e.includes("."))).toHaveLength(1);
+    expect(await readdir(join(f.root, ".hub"))).toEqual([basename(jjHubPath(f.root, mirror))]);
   });
 
   // git reads every worktrees/* admin dir of the mirror during `worktree add`; a concurrent add has created its dir before
@@ -270,7 +280,7 @@ describe.skipIf(!!unsupported)("jj driver: hub initialization is serialized (tri
       await rm(admin, { recursive: true, force: true });
       await rm(lock, { recursive: true, force: true });
     }
-    expect(await git(mirror, "worktree", "list")).toContain(`${f.id}-b`);
+    expect(await gitWorktreePaths(mirror)).toContain(join(f.root, `${f.id}-b`));
   }, 30_000);
 });
 
@@ -394,7 +404,7 @@ describe.skipIf(!!unsupported)("jj driver: destroy", () => {
     expect(existsSync(ws.path)).toBe(false);
     expect(await refExists(mirror, `refs/heads/${ws.branch}`)).toBe(false);
     expect((await jj(ws.hubPath, "workspace", "list", "-T", 'name ++ "\\n"')).includes(ws.workspaceName)).toBe(false);
-    expect(await git(mirror, "worktree", "list")).not.toContain(ws.path);
+    expect(await gitWorktreePaths(mirror)).not.toContain(ws.path);
   });
 
   test("an explicit checkpoint saves a raw detached-HEAD commit", async () => {
@@ -449,9 +459,10 @@ describe.skipIf(!!unsupported)("jj driver: identity", () => {
     try {
       const who = await run(["jj", "--no-pager", "log", "--no-graph", "-r", "@", "-T", "author.email()"], ws.path);
       expect(who.stdout.trim()).toBe("t@t");
-      const r = await run(["env"], ws.path, safeEnv({ EXTRA_VAR: "ok" }));
-      expect(r.stdout).toContain("EXTRA_VAR=ok");
-      expect(r.stdout).not.toContain("NIRVANA_TEST_SECRET");
+      const r = await run([process.execPath, "-e", "console.log(JSON.stringify(process.env))"], ws.path, safeEnv({ EXTRA_VAR: "ok" }));
+      const env: NodeJS.ProcessEnv = JSON.parse(r.stdout);
+      expect(env).toHaveProperty("EXTRA_VAR", "ok");
+      expect(env).not.toHaveProperty("NIRVANA_TEST_SECRET");
       expect((await run(["git", "status", "--porcelain"], ws.path)).code).toBe(0);
     } finally {
       delete process.env.NIRVANA_TEST_SECRET;

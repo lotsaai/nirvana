@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { LAUNCH_OPTIONS, launch, release } from "@nirvana/juggler";
+import { LAUNCH_OPTIONS, launch, release, requestStop } from "@nirvana/juggler";
 import type { ExecResult } from "./types.ts";
 
 /** What a command may inherit from the worker. Everything else, secrets included, is dropped. */
@@ -76,7 +76,8 @@ export async function run(argv: string[], cwd: string, env: Record<string, strin
     const [stdout, stderr, code] = await untilInterrupted(output);
     return { code, stdout, stderr };
   } catch (e) {
-    proc.kill();
+    if (signal) requestStop(proc);
+    else proc.kill();
     await proc.exited;
     throw e;
   }

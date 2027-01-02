@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createVersionControl, createWorkspaceDriver, jjUnsupportedReason, probeTools, restoreWork, withRepoLock } from "../src/index.ts";
-import { brand, git, isolateHome, makeRepos } from "./helpers.ts";
+import { brand, git, isolateHome, jj, makeRepos } from "./helpers.ts";
 
 setDefaultTimeout(60_000);
 const noJj = jjUnsupportedReason(await probeTools());
@@ -14,6 +14,8 @@ beforeAll(async () => {
   home = await isolateHome();
   await git(home.dir, "config", "--global", "user.name", "worker");
   await git(home.dir, "config", "--global", "user.email", "worker@example.invalid");
+  // Reproduce Git for Windows' default checkout conversion on every platform.
+  await git(home.dir, "config", "--global", "core.autocrlf", "true");
   ({ mirror } = await makeRepos(home.dir));
 });
 afterAll(() => home.restore());
@@ -37,6 +39,12 @@ for (const prefer of ["jj", "worktree"] as const) {
     }
     const show = (ws: { path: string }, name: string) => git(ws.path, "show", `HEAD:${name}`);
 
+    async function markExecutable(ws: { path: string }, name: string) {
+      if (process.platform !== "win32") chmodSync(join(ws.path, name), 0o755);
+      else if (prefer === "jj") await jj(ws.path, "file", "chmod", "x", name);
+      else await git(ws.path, "add", "--chmod=+x", "--", name);
+    }
+
     test("commits everything: new, large, executable and deleted files, and ignored ones that git tracks", async () => {
       const { ws, vc, at } = await setup("commit");
       writeFileSync(at("new file.txt"), "new\n");
@@ -45,7 +53,7 @@ for (const prefer of ["jj", "worktree"] as const) {
       await git(ws.path, "add", "--force", "tracked.ignored");
       writeFileSync(at("local.ignored"), "secret\n");
       rmSync(at("README.md"));
-      chmodSync(at(".gitignore"), 0o755);
+      await markExecutable(ws, ".gitignore");
       expect(await vc.status()).toContain("large.bin");
       expect(await vc.commit("work\n\nNirvana-Execution: x")).toStartWith("Committed: ");
       expect(await git(ws.path, "status", "--porcelain", "--", ".", ":(exclude).jj")).toBe("");
@@ -92,7 +100,7 @@ for (const prefer of ["jj", "worktree"] as const) {
         rmSync(join(dir, ".gitignore"));
       });
       writeFileSync(at("README.md"), "ours\n");
-      chmodSync(at("README.md"), 0o755);
+      await markExecutable(ws, "README.md");
       writeFileSync(at(".gitignore"), "ours\n");
       await vc.commit("work");
       const conflicts = await vc.merge(other, "merge");
@@ -108,7 +116,7 @@ for (const prefer of ["jj", "worktree"] as const) {
       expect(await vc.resolve(".gitignore", null)).toContain("No conflict is left");
       await vc.commit("merged\n\nNirvana-Execution: x");
       expect(await show(ws, "README.md")).toBe("both");
-      expect(statSync(at("README.md")).mode & 0o111).not.toBe(0);
+      expect(await git(ws.path, "ls-tree", "HEAD", "README.md")).toStartWith("100755");
       expect(await git(ws.path, "ls-tree", "--name-only", "HEAD")).toBe("README.md");
       await git(ws.path, "merge-base", "--is-ancestor", other, "HEAD");
       expect(await git(ws.path, "status", "--porcelain", "--", ".", ":(exclude).jj")).toBe("");
@@ -144,8 +152,8 @@ for (const prefer of ["jj", "worktree"] as const) {
       expect(await git(ws.path, "ls-tree", "--name-only", "HEAD")).toBe(".gitignore");
     });
 
-    test("a conflict in a file whose name has a line break names that file only", async () => {
-      const name = "one\ntwo.txt";
+    test("a conflict in an unusually named file names that file only", async () => {
+      const name = process.platform === "win32" ? "one☃[two].txt" : "one\ntwo.txt";
       const base = await pushed("newline", (dir) => {
         writeFileSync(join(dir, name), "base\n");
         writeFileSync(join(dir, "two.txt"), "base\n");
@@ -173,21 +181,69 @@ for (const prefer of ["jj", "worktree"] as const) {
       writeFileSync(at("new.txt"), "new\n");
       writeFileSync(at("large.bin"), Buffer.alloc(3_000_000, 1));
       writeFileSync(at("README.md"), "ours\n");
-      chmodSync(at("README.md"), 0o755);
+      // On Unix, the filesystem also carries a working-copy mode change.
+      if (process.platform !== "win32") chmodSync(at("README.md"), 0o755);
       rmSync(at(".gitignore"));
       await vc.commit("no trailer");
       const tree = await git(ws.path, "rev-parse", "HEAD^{tree}");
       expect(await vc.merge(other, "merge")).toContain("README.md");
+      writeFileSync(at("dropped.bin"), Buffer.alloc(3_000_000, 2));
       await restoreWork(ws, tree);
       expect(await git(ws.path, "rev-parse", "HEAD")).toBe(ws.baseSha);
       expect(await git(mirror, "rev-parse", ws.branch)).toBe(ws.baseSha);
       expect(existsSync(at("theirs.txt"))).toBe(false);
+      expect(existsSync(at("dropped.bin"))).toBe(false);
       await vc.commit("work\n\nNirvana-Execution: x");
       expect(await git(ws.path, "rev-parse", "HEAD^{tree}")).toBe(tree);
       expect(await git(ws.path, "rev-parse", "HEAD^")).toBe(ws.baseSha);
       await driver().checkpoint(ws);
       expect(await git(mirror, "rev-parse", ws.branch)).toBe(await git(ws.path, "rev-parse", "HEAD"));
     });
+
+    if (prefer === "jj") {
+      test.each(["text eol=crlf", "text"])("jj restore preserves snapshot bytes with %s attributes", async (attributes) => {
+        const { ws, vc, at } = await setup(`restore-${attributes === "text" ? "default-eol" : "explicit-eol"}`);
+        await git(mirror, "config", "core.autocrlf", "input");
+        await git(mirror, "config", "core.eol", "crlf");
+        try {
+          const contents = "one\ntwo\n";
+          writeFileSync(at(".gitattributes"), `*.txt ${attributes}\n`);
+          writeFileSync(at("script.txt"), contents);
+          writeFileSync(at("data.ignored"), "snapshot");
+          await git(ws.path, "add", "--force", ".gitattributes", "script.txt", "data.ignored");
+          await git(ws.path, "update-index", "--chmod=+x", "script.txt");
+          const tree = await git(ws.path, "write-tree");
+          writeFileSync(at("script.txt"), "discard this edit\n");
+          writeFileSync(at("data.ignored"), "discard this too");
+          writeFileSync(at("unrelated.ignored"), "keep this");
+
+          await restoreWork(ws, tree);
+
+          expect(readFileSync(at("script.txt"), "utf8")).toBe(contents);
+          expect(readFileSync(at("data.ignored"), "utf8")).toBe("snapshot");
+          expect(readFileSync(at("unrelated.ignored"), "utf8")).toBe("keep this");
+          expect(await git(mirror, "for-each-ref", "refs/remotes/nirvana-restore-*/*", "refs/heads/snapshot")).toBe("");
+          await vc.commit("restored");
+          expect(await git(ws.path, "rev-parse", "HEAD^{tree}")).toBe(tree);
+        } finally {
+          await git(mirror, "config", "--unset", "core.autocrlf");
+          await git(mirror, "config", "--unset", "core.eol");
+        }
+      });
+
+      test("jj restore refuses to overwrite workspace metadata and releases its import ref", async () => {
+        const { ws, at } = await setup("restore-metadata");
+        const blob = await git(ws.path, "rev-parse", "HEAD:README.md");
+        await git(ws.path, "update-index", "--add", "--cacheinfo", `100644,${blob},.jj`);
+        const tree = await git(ws.path, "write-tree");
+        await git(ws.path, "reset", "--quiet", "--mixed", ws.baseSha);
+        const metadata = readFileSync(at(".jj/repo"), "utf8");
+
+        await expect(restoreWork(ws, tree)).rejects.toThrow(/reserved .*\.jj/iu);
+        expect(readFileSync(at(".jj/repo"), "utf8")).toBe(metadata);
+        expect(await git(mirror, "for-each-ref", "refs/remotes/nirvana-restore-*/*", "refs/heads/snapshot")).toBe("");
+      });
+    }
 
     test("a workspace that is discarded does not wait for a fetch that stalls", async () => {
       const { ws } = await setup("stalled");

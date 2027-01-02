@@ -1,12 +1,10 @@
-import { expect, onTestFinished, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { type DefName, parseDef } from "@nirvana/wire";
+import { daemonTestDirectory, startNirvanad } from "../../nirvanad/test/daemon.ts";
 import { askQuestion, QUESTION } from "./scenario.ts";
 
 const CLI = join(import.meta.dir, "../src/cli.ts");
-const DAEMON = join(import.meta.dir, "../../nirvanad/src/main.ts");
 const TOKEN = crypto.randomUUID();
 const JOB = JSON.stringify({
   title: "Choose destination",
@@ -14,28 +12,6 @@ const JOB = JSON.stringify({
   repo: "https://example.test/repo.git",
   base_ref: "main",
 });
-
-async function startDaemon() {
-  const dir = await mkdtemp(join(tmpdir(), "nirvana-cli-"));
-  const child = Bun.spawn([process.execPath, DAEMON], {
-    env: { PATH: process.env.PATH, NIRVANA_ADMIN_TOKEN: TOKEN, NIRVANA_DATA_DIR: dir, NIRVANA_LISTEN_ADDR: "127.0.0.1:0" },
-    stdout: "pipe",
-    stderr: "inherit",
-  });
-  onTestFinished(async () => {
-    if (child.exitCode === null) child.kill("SIGTERM");
-    await child.exited;
-    await rm(dir, { force: true, recursive: true });
-  });
-  const decoder = new TextDecoder();
-  let output = "";
-  for await (const chunk of child.stdout) {
-    output += decoder.decode(chunk, { stream: true });
-    const origin = /^nirvanad listens on (http:\/\/127\.0\.0\.1:\d+)$/mu.exec(output)?.[1];
-    if (origin) return origin;
-  }
-  throw new Error(`No daemon listening address in ${output}`);
-}
 
 async function cli(args: readonly string[], env: Record<string, string> = {}, input?: string) {
   const child = Bun.spawn([process.execPath, CLI, ...args], {
@@ -59,7 +35,9 @@ test("help needs no credentials and admin commands fail without them", async () 
 });
 
 test("CLI administers queued jobs, workers, questions, replies, and continuations over /rpc", async () => {
-  const origin = await startDaemon();
+  await using dir = await daemonTestDirectory("nirvana-cli-");
+  await using daemon = await startNirvanad(dir.path, TOKEN);
+  const { origin } = daemon;
   const env = { NIRVANA_ADMIN_TOKEN: TOKEN, NIRVANA_CONTROL_URL: `${origin}/ignored` };
   async function get<K extends DefName>(schema: K, args: readonly string[], input?: string) {
     const result = await cli(args, env, input);
@@ -112,4 +90,4 @@ test("CLI administers queued jobs, workers, questions, replies, and continuation
   const resumed = await get("ReplyResumeResult", ["reply_resume", reply.reply_id]);
   expect(resumed.job_id).not.toBe(reply.job_id);
   expect((await get("JobGetResult", ["job_get", resumed.job_id])).job).toMatchObject({ status: "queued", reply_id: reply.reply_id });
-}, 10_000);
+}, 30_000);

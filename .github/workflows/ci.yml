@@ -25,10 +25,23 @@ jobs:
             runner: ubuntu-latest
           - name: ci (macOS)
             runner: macos-latest
+          - name: ci (Windows)
+            runner: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Install unzip on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install unzip --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = Join-Path $env:ChocolateyInstall 'bin'
+          & (Join-Path $bin 'unzip.exe') -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
 
       - uses: jdx/mise-action@v4
         with:
@@ -69,6 +82,13 @@ jobs:
           mkdir -p "$dir"
           gh release download "evaluator/$version" --repo quint-co/quint \
             --pattern "quint_evaluator-$arch-apple-darwin.tar.gz" --output - | tar -xz -C "$dir"
+
+      - name: Configure Windows test environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:ProgramFiles\Git\usr\bin"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value @("TMP=$env:RUNNER_TEMP", "TEMP=$env:RUNNER_TEMP")
 
       - run: bun install --frozen-lockfile
 

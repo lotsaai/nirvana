@@ -1,37 +1,16 @@
 import { once } from "node:events";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gitRef, idempotencyKey, repositoryUrl } from "@nirvana/wire";
+import { daemonTestDirectory, startNirvanad } from "../../nirvanad/test/daemon.ts";
 import { adminAt, smoke } from "../src/smoke.ts";
 
-async function start(dataDir: string, token: string) {
-  const child = Bun.spawn([process.execPath, join(import.meta.dir, "../../nirvanad/src/main.ts")], {
-    env: { PATH: process.env.PATH, NIRVANA_DATA_DIR: dataDir, NIRVANA_LISTEN_ADDR: "127.0.0.1:0", NIRVANA_ADMIN_TOKEN: token },
-    stdout: "pipe",
-    stderr: "inherit",
-  });
-  let output = "";
-  for await (const chunk of child.stdout) {
-    output += Buffer.from(chunk).toString();
-    const origin = /nirvanad listens on (https?:\/\/\S+)\n/u.exec(output)?.[1];
-    if (origin)
-      return {
-        origin,
-        async stop() {
-          child.kill("SIGTERM");
-          expect(await child.exited).toBe(0);
-        },
-      };
-  }
-  throw new Error(`nirvanad exited ${await child.exited}: ${output}`);
-}
-
 test("a fresh worker continues a question after a control-plane restart, using the original R2 session", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "nirvana-control-"));
+  await using data = await daemonTestDirectory("nirvana-control-");
+  const dir = data.path;
   const token = crypto.randomUUID();
-  let server = await start(dir, token);
+  let server = await startNirvanad(dir, token);
   try {
     const admin = adminAt(server.origin, token);
     const job = {
@@ -45,7 +24,7 @@ test("a fresh worker continues a question after a control-plane restart, using t
     const created = await admin.call("job_create", job);
     await smoke(server.origin, token, async () => {
       await server.stop();
-      server = await start(dir, token);
+      server = await startNirvanad(dir, token);
       return server.origin;
     });
     const restarted = adminAt(server.origin, token);
@@ -57,13 +36,13 @@ test("a fresh worker continues a question after a control-plane restart, using t
     expect((await restarted.call("job_create", { ...job, title: "new" })).job_id > created.job_id).toBe(true);
   } finally {
     await server.stop();
-    await rm(dir, { recursive: true, force: true });
   }
 }, 60000);
 
 test("workspaced resumes Pi after a crash and publishes the saved edit through the GitHub API", async () => {
-  const root = await mkdtemp(join(tmpdir(), "nirvana-publish-"));
-  const control = await start(join(root, "control"), "admin");
+  await using data = await daemonTestDirectory("nirvana-publish-");
+  const root = data.path;
+  await using control = await startNirvanad(join(root, "control"), "admin");
   const admin = adminAt(control.origin, "admin");
   const remote = join(root, "remote");
   const config = join(root, ".gitconfig");
@@ -146,7 +125,7 @@ test("workspaced resumes Pi after a crash and publishes the saved edit through t
     });
   let daemon: Bun.Subprocess | undefined;
   try {
-    await Bun.write(config, `[user]\nname=Test\nemail=test@example.test\n[url "${remote}"]\ninsteadOf=${repo}\n`);
+    await Bun.write(config, `[user]\nname=Test\nemail=test@example.test\n[url "${pathToFileURL(remote).href}"]\ninsteadOf=${repo}\n`);
     git("init", "--initial-branch=main", remote);
     git("-C", remote, "commit", "--allow-empty", "-m", "base");
     await Bun.write(
@@ -179,7 +158,7 @@ test("workspaced resumes Pi after a crash and publishes the saved edit through t
     const competing = git("-C", remote, "rev-parse", "HEAD");
     git("-C", remote, "switch", "main");
     daemon = launch();
-    const deadline = Date.now() + 15000;
+    const deadline = Date.now() + 25000;
     let after = await admin.call("job_get", job);
     // The admin API has no settlement notification. The daemon runs in a separate process on the real clock.
     while (!after.executions[0]?.result && Date.now() < deadline) {
@@ -187,7 +166,7 @@ test("workspaced resumes Pi after a crash and publishes the saved edit through t
       after = await admin.call("job_get", job);
     }
     const [attempt] = after.executions;
-    expect(after.job.status, JSON.stringify(attempt?.result)).toBe("completed");
+    expect(after.job.status, JSON.stringify({ result: attempt?.result, requestCount: requests.length, receipts })).toBe("completed");
     expect(after.executions).toHaveLength(1);
     expect(attempt?.id).toBe(before.executions[0]?.id);
     expect(attempt?.agent_session_id).toBe(before.executions[0]?.agent_session_id);
@@ -201,7 +180,5 @@ test("workspaced resumes Pi after a crash and publishes the saved edit through t
     if (daemon?.exitCode === null) daemon.kill("SIGTERM");
     await daemon?.exited;
     await service.stop(true);
-    await control.stop();
-    await rm(root, { recursive: true, force: true });
   }
-}, 35000);
+}, 45000);

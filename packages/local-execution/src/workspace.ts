@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { commitId } from "@nirvana/wire";
 import type { CommitId, WorkspaceMeta } from "@nirvana/wire";
 import type { BaselineFacts, WorkspaceFacts } from "@nirvana/worker";
@@ -23,7 +25,14 @@ const JJ = ["jj", "--no-pager", "--color=never", "--config=snapshot.max-new-file
 const jj = async (mirror: Mirror, cwd: string, args: readonly string[]): Promise<string> =>
   (await runChecked([...JJ, ...args], optionsFor(mirror, cwd))).toString().trimEnd();
 
-export const workspaceHub = (path: string): string => `${path}.jj`;
+export function workspaceHub(path: string): string {
+  const besideWorkspace = `${path}.jj`;
+  if (process.platform !== "win32" || existsSync(besideWorkspace)) return besideWorkspace;
+  // Keep the operation store shallow on Windows. Existing collocated workspaces still reference their original hub.
+  const executionDir = dirname(path);
+  const dataDir = dirname(dirname(executionDir));
+  return join(dataDir, "jj", basename(executionDir).replaceAll("-", ""));
+}
 
 /** Makes the workspace on its branch. */
 export async function createWorkspace(mirror: Mirror, { driver, path, branch, baseSha }: WorkspaceMeta): Promise<void> {
@@ -35,6 +44,7 @@ export async function createWorkspace(mirror: Mirror, { driver, path, branch, ba
     }
     await git(mirror, ["update-ref", `refs/heads/${branch}`, baseSha]);
     const hub = workspaceHub(path);
+    mkdirSync(dirname(hub), { recursive: true });
     await jj(mirror, repoPath, ["git", "init", "--git-repo", repoPath, hub]);
     await jj(mirror, hub, ["workspace", "add", "--colocate", "-r", `commit_id(${baseSha})`, path]);
     await git(mirror, ["switch", "--quiet", branch], path);

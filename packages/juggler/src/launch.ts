@@ -24,15 +24,23 @@ export function release(child: Bun.Subprocess): void {
   if (child.exitCode === null && child.signalCode === null) child.send("start");
 }
 
+/** Requests a stop from the guard. Wait on the child's exit before reusing anything the command was using. */
+export function requestStop(child: Bun.Subprocess): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === "win32") child.disconnect();
+  else child.kill("SIGTERM");
+}
+
 /**
  * The command that runs a program so that nothing it has started outlives it, a stop, or this process. All of that has
- * ended when the command has. Stop it with SIGTERM, and never with SIGKILL, which leaves Bun no time to end the others.
+ * ended when the command has. Use requestStop() so the guard can end its runner.
  */
 export function launch({ grace = 2000, ...launched }: Omit<Launch, "grace"> & Partial<Pick<Launch, "grace">>): string[] {
   const told: Launch = { ...launched, grace };
-  // As one word: `bun run` passes its arguments through a shell.
+  // As one word: on Unix `bun run` passes its arguments through a shell.
   const argument = Buffer.from(JSON.stringify(told)).toString("base64url");
   const guard = join(import.meta.dir, "guard.ts");
+  if (process.platform === "win32") return [process.execPath, guard, argument];
   // Only a script of a package.json also gets the processes that have lost their parent.
   return [process.execPath, guard, process.execPath, "run", "--no-orphans", "--silent", "launch", argument];
 }

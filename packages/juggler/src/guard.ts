@@ -1,7 +1,7 @@
-// Stands between who launches a program and `bun run --no-orphans`. On Linux, Bun can be killed along with its parent
-// before it has ended the processes it answers for. This parent outlives the one that launches, and tells Bun to end them.
+// Outlives the daemon so it can clean up the launch when the daemon exits.
 import { dlopen } from "bun:ffi";
 import { stopMarked } from "./marked.ts";
+import { runWindowsJob } from "./windows-job.ts";
 
 // On Linux --no-orphans can return after signalling a detached child but before it exits.
 // Adopt those children here, not in the daemon, so we can wait for this launch alone.
@@ -18,6 +18,8 @@ function adoptChildren() {
 const [command = "", ...args] = process.argv.slice(2);
 // The channel is not for the program.
 const { NODE_CHANNEL_FD: _fd, NODE_CHANNEL_SERIALIZATION_MODE: _mode, ...env } = process.env;
+if (process.platform === "win32") process.exit(await runWindowsJob(command, env));
+
 const marker = "NIRVANA_LAUNCH_ID";
 const launchId = process.platform === "darwin" ? crypto.randomUUID() : undefined;
 if (launchId) env[marker] = launchId;

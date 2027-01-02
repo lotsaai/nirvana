@@ -1,6 +1,5 @@
-import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { runChecked, safeEnv } from "./exec.ts";
 import { gitOperationInProgress } from "./safety.ts";
@@ -66,8 +65,9 @@ export function createJjDriver(opts: JjDriverOptions): WorkspaceDriver {
       async () => {
         if (existsSync(hub)) return; // another creator published it while we waited
         await opts.beforeHubInit?.(hub);
-        // Initialize beside the final path and rename: the hub path never exists half-built.
-        const tmp = `${hub}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+        // Initialize beside the final path and rename: the hub path never exists half-built. Keep the staging
+        // name shorter than the final name because jj's object filenames can reach Windows' path limit.
+        const tmp = await mkdtemp(join(hubs, ".tmp-"));
         try {
           await jjChecked(["git", "init", "--git-repo", repo, tmp], root);
           await rename(tmp, hub);
